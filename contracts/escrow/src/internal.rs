@@ -1217,6 +1217,7 @@ pub(crate) fn payout_basket_tokens_split(
         }
         crate::helpers::payout::transfer_basket_split_with_fees(
             env,
+            escrow_id,
             &entry.token,
             payee,
             buyer,
@@ -1281,6 +1282,8 @@ pub(crate) fn distribute_basket_tokens(
                 escrow_id,
                 &entry.token,
                 treasury_addr,
+                entry.amount,
+                escrow.platform_fee_bps,
                 platform_fee,
             );
         }

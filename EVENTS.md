@@ -90,7 +90,7 @@ The tables below list all 61 event topics. The `Payload fields` column is the ex
 | `TreasuryPending` | `(symbol_short!("Treasury"), symbol_short!("Pending"))` | `schema_version: u32`<br>`old_treasury: Address`<br>`pending_treasury: Address`<br>`timestamp: u64` | Treasury rotation proposed. |
 | `TreasuryAccepted` | `(symbol_short!("Treasury"), symbol_short!("Accepted"))` | `schema_version: u32`<br>`old_treasury: Address`<br>`new_treasury: Address`<br>`timestamp: u64` | Treasury rotation accepted. |
 | `TreasuryUpdated` | `(symbol_short!("Treasury"), symbol_short!("Updated"))` | `schema_version: u32`<br>`old_treasury: Address`<br>`new_treasury: Address`<br>`timestamp: u64` | Legacy direct treasury change notice. |
-| `PlatformFeeCollected` | `(symbol_short!("Treasury"), symbol_short!("Fee"))` | `schema_version: u32`<br>`escrow_id: u64`<br>`token: Address`<br>`treasury: Address`<br>`fee_amount: i128`<br>`timestamp: u64` | Emitted for every non-zero platform fee transferred to the treasury, including basket-token fees. |
+| `PlatformFeeCollected` | `(symbol_short!("Treasury"), symbol_short!("Fee"))` | `schema_version: u32`<br>`escrow_id: u64`<br>`token: Address`<br>`treasury: Address`<br>`fee_basis: i128`<br>`platform_fee_bps: u32`<br>`amount: i128`<br>`timestamp: u64` | Emitted for every non-zero platform fee transferred to the treasury, including basket-token fees; includes the basis and rate used to compute `amount`. |
 
 ### Resolver and access-control events
 
@@ -264,7 +264,9 @@ The following are illustrative JSON renderings of the topic XDR and payload XDR.
       "escrow_id": 42,
       "token": "C...USDC",
       "treasury": "G...TREASURY",
-      "fee_amount": "25000",
+      "fee_basis": "10000000",
+      "platform_fee_bps": 25,
+      "amount": "25000",
       "timestamp": 1780000300
     }
   }

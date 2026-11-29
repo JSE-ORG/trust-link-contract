@@ -427,7 +427,9 @@ mod tests {
         assert_eq!(event.escrow_id, escrow_id);
         assert_eq!(event.token, token_id);
         assert_eq!(event.treasury, treasury);
-        assert_eq!(event.fee_amount, expected_fee);
+        assert_eq!(event.fee_basis, amount);
+        assert_eq!(event.platform_fee_bps, 100);
+        assert_eq!(event.amount, expected_fee);
         assert_eq!(event.timestamp, env.ledger().timestamp());
     }
 
@@ -510,7 +512,61 @@ mod tests {
         assert_eq!(event.escrow_id, escrow_id);
         assert_eq!(event.token, secondary_id);
         assert_eq!(event.treasury, treasury);
-        assert_eq!(event.fee_amount, expected_fee);
+        assert_eq!(event.fee_basis, secondary_amount);
+        assert_eq!(event.platform_fee_bps, 200);
+        assert_eq!(event.amount, expected_fee);
         assert_eq!(event.timestamp, env.ledger().timestamp());
+    }
+
+    /// A configured treasury with a zero platform-fee rate must not emit an
+    /// event: no token transfer happens, so there is nothing to reconcile.
+    #[test]
+    fn zero_platform_fee_emits_no_platform_fee_collected_event() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let seller = Address::generate(&env);
+        let buyer = Address::generate(&env);
+        let resolver = Address::generate(&env);
+        let fee_collector = Address::generate(&env);
+        let treasury = Address::generate(&env);
+
+        let token_admin = Address::generate(&env);
+        let token_id = env
+            .register_stellar_asset_contract_v2(token_admin.clone())
+            .address();
+        soroban_sdk::token::StellarAssetClient::new(&env, &token_id).mint(&buyer, &1_000_000_i128);
+
+        let contract_id = env.register(Escrow, ());
+        let client = EscrowClient::new(&env, &contract_id);
+        client.initialize(&admin, &fee_collector, &0_u32);
+        env.as_contract(&contract_id, || {
+            crate::internal::write_treasury(&env, &treasury);
+        });
+
+        let payees_val = single_payee(&env, &seller).into_val(&env);
+        let escrow_id = client.create_escrow_8(
+            &payees_val,
+            &Some(buyer.clone()),
+            &resolver,
+            &token_id,
+            &1_000_000_i128,
+            &0_u32,
+            &604_800_u64,
+        );
+        client.fund_escrow(&escrow_id, &buyer);
+        client.mark_shipped(
+            &seller,
+            &escrow_id,
+            &soroban_sdk::String::from_str(&env, "TRACK-ZERO-FEE"),
+        );
+        client.confirm_delivery(&buyer, &escrow_id, &true);
+
+        assert_eq!(
+            platform_fee_events(&env, &contract_id).len(),
+            0,
+            "a zero platform fee must produce no PlatformFeeCollected event"
+        );
     }
 }

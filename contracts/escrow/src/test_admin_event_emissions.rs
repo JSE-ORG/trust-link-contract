@@ -854,10 +854,12 @@ mod golden_xdr {
             escrow_id: 7_u64,
             token: golden_address(env, 84),
             treasury: golden_address(env, 164),
-            fee_amount: 10_000_i128,
+            fee_basis: 100_000_i128,
+            platform_fee_bps: 100_u32,
+            amount: 10_000_i128,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "22b1401d0a224672f5b0e585fbe67ef6b59e2ce1ca57103a98a6189ce04cacc0"
+        "e5c05110c798306b78c15fc9a0d6d56bdad97745882d99f1ad4b4b0a821499f1"
     );
     golden_event!(
         golden_basket_escrow_created,
