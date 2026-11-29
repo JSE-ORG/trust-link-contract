@@ -481,13 +481,14 @@ impl Escrow {
             }
         }
 
-
         if let Some(ref treasury_addr) = treasury {
             crate::helpers::payout::payout_platform_fee(
                 &env,
                 escrow_id,
                 &escrow.token,
                 treasury_addr,
+                fee_basis,
+                platform_fee_bps,
                 platform_fee,
             );
         }
@@ -511,7 +512,6 @@ impl Escrow {
                 payout(&env, &escrow.token, &recipient, payout_amount);
                 payout_basket_tokens(&env, escrow_id, &recipient, Some(escrow.fee_bps))?;
             }
-
         }
 
         emit_dispute_resolved(
@@ -791,7 +791,15 @@ impl Escrow {
         }
 
         if let Some(treasury) = treasury {
-            payout(&env, &escrow.token, &treasury, platform_fee);
+            crate::helpers::payout::payout_platform_fee(
+                &env,
+                escrow_id,
+                &escrow.token,
+                &treasury,
+                escrow.amount,
+                escrow.platform_fee_bps,
+                platform_fee,
+            );
         }
         payout(&env, &escrow.token, &buyer, payout_amount);
         // Secondary basket tokens are refunded gross, matching the existing

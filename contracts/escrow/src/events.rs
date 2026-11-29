@@ -967,7 +967,9 @@ pub struct PlatformFeeCollected {
     pub escrow_id: u64,
     pub token: Address,
     pub treasury: Address,
-    pub fee_amount: i128,
+    pub fee_basis: i128,
+    pub platform_fee_bps: u32,
+    pub amount: i128,
     pub timestamp: u64,
 }
 
@@ -975,12 +977,17 @@ pub struct PlatformFeeCollected {
 ///
 /// Published for every non-zero platform fee disbursed to the treasury so
 /// accounting dashboards can stream fee accruals without parsing payout events.
+/// `fee_basis` and `platform_fee_bps` are the exact principal and rate used to
+/// compute `amount`, so treasury inflows can be reconciled without guessing
+/// which fee snapshot applied.
 pub fn emit_platform_fee_collected(
     env: &Env,
     escrow_id: u64,
     token: Address,
     treasury: Address,
-    fee_amount: i128,
+    fee_basis: i128,
+    platform_fee_bps: u32,
+    amount: i128,
 ) {
     env.events().publish(
         (symbol_short!("Treasury"), symbol_short!("Fee")),
@@ -989,7 +996,9 @@ pub fn emit_platform_fee_collected(
             escrow_id,
             token,
             treasury,
-            fee_amount,
+            fee_basis,
+            platform_fee_bps,
+            amount,
             timestamp: env.ledger().timestamp(),
         },
     );
@@ -1577,11 +1586,7 @@ pub fn emit_payee_share_skipped(
     net_pool: i128,
 ) {
     env.events().publish(
-        (
-            symbol_short!("Payee"),
-            symbol_short!("Skip"),
-            payee.clone(),
-        ),
+        (symbol_short!("Payee"), symbol_short!("Skip"), payee.clone()),
         PayeeShareSkipped {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,

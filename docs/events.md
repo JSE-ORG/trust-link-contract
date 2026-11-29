@@ -102,6 +102,10 @@ By placing relevant addresses in the topics, indexers can filter directly for ev
 - **platform_fee_updated**:
   - Topics: `["PlatFee", "Updated"]`
   - Payload: `PlatformFeeUpdated` `{ schema_version, old_fee_bps, new_fee_bps, timestamp }`
+- **platform_fee_collected**:
+  - Topics: `["Treasury", "Fee"]`
+  - Payload: `PlatformFeeCollected` `{ schema_version, escrow_id, token, treasury, fee_basis, platform_fee_bps, amount, timestamp }`
+  - Emitted only when a non-zero platform fee is transferred to the configured treasury, including basket-token fees. `fee_basis` and `platform_fee_bps` are the principal and rate actually used to compute `amount`.
 
 ### Escrow Lifecycle
 - **escrow_created**: 

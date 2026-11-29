@@ -205,7 +205,15 @@ pub(crate) fn transfer_basket_with_fees(
     payout(env, token_addr, recipient, net_amount);
     crate::storage::add_accumulated_fee(env, token_addr, protocol_fee)?;
     if let Some(treasury_addr) = treasury {
-        payout_platform_fee(env, escrow_id, token_addr, treasury_addr, platform_fee);
+        payout_platform_fee(
+            env,
+            escrow_id,
+            token_addr,
+            treasury_addr,
+            amount,
+            platform_fee_bps,
+            platform_fee,
+        );
     }
     Ok((net_amount, total_fee))
 }
@@ -213,11 +221,17 @@ pub(crate) fn transfer_basket_with_fees(
 /// Transfers a platform fee to `treasury` and publishes the matching
 /// `PlatformFeeCollected` telemetry event. A fee that rounds down to zero is
 /// not disbursed and therefore produces no event.
+///
+/// `fee_basis` and `platform_fee_bps` must be the principal and rate that
+/// produced `fee_amount`; the event mirrors them verbatim so indexers can
+/// reconcile the treasury transfer without guessing the applied snapshot.
 pub(crate) fn payout_platform_fee(
     env: &Env,
     escrow_id: u64,
     token_addr: &Address,
     treasury: &Address,
+    fee_basis: i128,
+    platform_fee_bps: u32,
     fee_amount: i128,
 ) {
     if fee_amount <= 0 {
@@ -229,29 +243,8 @@ pub(crate) fn payout_platform_fee(
         escrow_id,
         token_addr.clone(),
         treasury.clone(),
-        fee_amount,
-    );
-}
-
-/// Transfers a platform fee to `treasury` and publishes the matching
-/// `PlatformFeeCollected` telemetry event. A fee that rounds down to zero is
-/// not disbursed and therefore produces no event.
-pub(crate) fn payout_platform_fee(
-    env: &Env,
-    escrow_id: u64,
-    token_addr: &Address,
-    treasury: &Address,
-    fee_amount: i128,
-) {
-    if fee_amount <= 0 {
-        return;
-    }
-    payout(env, token_addr, treasury, fee_amount);
-    crate::events::emit_platform_fee_collected(
-        env,
-        escrow_id,
-        token_addr.clone(),
-        treasury.clone(),
+        fee_basis,
+        platform_fee_bps,
         fee_amount,
     );
 }
@@ -290,6 +283,7 @@ pub(crate) fn payout(env: &Env, token_addr: &Address, recipient: &Address, amoun
 /// between `payee` (`split_bps`) and `buyer` (the remainder) via [`split_net`].
 pub(crate) fn transfer_basket_split_with_fees(
     env: &Env,
+    escrow_id: u64,
     token_addr: &Address,
     payee: &Address,
     buyer: &Address,
@@ -316,7 +310,15 @@ pub(crate) fn transfer_basket_split_with_fees(
     payout(env, token_addr, buyer, buyer_net);
     crate::storage::add_accumulated_fee(env, token_addr, protocol_fee)?;
     if let Some(treasury_addr) = treasury {
-        payout(env, token_addr, treasury_addr, platform_fee);
+        payout_platform_fee(
+            env,
+            escrow_id,
+            token_addr,
+            treasury_addr,
+            amount,
+            platform_fee_bps,
+            platform_fee,
+        );
     }
     Ok(())
 }
