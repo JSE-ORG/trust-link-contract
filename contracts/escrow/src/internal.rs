@@ -355,6 +355,15 @@ pub(crate) fn validate_shipping_window(shipping_window: u64) -> Result<(), Contr
     Ok(())
 }
 
+/// Rejects grace periods above `MAX_GRACE_PERIOD`, which would keep a funded
+/// escrow's pending schedule alive (and its funds locked) for an unbounded time.
+pub(crate) fn validate_grace_period(grace_period: u64) -> Result<(), ContractError> {
+    if grace_period > crate::MAX_GRACE_PERIOD {
+        return Err(ContractError::GracePeriodTooLong);
+    }
+    Ok(())
+}
+
 /// Validates resolver set to ensure no conflicts with seller/buyer, and for a
 /// `Fallback` set that the backup's `dispute_deadline` lies between
 /// `MIN_FALLBACK_DEADLINE_OFFSET` and `MAX_FALLBACK_DEADLINE_OFFSET` past the
@@ -1430,7 +1439,16 @@ pub(crate) fn settle_escrow_to_payees(
 /// this check will incorrectly reject valid operations on funded escrows.
 pub(crate) fn ensure_not_expired(env: &Env, escrow_id: u64) -> Result<(), ContractError> {
     let escrow = load_escrow(env, escrow_id)?;
+    ensure_loaded_not_expired(env, escrow_id, &escrow)
+}
 
+/// [`ensure_not_expired`] for a caller that already holds the loaded escrow,
+/// avoiding a second `load_escrow` storage read.
+fn ensure_loaded_not_expired(
+    env: &Env,
+    escrow_id: u64,
+    escrow: &EscrowData,
+) -> Result<(), ContractError> {
     // Check custom expiration stored in Escrow
     if let Some(expires_at) = escrow.expires_at {
         if env.ledger().timestamp() >= expires_at {
@@ -1481,7 +1499,20 @@ pub(crate) fn save_pending_expiry(env: &Env, escrow_id: u64, expires_at: u64, gr
 /// (via [`ensure_not_expired`]), and the blanket `PENDING_EXPIRY_WINDOW` after creation.
 /// Shared by `fund_escrow` and `fund_basket_escrow` (Issues #1096, #1169, #1170).
 pub(crate) fn ensure_funding_not_expired(env: &Env, escrow_id: u64) -> Result<(), ContractError> {
-    ensure_not_expired(env, escrow_id)?;
+    let escrow = load_escrow(env, escrow_id)?;
+    ensure_escrow_funding_not_expired(env, escrow_id, &escrow)
+}
+
+/// [`ensure_funding_not_expired`] for a caller that already loaded the escrow
+/// (e.g. `fund_basket_escrow`), so the guard performs no extra `load_escrow`.
+/// Performs the complete check (custom `expires_at`, `PendingExpiry` schedule
+/// and blanket `PENDING_EXPIRY_WINDOW`) exactly once.
+pub(crate) fn ensure_escrow_funding_not_expired(
+    env: &Env,
+    escrow_id: u64,
+    escrow: &EscrowData,
+) -> Result<(), ContractError> {
+    ensure_loaded_not_expired(env, escrow_id, escrow)?;
 
     let now = env.ledger().timestamp();
     let created_at = escrow_created_at(env, escrow_id);
@@ -1692,9 +1723,7 @@ pub(crate) fn create_escrow_internal(
 
     validate_shipping_window(shipping_window)?;
 
-    if grace_period > crate::MAX_GRACE_PERIOD {
-        return Err(ContractError::GracePeriodTooLong);
-    }
+    validate_grace_period(grace_period)?;
 
     let vendor = payees
         .inner
