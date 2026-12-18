@@ -16,6 +16,7 @@ use crate::internal::{
 };
 use soroban_sdk::{contract, contracttype, Address, Env, Symbol, Val, Vec};
 
+pub mod auth_guard;
 pub mod errors;
 pub mod events;
 pub mod helpers;

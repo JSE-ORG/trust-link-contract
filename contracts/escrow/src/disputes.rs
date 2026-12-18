@@ -81,13 +81,8 @@ impl Escrow {
         ensure_action_not_paused(&env, Symbol::new(&env, "raise_dispute"))?;
         let mut escrow = load_escrow(&env, escrow_id)?;
 
-        let buyer = escrow
-            .buyer
-            .clone()
-            .ok_or(ContractError::EscrowHasNoBuyer)?;
-        if caller != buyer {
-            return Err(ContractError::NotAuthorizedBuyer);
-        }
+        crate::auth_guard::require_buyer(&escrow, &caller)?;
+        let buyer = escrow.buyer.clone().ok_or(ContractError::EscrowHasNoBuyer)?;
 
         if escrow.state != EscrowState::Funded && escrow.state != EscrowState::Shipped {
             return Err(terminal_state_error(

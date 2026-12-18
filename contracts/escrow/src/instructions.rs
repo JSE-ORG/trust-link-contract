@@ -930,25 +930,10 @@ impl Escrow {
         let mut escrow = load_escrow(&env, escrow_id)?;
 
         let buyer = escrow.buyer.clone();
-        let is_payee = {
-            let mut found = false;
-            for i in 0..escrow.payees.inner.len() {
-                if caller
-                    == escrow
-                        .payees
-                        .inner
-                        .get(i)
-                        .ok_or(ContractError::IndexOutOfBounds)?
-                        .address
-                {
-                    found = true;
-                    break;
-                }
-            }
-            found
-        };
+        let is_buyer = buyer.as_ref() == Some(&caller);
+        let is_payee = crate::auth_guard::require_payee(&escrow, &caller).is_ok();
 
-        if !is_payee && buyer.as_ref() != Some(&caller) {
+        if !is_payee && !is_buyer {
             return Err(ContractError::NotAuthorized);
         }
 
@@ -1073,25 +1058,8 @@ impl Escrow {
             .get(0)
             .ok_or(ContractError::IndexOutOfBounds)?
             .clone();
-        let is_authorized = {
-            let mut found = false;
-            for i in 0..escrow.payees.inner.len() {
-                let payee = escrow
-                    .payees
-                    .inner
-                    .get(i)
-                    .ok_or(ContractError::IndexOutOfBounds)?;
-                if caller == payee.address {
-                    found = true;
-                    break;
-                }
-            }
-            found
-        };
 
-        if !is_authorized {
-            return Err(ContractError::NotAuthorizedSeller);
-        }
+        crate::auth_guard::require_seller(&escrow, &caller)?;
 
         // The seller may mark shipped from `Funded`, or from `RefundRequested`
         // to override an outstanding buyer refund request (issue #730).
@@ -1324,13 +1292,7 @@ impl Escrow {
         crate::internal::ensure_not_expired(&env, escrow_id)?;
         let mut escrow = load_escrow(&env, escrow_id)?;
 
-        let buyer = escrow
-            .buyer
-            .clone()
-            .ok_or(ContractError::EscrowHasNoBuyer)?;
-        if caller != buyer {
-            return Err(ContractError::NotAuthorizedBuyer);
-        }
+        crate::auth_guard::require_buyer(&escrow, &caller)?;
 
         if escrow.state != EscrowState::Shipped {
             return Err(terminal_state_error(
