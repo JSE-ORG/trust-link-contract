@@ -5,9 +5,9 @@ import { ErrorCode, parseContractError } from "./errors.js";
 describe("parseContractError", () => {
   it("distinguishes contract errors 81 through 83", () => {
     const cases = [
-      [81, ErrorCode.DirectUnpauseBlocked],
-      [82, ErrorCode.InvalidSplitBps],
-      [83, ErrorCode.EvidenceLimitReached],
+      [81, ErrorCode.EvidenceLimitReached],
+      [82, ErrorCode.DirectUnpauseBlocked],
+      [83, ErrorCode.InvalidSplitBps],
     ] as const;
 
     for (const [numericCode, expectedCode] of cases) {

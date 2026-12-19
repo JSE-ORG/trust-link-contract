@@ -28,7 +28,7 @@ fn private_query_fixture(
     Address,
 ) {
     let token = register_token(env);
-    let (_contract_id, client, admin, _fee_collector) = setup_contract(env);
+    let (contract_id, client, admin, _fee_collector) = setup_contract(env);
     let seller = Address::generate(env);
     let buyer = Address::generate(env);
     let resolver = Address::generate(env);
@@ -36,9 +36,11 @@ fn private_query_fixture(
         env, &client, &seller, &buyer, &resolver, &token, 1_000, 100, 3_600,
     );
 
-    let mut escrow = crate::internal::load_escrow(env, id).unwrap();
-    escrow.notes = String::from_str(env, "private escrow notes");
-    crate::storage::write_escrow_data(env, id, &escrow);
+    env.as_contract(&contract_id, || {
+        let mut escrow = crate::internal::load_escrow(env, id).unwrap();
+        escrow.notes = String::from_str(env, "private escrow notes");
+        crate::storage::write_escrow_data(env, id, &escrow);
+    });
 
     (client, id, admin, seller, buyer, resolver)
 }
