@@ -355,6 +355,15 @@ pub(crate) fn validate_shipping_window(shipping_window: u64) -> Result<(), Contr
     Ok(())
 }
 
+/// Rejects grace periods above `MAX_GRACE_PERIOD`, which would keep a funded
+/// escrow's pending schedule alive (and its funds locked) for an unbounded time.
+pub(crate) fn validate_grace_period(grace_period: u64) -> Result<(), ContractError> {
+    if grace_period > crate::MAX_GRACE_PERIOD {
+        return Err(ContractError::GracePeriodTooLong);
+    }
+    Ok(())
+}
+
 /// Validates resolver set to ensure no conflicts with seller/buyer, and for a
 /// `Fallback` set that the backup's `dispute_deadline` lies between
 /// `MIN_FALLBACK_DEADLINE_OFFSET` and `MAX_FALLBACK_DEADLINE_OFFSET` past the
@@ -1159,8 +1168,8 @@ pub(crate) fn payout_basket_tokens(
         if !is_transferable_basket_entry(&entry, primary_token) {
             continue;
         }
-        let (net_amount, fee) = match &fee_context {
-            Some((fee_bps, platform_fee_bps, fee_collector, treasury)) => {
+        let (net_amount, fee) =
+            if let Some((fee_bps, platform_fee_bps, fee_collector, treasury)) = &fee_context {
                 crate::helpers::payout::transfer_basket_with_fees(
                     env,
                     escrow_id,
@@ -1172,12 +1181,10 @@ pub(crate) fn payout_basket_tokens(
                     fee_collector,
                     treasury.as_ref(),
                 )?
-            }
-            None => {
+            } else {
                 crate::helpers::payout::payout(env, &entry.token, recipient, entry.amount);
                 (entry.amount, 0)
-            }
-        };
+            };
         crate::events::emit_basket_token_payout(
             env,
             escrow_id,
@@ -1227,63 +1234,6 @@ pub(crate) fn payout_basket_tokens_split(
             &fee_collector,
             config.treasury.as_ref(),
         )?;
-    }
-    Ok(())
-}
-
-/// Distributes every non-primary basket token across `payees` in proportion to
-/// their basis points.
-///
-/// This is the multi-payee counterpart to [`payout_basket_tokens`]: instead of
-/// sending 100% of each secondary token to one address, it reuses
-/// [`distribute_to_payees`] so every payee receives its configured share and
-/// any rounding dust is awarded to the primary payee. Used by the release
-/// paths (`confirm_delivery`, `auto_release`, `co_signed_release`, and a
-/// `Release` dispute resolution); refund paths keep the single-recipient
-/// behaviour.
-pub(crate) fn distribute_basket_tokens(
-    env: &Env,
-    escrow_id: u64,
-    payees: &BoundedPayees,
-    fee_bps: u32,
-) -> Result<(), ContractError> {
-    let escrow = load_escrow(env, escrow_id)?;
-    let primary_token = &escrow.token;
-    let basket_tokens = load_basket_tokens(env, escrow_id);
-
-    let config = crate::storage::read_global_config(env);
-
-    for i in 0..basket_tokens.len() {
-        let entry = basket_tokens
-            .get(i)
-            .ok_or(ContractError::BasketIndexOutOfBounds)?;
-        if !is_transferable_basket_entry(&entry, primary_token) {
-            continue;
-        }
-        let protocol_fee = crate::helpers::payout::calculate_fee(entry.amount, fee_bps)?;
-        let platform_fee = match config.treasury.as_ref() {
-            Some(_) => {
-                crate::helpers::payout::calculate_fee(entry.amount, escrow.platform_fee_bps)?
-            }
-            None => 0,
-        };
-        let net_amount = entry
-            .amount
-            .checked_sub(protocol_fee)
-            .ok_or(ContractError::AmountCalculationOverflow)?
-            .checked_sub(platform_fee)
-            .ok_or(ContractError::AmountCalculationOverflow)?;
-        distribute_to_payees(env, &entry.token, payees, net_amount, Some(escrow_id))?;
-        crate::storage::add_accumulated_fee(env, &entry.token, protocol_fee)?;
-        if let Some(treasury_addr) = config.treasury.as_ref() {
-            crate::helpers::payout::payout_platform_fee(
-                env,
-                escrow_id,
-                &entry.token,
-                treasury_addr,
-                platform_fee,
-            );
-        }
     }
     Ok(())
 }
@@ -1430,7 +1380,16 @@ pub(crate) fn settle_escrow_to_payees(
 /// this check will incorrectly reject valid operations on funded escrows.
 pub(crate) fn ensure_not_expired(env: &Env, escrow_id: u64) -> Result<(), ContractError> {
     let escrow = load_escrow(env, escrow_id)?;
+    ensure_loaded_not_expired(env, escrow_id, &escrow)
+}
 
+/// [`ensure_not_expired`] for a caller that already holds the loaded escrow,
+/// avoiding a second `load_escrow` storage read.
+fn ensure_loaded_not_expired(
+    env: &Env,
+    escrow_id: u64,
+    escrow: &EscrowData,
+) -> Result<(), ContractError> {
     // Check custom expiration stored in Escrow
     if let Some(expires_at) = escrow.expires_at {
         if env.ledger().timestamp() >= expires_at {
@@ -1481,7 +1440,20 @@ pub(crate) fn save_pending_expiry(env: &Env, escrow_id: u64, expires_at: u64, gr
 /// (via [`ensure_not_expired`]), and the blanket `PENDING_EXPIRY_WINDOW` after creation.
 /// Shared by `fund_escrow` and `fund_basket_escrow` (Issues #1096, #1169, #1170).
 pub(crate) fn ensure_funding_not_expired(env: &Env, escrow_id: u64) -> Result<(), ContractError> {
-    ensure_not_expired(env, escrow_id)?;
+    let escrow = load_escrow(env, escrow_id)?;
+    ensure_escrow_funding_not_expired(env, escrow_id, &escrow)
+}
+
+/// [`ensure_funding_not_expired`] for a caller that already loaded the escrow
+/// (e.g. `fund_basket_escrow`), so the guard performs no extra `load_escrow`.
+/// Performs the complete check (custom `expires_at`, `PendingExpiry` schedule
+/// and blanket `PENDING_EXPIRY_WINDOW`) exactly once.
+pub(crate) fn ensure_escrow_funding_not_expired(
+    env: &Env,
+    escrow_id: u64,
+    escrow: &EscrowData,
+) -> Result<(), ContractError> {
+    ensure_loaded_not_expired(env, escrow_id, escrow)?;
 
     let now = env.ledger().timestamp();
     let created_at = escrow_created_at(env, escrow_id);
@@ -1692,9 +1664,7 @@ pub(crate) fn create_escrow_internal(
 
     validate_shipping_window(shipping_window)?;
 
-    if grace_period > crate::MAX_GRACE_PERIOD {
-        return Err(ContractError::GracePeriodTooLong);
-    }
+    validate_grace_period(grace_period)?;
 
     let vendor = payees
         .inner

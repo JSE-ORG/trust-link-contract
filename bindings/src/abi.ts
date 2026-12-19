@@ -24,6 +24,7 @@ export const contractAbi = {
     // Metadata
     // -----------------------------------------------------------------------
     { name: "get_version", inputs: [], output: "u32" },
+    { name: "get_storage_version", inputs: [], output: "u32" },
 
     // -----------------------------------------------------------------------
     // Initialization & admin
@@ -237,6 +238,21 @@ export const contractAbi = {
     // -----------------------------------------------------------------------
     { name: "get_escrow", inputs: ["escrow_id"], output: "EscrowData" },
     { name: "get_dispute", inputs: ["escrow_id"], output: "Option<DisputeData>" },
+    {
+      name: "get_dispute_evidence",
+      inputs: ["escrow_id"],
+      output: "Vec<EvidenceEntry>",
+    },
+    {
+      name: "get_dispute_evidence_page",
+      inputs: ["escrow_id", "start", "limit"],
+      output: "Vec<EvidenceEntry>",
+    },
+    {
+      name: "get_dispute_evidence_count",
+      inputs: ["escrow_id"],
+      output: "u32",
+    },
     { name: "get_state_history", inputs: ["escrow_id"], output: "Vec<[EscrowState, u64]>" },
     { name: "get_escrows_by_buyer", inputs: ["buyer"], output: "Vec<u64>" },
     { name: "get_escrows_by_seller", inputs: ["seller", "start", "limit"], output: "Vec<u64>" },
@@ -254,6 +270,7 @@ export const contractAbi = {
     "ContractStats",
     "DisputeData",
     "DisputeStatus",
+    "EvidenceEntry",
     "EscrowData",
     "EscrowInput",
     "EscrowState",
@@ -267,6 +284,8 @@ export const contractAbi = {
     "ResolverSet",
     "ResolverVote",
     "TokenEntry",
+    "UpgradeRecord",
+    "BoundedPayees",
   ],
 } as const;
 

@@ -6,6 +6,7 @@ import {
   type ContractCall,
   type ContractSymbol,
   type DisputeData,
+  type EvidenceEntry,
   type EscrowData,
   type EscrowInput,
   type FeeConfig,
@@ -54,6 +55,11 @@ export class EscrowClient {
    */
   get_version(): Call<number> {
     return this.transport.invoke("get_version", []);
+  }
+
+  /** Current on-chain storage schema version. Read-only. */
+  get_storage_version(): Call<number> {
+    return this.transport.invoke("get_storage_version", []);
   }
 
   /**
@@ -572,6 +578,32 @@ export class EscrowClient {
   /** {@link DisputeData} for `escrowId`, or `null` if no dispute was ever raised. Read-only. */
   get_dispute(escrowId: bigint): Call<DisputeData | null> {
     return this.transport.invoke("get_dispute", [escrowId]);
+  }
+
+  /** All additional evidence entries for `escrowId`, oldest first. */
+  get_dispute_evidence(escrowId: bigint): Call<EvidenceEntry[]> {
+    return this.transport.invoke("get_dispute_evidence", [escrowId]);
+  }
+
+  /**
+   * One page of additional evidence entries. `limit` is clamped on-chain to
+   * 50; an unknown escrow fails with `EscrowNotFound`.
+   */
+  get_dispute_evidence_page(
+    escrowId: bigint,
+    start: number,
+    limit: number,
+  ): Call<EvidenceEntry[]> {
+    return this.transport.invoke("get_dispute_evidence_page", [
+      escrowId,
+      start,
+      limit,
+    ]);
+  }
+
+  /** Number of additional evidence entries. Read-only. */
+  get_dispute_evidence_count(escrowId: bigint): Call<number> {
+    return this.transport.invoke("get_dispute_evidence_count", [escrowId]);
   }
 
   /** Ids of every escrow where `buyer` is the buyer. Read-only. */

@@ -114,13 +114,99 @@ fn ensure_resolver_approved(env: &Env, resolver: &Address) -> Result<(), Contrac
     }
 }
 
-/// Persists a validated basket escrow with an arbitrary [`ResolverSet`].
-/// Shared by `create_basket_escrow_multi` and
-/// `create_basket_escrow_fallback`; both authenticate `seller`, validate
-/// the basket entries and the resolver set, and check the token allowlist
-/// before delegating here.
+/// Single validation pipeline shared by `create_basket_escrow`,
+/// `create_basket_escrow_multi` and `create_basket_escrow_fallback`, so every
+/// basket constructor enforces the same rules as `create_escrow`:
+///
+/// * `fee_bps` / `resolver_fee_bps` individual caps and the cumulative
+///   `MAX_TOTAL_FEE_BPS` cap (`validate_total_fee_bps`, `FeeExceedsMax`);
+/// * `validate_shipping_window` (`InvalidShippingWindow`);
+/// * `validate_grace_period` (`GracePeriodTooLong`);
+/// * `expires_at` strictly in the future, with `expires_at + grace_period`
+///   free of overflow (`InvalidExpiration` / `ArithmeticOverflow`);
+/// * the `notes` length cap (`InputTooLong`);
+/// * seller/buyer/resolver role separation and resolver-set shape, including
+///   the `MAX_FALLBACK_DEADLINE_OFFSET` cap for fallback sets
+///   (`ConflictingRoles`, `InvalidFallbackDeadline`, ...);
+/// * `ensure_resolver_approved` for every resolver (strict mode,
+///   `UnauthorizedResolver`);
+/// * `is_token_allowed` for every basket token (`TokenNotAllowed`).
+fn validate_basket_creation_params(
+    env: &Env,
+    seller: &Address,
+    buyer: Option<&Address>,
+    resolvers: &ResolverSet,
+    entries: &Vec<TokenEntry>,
+    fee_bps: u32,
+    resolver_fee_bps: u32,
+    shipping_window: u64,
+    notes: &String,
+    expires_at: Option<u64>,
+    grace_period: u64,
+) -> Result<(), ContractError> {
+    validate_escrow_fee_bps(fee_bps)?;
+    validate_resolver_fee_bps(resolver_fee_bps)?;
+    let global_config = read_global_config(env);
+    validate_total_fee_bps(
+        fee_bps,
+        global_config.platform_fee_bps,
+        global_config.arbitration_fee_bps,
+        resolver_fee_bps,
+    )?;
+    validate_shipping_window(shipping_window)?;
+    validate_grace_period(grace_period)?;
+
+    if let Some(expiry) = expires_at {
+        if expiry <= env.ledger().timestamp() {
+            return Err(ContractError::InvalidExpiration);
+        }
+        expiry
+            .checked_add(grace_period)
+            .ok_or(ContractError::ArithmeticOverflow)?;
+    }
+
+    if notes.len() > MAX_NOTES_LEN {
+        return Err(ContractError::InputTooLong);
+    }
+
+    if let Some(b) = buyer {
+        if b == seller {
+            return Err(ContractError::ConflictingRoles);
+        }
+    }
+
+    match resolvers {
+        ResolverSet::Single(resolver) => ensure_resolver_approved(env, resolver)?,
+        ResolverSet::Multi(m) => {
+            for resolver in m.resolvers.iter() {
+                ensure_resolver_approved(env, &resolver)?;
+            }
+        }
+        ResolverSet::Fallback(f) => {
+            ensure_resolver_approved(env, &f.primary)?;
+            ensure_resolver_approved(env, &f.backup)?;
+        }
+    }
+    let mut payees = Vec::new(env);
+    payees.push_back(Payee {
+        address: seller.clone(),
+        bps: 10_000,
+    });
+    validate_resolvers(resolvers, &BoundedPayees { inner: payees }, buyer)?;
+
+    for entry in entries.iter() {
+        is_token_allowed(env, &entry.token)?;
+    }
+    Ok(())
+}
+
+/// Validates and persists a basket escrow with an arbitrary [`ResolverSet`].
+/// Shared by all three basket constructors; `seller` must already be
+/// authenticated and the basket entries built by the caller. Persists
+/// `expires_at`/`grace_period` on the escrow and writes `PendingExpiry`
+/// exactly once, and indexes the escrow under the seller exactly once.
 #[allow(clippy::too_many_arguments)]
-fn persist_basket_escrow(
+fn create_basket_escrow_core(
     env: &Env,
     seller: Address,
     buyer: Option<Address>,
@@ -130,15 +216,27 @@ fn persist_basket_escrow(
     resolver_fee_bps: u32,
     shipping_window: u64,
     notes: Option<String>,
+    expires_at: Option<u64>,
+    grace_period: u64,
 ) -> Result<u64, ContractError> {
+    let notes = notes.unwrap_or_else(|| String::from_str(env, ""));
+    validate_basket_creation_params(
+        env,
+        &seller,
+        buyer.as_ref(),
+        &resolvers,
+        &entries,
+        fee_bps,
+        resolver_fee_bps,
+        shipping_window,
+        &notes,
+        expires_at,
+        grace_period,
+    )?;
+
     let basket = BoundedBasket::try_new(entries)?;
     let primary = basket.get(0).ok_or(ContractError::BasketTokenMismatch)?;
     let token_count = basket.len();
-
-    let notes = notes.unwrap_or_else(|| String::from_str(env, ""));
-    if notes.len() > MAX_NOTES_LEN {
-        return Err(ContractError::InputTooLong);
-    }
 
     let escrow_id = crate::next_escrow_id(env)?;
 
@@ -164,11 +262,14 @@ fn persist_basket_escrow(
         delivered_at: None,
         tracking_id: None,
         notes,
-        expires_at: None,
-        grace_period: 0,
+        expires_at,
+        grace_period,
     };
 
     save_escrow(env, escrow_id, &escrow, None);
+    if let Some(expiry) = expires_at {
+        save_pending_expiry(env, escrow_id, expiry, grace_period);
+    }
     save_basket_tokens(env, escrow_id, &basket);
 
     storage::append_vendor_escrow_index(env, &seller, escrow_id);
@@ -939,23 +1040,8 @@ impl Escrow {
         let mut escrow = load_escrow(&env, escrow_id)?;
 
         let buyer = escrow.buyer.clone();
-        let is_payee = {
-            let mut found = false;
-            for i in 0..escrow.payees.inner.len() {
-                if caller
-                    == escrow
-                        .payees
-                        .inner
-                        .get(i)
-                        .ok_or(ContractError::IndexOutOfBounds)?
-                        .address
-                {
-                    found = true;
-                    break;
-                }
-            }
-            found
-        };
+        let is_buyer = buyer.as_ref() == Some(&caller);
+        let is_payee = crate::auth_guard::require_payee(&escrow, &caller).is_ok();
 
         let is_seller_recovery_fallback = in_recovery_mode && buyer.is_none() && is_payee;
         if in_recovery_mode && !is_seller_recovery_fallback {
@@ -964,6 +1050,7 @@ impl Escrow {
         }
 
         if !is_payee && buyer.as_ref() != Some(&caller) {
+        if !is_payee && !is_buyer {
             return Err(ContractError::NotAuthorized);
         }
 
@@ -1102,25 +1189,8 @@ impl Escrow {
             .get(0)
             .ok_or(ContractError::IndexOutOfBounds)?
             .clone();
-        let is_authorized = {
-            let mut found = false;
-            for i in 0..escrow.payees.inner.len() {
-                let payee = escrow
-                    .payees
-                    .inner
-                    .get(i)
-                    .ok_or(ContractError::IndexOutOfBounds)?;
-                if caller == payee.address {
-                    found = true;
-                    break;
-                }
-            }
-            found
-        };
 
-        if !is_authorized {
-            return Err(ContractError::NotAuthorizedSeller);
-        }
+        crate::auth_guard::require_seller(&escrow, &caller)?;
 
         // The seller may mark shipped from `Funded`, or from `RefundRequested`
         // to override an outstanding buyer refund request (issue #730).
@@ -1353,13 +1423,7 @@ impl Escrow {
         crate::internal::ensure_not_expired(&env, escrow_id)?;
         let mut escrow = load_escrow(&env, escrow_id)?;
 
-        let buyer = escrow
-            .buyer
-            .clone()
-            .ok_or(ContractError::EscrowHasNoBuyer)?;
-        if caller != buyer {
-            return Err(ContractError::NotAuthorizedBuyer);
-        }
+        crate::auth_guard::require_buyer(&escrow, &caller)?;
 
         if escrow.state != EscrowState::Shipped {
             return Err(terminal_state_error(
@@ -1612,129 +1676,29 @@ impl Escrow {
             }
         }
 
-        validate_escrow_fee_bps(fee_bps)?;
-        validate_shipping_window(shipping_window)?;
-
-        let notes = notes.unwrap_or_else(|| String::from_str(&env, ""));
-        if notes.len() > MAX_NOTES_LEN {
-            return Err(ContractError::InputTooLong);
-        }
-
-        if let Some(expiry) = expires_at {
-            if expiry <= env.ledger().timestamp() {
-                return Err(ContractError::InvalidExpiration);
-            }
-        }
-
-        if resolver == seller {
-            return Err(ContractError::ConflictingRoles);
-        }
-        if let Some(ref b) = buyer {
-            if b == &seller || b == &resolver {
-                return Err(ContractError::ConflictingRoles);
-            }
-        }
-
-        // Issue #829: Check resolver strict registry (same as create_escrow_internal).
-        // When strict mode is enabled, only approved resolvers may be used.
-        if crate::storage::read_global_config(&env).state_flags
-            & crate::types::GLOBAL_CONFIG_FLAG_RESOLVER_STRICT
-            != 0
-        {
-            let approved: soroban_sdk::Vec<Address> = env
-                .storage()
-                .instance()
-                .get(&DataKey::ApprovedResolvers)
-                .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-            if !contains(&approved, &resolver) {
-                return Err(ContractError::UnauthorizedResolver);
-            }
-        }
-
-        for token in tokens.iter() {
-            is_token_allowed(&env, &token)?;
-        }
-
-        if let Some(expires_at) = expires_at {
-            if expires_at <= env.ledger().timestamp() {
-                return Err(ContractError::InvalidExpiration);
-            }
-            expires_at
-                .checked_add(grace_period)
-                .ok_or(ContractError::ArithmeticOverflow)?;
-        }
-
-        let escrow_id = crate::next_escrow_id(&env)?;
-
-        let primary_amount = amounts.get(0).ok_or(ContractError::BasketTokenMismatch)?;
-        let primary_token = tokens.get(0).ok_or(ContractError::BasketTokenMismatch)?;
-
-        let mut basket_payees = Vec::new(&env);
-        basket_payees.push_back(Payee {
-            address: seller.clone(),
-            bps: 10_000,
-        });
-        let escrow = EscrowData {
-            payees: BoundedPayees {
-                inner: basket_payees,
-            },
-            buyer: buyer.clone(),
-            resolvers: ResolverSet::Single(resolver.clone()),
-            token: primary_token,
-            amount: primary_amount,
-            fee_bps,
-            resolver_fee_bps: 0,
-            platform_fee_bps: 0,
-            arbitration_fee_bps: 0,
-            shipping_window,
-            packed_timestamps: 0,
-            state: EscrowState::Pending,
-            shipped_at: 0,
-            delivered_at: None,
-            tracking_id: None,
-            notes,
-            expires_at,
-            // No `grace_period` parameter on this function yet — see the
-            // doc comment above `create_basket_escrow` for why this is a
-            // known gap rather than an intentional basket-specific choice.
-            grace_period: 0,
-        };
-
-        save_escrow(&env, escrow_id, &escrow, None);
-
-        if let Some(expiry) = expires_at {
-            save_pending_expiry(&env, escrow_id, expiry, 0);
-        }
-
-        // Persist all basket tokens/amounts alongside the primary Escrow
-        let mut basket_entries: Vec<TokenEntry> = Vec::new(&env);
+        // Fee caps, shipping window, grace period, expiry, notes, roles,
+        // strict-resolver and token-allowlist checks all live in the shared
+        // `create_basket_escrow_core` pipeline.
+        let mut entries: Vec<TokenEntry> = Vec::new(&env);
         for i in 0..tokens.len() {
             let token = tokens.get(i).ok_or(ContractError::IndexOutOfBounds)?;
             let amount = amounts.get(i).ok_or(ContractError::IndexOutOfBounds)?;
-            basket_entries.push_back(TokenEntry { token, amount });
-        }
-        save_basket_tokens(&env, escrow_id, &BoundedBasket::try_new(basket_entries)?);
-
-        if let Some(expires_at) = expires_at {
-            let schedule = crate::ExpirySchedule {
-                expires_at,
-                grace_period,
-            };
-            let key = DataKey::PendingExpiry(escrow_id);
-            let ext = get_ttl_extension(&env);
-            env.storage().persistent().set(&key, &schedule);
-            env.storage().persistent().extend_ttl(&key, ext / 2, ext);
+            entries.push_back(TokenEntry { token, amount });
         }
 
-        let mut vendor_escrows = storage::read_vendor_escrow_index(&env, &seller);
-        vendor_escrows.push_back(escrow_id);
-        storage::write_vendor_escrow_index(&env, &seller, &vendor_escrows);
-        storage::append_vendor_escrow_index(&env, &seller, escrow_id);
-
-        increment_sharded_counter(&env, COUNTER_KIND_CREATED, escrow_id)?;
-        emit_basket_escrow_created(&env, escrow_id, seller, tokens.len());
-
-        Ok(escrow_id)
+        create_basket_escrow_core(
+            &env,
+            seller,
+            buyer,
+            ResolverSet::Single(resolver),
+            entries,
+            fee_bps,
+            0,
+            shipping_window,
+            notes,
+            expires_at,
+            grace_period,
+        )
     }
 
     /// Creates a multi-token ("basket") escrow whose dispute resolver is an
@@ -1774,13 +1738,11 @@ impl Escrow {
         resolver_fee_bps: u32,
         shipping_window: u64,
         notes: Option<String>,
+        expires_at: Option<u64>,
+        grace_period: u64,
     ) -> Result<u64, ContractError> {
         auth!(seller);
         ensure_action_not_paused(&env, Symbol::new(&env, "create_basket_escrow_multi"))?;
-
-        validate_escrow_fee_bps(fee_bps)?;
-        validate_resolver_fee_bps(resolver_fee_bps)?;
-        validate_shipping_window(shipping_window)?;
 
         let entries =
             build_basket_entries(&env, &primary_token, primary_amount, &tokens, &amounts)?;
@@ -1799,24 +1761,26 @@ impl Escrow {
         let mut payees = Vec::new(&env);
         payees.push_back(Payee {
             address: seller.clone(),
-            bps: 10_000,
+            bps: BASIS_POINTS,
         });
-        validate_resolvers(
-            &resolver_set,
-            &BoundedPayees { inner: payees },
-            buyer.as_ref(),
-        )?;
+        let payees = BoundedPayees { inner: payees };
+        validate_resolvers(&resolver_set, &payees, buyer.as_ref())?;
 
-        persist_basket_escrow(
+        create_basket_escrow_core(
             &env,
             seller,
             buyer,
-            resolver_set,
+            ResolverSet::Multi(crate::types::MultiResolver {
+                resolvers,
+                threshold,
+            }),
             entries,
             fee_bps,
             resolver_fee_bps,
             shipping_window,
             notes,
+            expires_at,
+            grace_period,
         )
     }
 
@@ -1855,13 +1819,11 @@ impl Escrow {
         resolver_fee_bps: u32,
         shipping_window: u64,
         notes: Option<String>,
+        expires_at: Option<u64>,
+        grace_period: u64,
     ) -> Result<u64, ContractError> {
         auth!(seller);
         ensure_action_not_paused(&env, Symbol::new(&env, "create_basket_escrow_fallback"))?;
-
-        validate_escrow_fee_bps(fee_bps)?;
-        validate_resolver_fee_bps(resolver_fee_bps)?;
-        validate_shipping_window(shipping_window)?;
 
         let entries =
             build_basket_entries(&env, &primary_token, primary_amount, &tokens, &amounts)?;
@@ -1880,24 +1842,27 @@ impl Escrow {
         let mut payees = Vec::new(&env);
         payees.push_back(Payee {
             address: seller.clone(),
-            bps: 10_000,
+            bps: BASIS_POINTS,
         });
-        validate_resolvers(
-            &resolver_set,
-            &BoundedPayees { inner: payees },
-            buyer.as_ref(),
-        )?;
+        let payees = BoundedPayees { inner: payees };
+        validate_resolvers(&resolver_set, &payees, buyer.as_ref())?;
 
-        persist_basket_escrow(
+        create_basket_escrow_core(
             &env,
             seller,
             buyer,
-            resolver_set,
+            ResolverSet::Fallback(crate::types::FallbackResolver {
+                primary: primary_resolver,
+                backup: backup_resolver,
+                dispute_deadline,
+            }),
             entries,
             fee_bps,
             resolver_fee_bps,
             shipping_window,
             notes,
+            expires_at,
+            grace_period,
         )
     }
 
@@ -1964,7 +1929,10 @@ impl Escrow {
             ));
         }
 
-        crate::internal::ensure_funding_not_expired(&env, escrow_id)?;
+        // Expiry (custom `expires_at`, `PendingExpiry` schedule and blanket
+        // `PENDING_EXPIRY_WINDOW`) is validated exactly once, reusing the
+        // already-loaded escrow (Issues #1156, #1441).
+        crate::internal::ensure_escrow_funding_not_expired(&env, escrow_id, &escrow)?;
 
         // Security: buyer must differ from every payee (seller) and every
         // resolver in the set. Mirrors the identical check in fund_escrow and
@@ -1984,20 +1952,6 @@ impl Escrow {
         }
 
         let now = env.ledger().timestamp();
-        crate::internal::ensure_not_expired(&env, escrow_id)?;
-
-        let created_at = crate::internal::escrow_created_at(&env, escrow_id);
-        let blanket_deadline = created_at
-            .checked_add(crate::PENDING_EXPIRY_WINDOW)
-            .ok_or(ContractError::ArithmeticOverflow)?;
-        if now > blanket_deadline {
-            return Err(ContractError::EscrowExpired);
-        }
-        // Expiry: PendingExpiry schedule + blanket PENDING_EXPIRY_WINDOW,
-        // shared with fund_escrow via the internal::ensure_funding_not_expired
-        // helper (Issue #1156). Without this, basket escrows could be funded
-        // after the pending window expired.
-        crate::internal::ensure_funding_not_expired(&env, escrow_id)?;
 
         if let Some(ref expected_buyer) = escrow.buyer {
             if &buyer != expected_buyer {

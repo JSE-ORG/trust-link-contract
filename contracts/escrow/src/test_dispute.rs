@@ -729,6 +729,45 @@ fn buyer_and_resolver_can_submit_evidence() {
 }
 
 #[test]
+fn evidence_pages_and_count_match_the_log() {
+    let fx = disputed_fixture();
+    for i in 0_u8..2 {
+        fx.client.submit_dispute_evidence(
+            &fx.seller,
+            &fx.id,
+            &BytesN::from_array(&fx.env, &[i + 1; 32]),
+            &soroban_sdk::Bytes::from_slice(&fx.env, &[b'a' + i]),
+        );
+    }
+
+    fx.client
+        .resolve_dispute(&fx.resolver, &fx.id, &crate::ResolutionType::Release);
+    fx.client.appeal_dispute(&fx.buyer, &fx.id);
+    fx.client.submit_dispute_evidence(
+        &fx.seller,
+        &fx.id,
+        &BytesN::from_array(&fx.env, &[3; 32]),
+        &soroban_sdk::Bytes::from_slice(&fx.env, b"c"),
+    );
+
+    assert_eq!(fx.client.get_dispute_evidence_count(&fx.id), 3);
+    let page = fx.client.get_dispute_evidence_page(&fx.id, &1, &2);
+    assert_eq!(page.len(), 2);
+    assert_eq!(
+        page.get(0).unwrap().description,
+        soroban_sdk::Bytes::from_slice(&fx.env, b"b"),
+    );
+    assert_eq!(
+        page.get(1).unwrap().description,
+        soroban_sdk::Bytes::from_slice(&fx.env, b"c"),
+    );
+    assert!(fx
+        .client
+        .get_dispute_evidence_page(&fx.id, &u32::MAX, &u32::MAX)
+        .is_empty());
+}
+
+#[test]
 fn outsider_cannot_submit_evidence() {
     let fx = disputed_fixture();
     let outsider = Address::generate(&fx.env);
@@ -907,15 +946,17 @@ fn test_split_resolution_50_50_pays_both_sides_with_no_stranded_funds() {
     let fee_bal = tc.balance(&fee_collector);
     let contract_bal = tc.balance(&contract_id);
 
-    // Net principal = everything that is not a fee.
-    let net = amount - fee_bal;
+    // The 1% protocol fee is accrued in the contract; the collector holds 0.
+    let protocol_fee = amount * 100 / 10_000;
+    let net = amount - protocol_fee;
+    assert_eq!(fee_bal, 0);
     assert_eq!(seller_bal, net * 5_000 / 10_000, "payee gets 50% of net");
     assert_eq!(buyer_bal, net - seller_bal, "buyer gets the remainder");
 
     // Invariants: payee_net + buyer_net == net, and zero stroops stranded.
     assert_eq!(seller_bal + buyer_bal, net);
-    assert_eq!(seller_bal + buyer_bal + fee_bal, amount);
-    assert_eq!(contract_bal, 0);
+    assert_eq!(seller_bal + buyer_bal + contract_bal, amount);
+    assert_eq!(contract_bal, protocol_fee);
 }
 
 #[test]
@@ -941,7 +982,8 @@ fn test_split_resolution_extremes_match_release_and_refund() {
             assert_eq!(tc.balance(&seller), 0);
             assert!(tc.balance(&buyer) > 0);
         }
-        assert_eq!(tc.balance(&contract_id), 0);
+        // The 1% protocol fee (100 of 10_001) is accrued in the contract.
+        assert_eq!(tc.balance(&contract_id), 100);
     }
 }
 
