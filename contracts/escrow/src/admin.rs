@@ -17,7 +17,8 @@ use crate::{
     TimelockOperation, TimelockProposal, *,
 };
 use soroban_sdk::{
-    contractimpl, xdr::ToXdr, Address, BytesN, Env, IntoVal, Symbol, TryFromVal, Val, Vec,
+    contractimpl, xdr::ToXdr, Address, BytesN, ContractExecutable, Env, IntoVal, Symbol,
+    TryFromVal, Val, Vec,
 };
 
 pub const ADMIN_TIMELOCK_DELAY_SECONDS: u64 = 24 * 60 * 60;
@@ -1189,7 +1190,7 @@ impl Escrow {
         };
 
         env.deployer()
-            .update_current_contract_wasm(new_wasm_hash.clone());
+            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash.clone()));
         emit_contract_upgraded(&env, admin, new_wasm_hash);
         let _ = version; // version is embedded in the history record
         Ok(())
@@ -2352,7 +2353,8 @@ impl Escrow {
         if caller != admin {
             return Err(ContractError::NotAuthorized);
         }
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
+        env.deployer()
+            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
         Ok(())
     }
 
