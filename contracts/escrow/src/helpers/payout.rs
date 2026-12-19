@@ -262,9 +262,18 @@ pub(crate) fn payout(env: &Env, token_addr: &Address, recipient: &Address, amoun
 }
 
 /// Like [`transfer_basket_with_fees`], but for a `Split(split_bps)` dispute
-/// resolution: the protocol and platform fees are taken from the gross
-/// `amount` exactly as for a full settlement, then the remaining net is split
-/// between `payee` (`split_bps`) and `buyer` (the remainder) via [`split_net`].
+/// resolution: the gross `amount` is divided between `payee` (`split_bps`)
+/// and `buyer` (the remainder) via [`split_net`], and the protocol and
+/// platform fees — computed on the gross `amount` exactly as for a full
+/// settlement — are deducted from the *payee* share first (issue #1416).
+///
+/// The buyer's split share is fee-free whenever the payee share can cover the
+/// fees; only when `payee_gross < protocol_fee + platform_fee` does the
+/// unavoidable shortfall spill onto the buyer share, which keeps
+/// `payee_net + buyer_net + protocol_fee + platform_fee == amount` exact for
+/// every input (a `Split(0)` resolution therefore degrades to a taxed refund
+/// instead of reverting). `payout` skips any zero share, so strict tokens
+/// that reject zero-value transfers are never called with one.
 pub(crate) fn transfer_basket_split_with_fees(
     env: &Env,
     token_addr: &Address,
@@ -282,12 +291,20 @@ pub(crate) fn transfer_basket_split_with_fees(
         Some(_) => calculate_fee(amount, platform_fee_bps)?,
         None => 0,
     };
-    let net_amount = amount
-        .checked_sub(protocol_fee)
-        .ok_or(ContractError::AmountCalculationOverflow)?
-        .checked_sub(platform_fee)
+    let total_fee = protocol_fee
+        .checked_add(platform_fee)
         .ok_or(ContractError::AmountCalculationOverflow)?;
-    let (payee_net, buyer_net) = split_net(net_amount, split_bps)?;
+
+    let (payee_gross, _) = split_net(amount, split_bps)?;
+    // Fees come out of the seller share first; the buyer only absorbs the
+    // part the seller share cannot cover (see doc comment). `max(0)` floors
+    // the share — `saturating_sub` alone can still go negative.
+    let payee_net = payee_gross.saturating_sub(total_fee).max(0);
+    let buyer_net = amount
+        .checked_sub(payee_net)
+        .ok_or(ContractError::AmountCalculationOverflow)?
+        .checked_sub(total_fee)
+        .ok_or(ContractError::AmountCalculationOverflow)?;
 
     payout(env, token_addr, payee, payee_net);
     payout(env, token_addr, buyer, buyer_net);
@@ -376,8 +393,19 @@ pub fn calculate_dispute_allocations(
             amount: net_amount,
         }),
         ResolutionType::Split(split_bps) => {
-            // Two net payouts: payee_net + buyer_net == net_amount.
-            let (payee_net, buyer_net) = split_net(net_amount, *split_bps)?;
+            // Seller-side fee precedence (issue #1416): the gross principal is
+            // split fee-free, then the protocol fee is deducted from the
+            // payee share first; the buyer absorbs only the shortfall the
+            // payee share cannot cover. `payee_net + buyer_net + protocol_fee
+            // == escrow.amount` always holds.
+            let (payee_gross, _) = split_net(escrow.amount, *split_bps)?;
+            let payee_net = payee_gross.saturating_sub(protocol_fee).max(0);
+            let buyer_net = escrow
+                .amount
+                .checked_sub(payee_net)
+                .ok_or(ContractError::AmountCalculationOverflow)?
+                .checked_sub(protocol_fee)
+                .ok_or(ContractError::AmountCalculationOverflow)?;
             let buyer = escrow
                 .buyer
                 .clone()

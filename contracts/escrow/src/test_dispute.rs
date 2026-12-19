@@ -851,6 +851,59 @@ fn evidence_log_is_capped() {
     );
 }
 
+/// Issue #1417: evidence submissions are namespaced per appeal round, so a
+/// saturated round-0 log does not blind the parties during an appeal.
+#[test]
+fn evidence_log_is_namespaced_per_appeal_round() {
+    let fx = disputed_fixture();
+    let hash = |b: u8| BytesN::from_array(&fx.env, &[b; 32]);
+    let desc = |b: u8| soroban_sdk::Bytes::from_slice(&fx.env, &[b]);
+
+    // Round 0: fill the cap, then the next submission is rejected.
+    for i in 0..crate::MAX_EVIDENCE_ENTRIES {
+        fx.client.submit_dispute_evidence(
+            &fx.seller,
+            &fx.id,
+            &hash(i as u8 + 1),
+            &desc(i as u8 + 1),
+        );
+    }
+    assert_eq!(
+        fx.client
+            .try_submit_dispute_evidence(&fx.seller, &fx.id, &hash(9), &desc(9)),
+        Err(Ok(crate::ContractError::EvidenceLimitReached))
+    );
+
+    // Resolve and appeal: the appeal reopens a fresh evidence budget.
+    fx.client
+        .resolve_dispute(&fx.resolver, &fx.id, &crate::ResolutionType::Refund);
+    fx.client.appeal_dispute(&fx.buyer, &fx.id);
+    assert_eq!(fx.client.get_dispute(&fx.id).unwrap().appeal_count, 1);
+
+    for i in 0..crate::MAX_EVIDENCE_ENTRIES {
+        fx.client.submit_dispute_evidence(
+            &fx.seller,
+            &fx.id,
+            &hash(10 + i as u8),
+            &desc(10 + i as u8),
+        );
+    }
+    assert_eq!(
+        fx.client
+            .try_submit_dispute_evidence(&fx.seller, &fx.id, &hash(20), &desc(20)),
+        Err(Ok(crate::ContractError::EvidenceLimitReached))
+    );
+
+    // The query returns every round in chronological order: 5 + 5 entries.
+    let log = fx.client.get_dispute_evidence(&fx.id);
+    assert_eq!(log.len(), crate::MAX_EVIDENCE_ENTRIES * 2);
+    assert_eq!(log.get(0).unwrap().description, desc(1));
+    assert_eq!(log.get(4).unwrap().description, desc(5));
+    assert_eq!(log.get(5).unwrap().description, desc(10));
+    assert_eq!(log.get(9).unwrap().description, desc(14));
+    assert_eq!(fx.client.get_dispute_evidence_count(&fx.id), 10);
+}
+
 /// Issue #1206: an all-zero evidence hash is rejected; non-zero digests pass.
 #[test]
 fn test_raise_dispute_rejects_all_zero_evidence_hash() {
@@ -961,13 +1014,24 @@ fn test_split_resolution_50_50_pays_both_sides_with_no_stranded_funds() {
 
     // The 1% protocol fee is accrued in the contract; the collector holds 0.
     let protocol_fee = amount * 100 / 10_000;
-    let net = amount - protocol_fee;
+    let payee_gross = amount * 5_000 / 10_000;
+    // Issue #1416: the principal is split fee-free first, then the protocol
+    // fee comes out of the seller (payee) share; the buyer's share is
+    // refunded untaxed.
     assert_eq!(fee_bal, 0);
-    assert_eq!(seller_bal, net * 5_000 / 10_000, "payee gets 50% of net");
-    assert_eq!(buyer_bal, net - seller_bal, "buyer gets the remainder");
+    assert_eq!(
+        seller_bal,
+        payee_gross - protocol_fee,
+        "payee share is taxed"
+    );
+    assert_eq!(
+        buyer_bal,
+        amount - payee_gross,
+        "buyer share stays fee-free"
+    );
 
-    // Invariants: payee_net + buyer_net == net, and zero stroops stranded.
-    assert_eq!(seller_bal + buyer_bal, net);
+    // Invariants: payee_net + buyer_net + protocol_fee == amount, zero stranded.
+    assert_eq!(seller_bal + buyer_bal + protocol_fee, amount);
     assert_eq!(seller_bal + buyer_bal + contract_bal, amount);
     assert_eq!(contract_bal, protocol_fee);
 }

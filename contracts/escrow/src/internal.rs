@@ -133,34 +133,46 @@ fn count_votes_for(
     Ok(count)
 }
 
-/// Simple-majority fallback used once a multi-resolver vote has been
-/// deadlocked past `DISPUTE_DEADLOCK_WINDOW`. Returns whichever side holds
-/// strictly more votes; a perfect tie (including a vote set with no clear
-/// winner) resolves to `Refund`, which is the conservative default because it
-/// returns the escrowed principal to the buyer rather than paying it out.
-pub(crate) fn tally_votes_majority(votes: &Vec<ResolverVote>) -> ResolutionType {
-    // The leader is the resolution with the strictly highest number of
-    // identical votes (`Split(a)` and `Split(b)` are distinct options). Any
-    // tie for the lead falls back to `Refund`.
-    let mut leader = ResolutionType::Refund;
-    let mut leader_count = 0u32;
-    let mut tied = false;
-
+/// Weighted deadlock fallback used once a multi-resolver vote can no longer
+/// reach its threshold — either because `DISPUTE_DEADLOCK_WINDOW` elapsed with
+/// a split vote, or because every committee member has voted and no exact
+/// resolution can reach the threshold (issue #1419).
+///
+/// Every cast vote maps to a seller-side basis-point weight:
+/// `Release → 10_000`, `Refund → 0`, `Split(bps) → bps`. The fallback
+/// resolution is `Split(floor(sum / vote_count))` — the average seller share
+/// across *all* votes, so `Split` votes contribute proportionally instead of
+/// collapsing into an arbitrary Release/Refund bucket. The result is clamped
+/// to the meaningful range: an average of `0` resolves to `Refund`, an average
+/// of `>= 10_000` resolves to `Release`, and anything in between yields
+/// `Split(avg)` with `avg` strictly inside `1..=9_999`.
+pub(crate) fn tally_votes_deadlock(votes: &Vec<ResolverVote>) -> ResolutionType {
+    let mut weight_sum: u64 = 0;
+    let mut vote_count: u64 = 0;
     for vote in votes.iter() {
-        let count = count_votes_for(votes, &vote.resolution).unwrap_or(u32::MAX);
-        if count > leader_count {
-            leader = vote.resolution.clone();
-            leader_count = count;
-            tied = false;
-        } else if count == leader_count && vote.resolution != leader {
-            tied = true;
-        }
+        let weight: u64 = match &vote.resolution {
+            ResolutionType::Release => u64::from(BASIS_POINTS),
+            ResolutionType::Refund => 0,
+            // `Split(bps)` is validated to `bps <= BASIS_POINTS` at vote time;
+            // the min is defence in depth against a corrupted vote record.
+            ResolutionType::Split(bps) => u64::from(*bps).min(u64::from(BASIS_POINTS)),
+        };
+        weight_sum = weight_sum.saturating_add(weight);
+        vote_count = vote_count.saturating_add(1);
     }
 
-    if tied {
+    if vote_count == 0 {
+        return ResolutionType::Refund;
+    }
+
+    let average = weight_sum / vote_count;
+    if average >= u64::from(BASIS_POINTS) {
+        ResolutionType::Release
+    } else if average == 0 {
         ResolutionType::Refund
     } else {
-        leader
+        // `average` is in `1..=9_999` here, inside the strict Split bounds.
+        ResolutionType::Split(u32::try_from(average).unwrap_or(u32::MAX))
     }
 }
 #[allow(dead_code)]
@@ -955,10 +967,25 @@ pub(crate) fn extend_escrow_ttl(env: &Env, escrow_id: u64) -> Result<(), Contrac
         DataKey::PendingExpiry(escrow_id),
         DataKey::ResolverVotes(escrow_id),
         DataKey::BasketTokens(escrow_id),
+        DataKey::BasketTokensV2(escrow_id),
         DataKey::DeliveryProposal(escrow_id),
+        DataKey::EvidenceLog(escrow_id),
+        DataKey::EvidenceCount(escrow_id),
     ] {
         if persistent.has(&key) {
             persistent.extend_ttl(&key, ext, ext);
+        }
+    }
+
+    // Evidence submitted in appeal rounds `>= 1` lives under one
+    // `EvidenceLogRound` key per round; extend each round that exists (issue
+    // #1417). `appeal_count` bounds the loop (`<= MAX_MAX_APPEALS`).
+    if let Ok(dispute) = load_dispute(env, escrow_id) {
+        for round in 1..=dispute.appeal_count {
+            let key = DataKey::EvidenceLogRound(escrow_id, round);
+            if persistent.has(&key) {
+                persistent.extend_ttl(&key, ext, ext);
+            }
         }
     }
 

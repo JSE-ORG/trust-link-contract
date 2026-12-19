@@ -41,6 +41,23 @@ fn buyer_and_seller(escrow: &EscrowData) -> Result<(Address, Address), ContractE
     Ok((buyer, seller))
 }
 
+/// Concatenates the dispute evidence logs of every appeal round in
+/// chronological order: round 0 (the pre-appeal submissions under
+/// `DataKey::EvidenceLog`) followed by rounds `1..=appeal_count` (issue
+/// #1417). Escrows without a dispute record only ever have round-0 entries.
+fn read_all_evidence(env: &Env, escrow_id: u64) -> Vec<EvidenceEntry> {
+    let mut all = crate::storage::read_evidence_log(env, escrow_id);
+    if let Ok(dispute) = load_dispute(env, escrow_id) {
+        for round in 1..=dispute.appeal_count {
+            let log = crate::storage::read_evidence_round(env, escrow_id, round);
+            for entry in log.iter() {
+                all.push_back(entry);
+            }
+        }
+    }
+    all
+}
+
 /// Returns the address of the first resolver whose recorded vote matches
 /// `resolution`, used to attribute a deadlock-fallback resolution.
 fn voter_for(votes: &Vec<ResolverVote>, resolution: &ResolutionType) -> Option<Address> {
@@ -169,8 +186,15 @@ impl Escrow {
     /// escrow, otherwise `NotAuthorized`. The escrow must be `Disputed`
     /// (`InvalidState` otherwise). `description` longer than
     /// `MAX_DESCRIPTION_LEN` reverts with `InputTooLong`, and a log already
-    /// holding `MAX_EVIDENCE_ENTRIES` entries reverts with
-    /// `EvidenceLimitReached`. Emits `dispute_evidence_submitted`.
+    /// holding `MAX_EVIDENCE_ENTRIES` entries *in the current appeal round*
+    /// reverts with `EvidenceLimitReached`.
+    ///
+    /// Evidence is namespaced per appeal round (issue #1417): entries
+    /// submitted while `DisputeData::appeal_count == r` are stored under
+    /// round `r`, so each appeal reopens a fresh `MAX_EVIDENCE_ENTRIES` budget
+    /// instead of inheriting a saturated round-0 log. `get_dispute_evidence`
+    /// returns every round in chronological order. Emits
+    /// `dispute_evidence_submitted`.
     pub fn submit_dispute_evidence(
         env: Env,
         caller: Address,
@@ -210,14 +234,25 @@ impl Escrow {
             return Err(ContractError::InputTooLong);
         }
 
+        // A `Disputed` escrow always has a dispute record; the appeal count
+        // selects which round's evidence budget this submission consumes.
+        let dispute = load_dispute(&env, escrow_id)?;
+        let round = dispute.appeal_count;
+
         let entry = EvidenceEntry {
             submitter: caller.clone(),
             timestamp: env.ledger().timestamp(),
             evidence_hash: evidence_hash.clone(),
             description: description.clone(),
         };
-        let entry_count =
-            crate::storage::append_evidence(&env, escrow_id, &entry, MAX_EVIDENCE_ENTRIES)?;
+        crate::storage::append_evidence_round(
+            &env,
+            escrow_id,
+            round,
+            &entry,
+            MAX_EVIDENCE_ENTRIES,
+        )?;
+        let entry_count = crate::storage::read_evidence_count(&env, escrow_id);
 
         emit_dispute_evidence_submitted(
             &env,
@@ -231,15 +266,18 @@ impl Escrow {
     }
 
     /// Returns the additional evidence entries submitted for `escrow_id` via
-    /// `submit_dispute_evidence`, oldest first. The buyer's initial evidence
-    /// from `raise_dispute` lives on the dispute record (`get_dispute`).
+    /// `submit_dispute_evidence`, oldest first, across *all* appeal rounds
+    /// (round 0 entries followed by each appealed round's entries in order —
+    /// issue #1417). The buyer's initial evidence from `raise_dispute` lives
+    /// on the dispute record (`get_dispute`).
     pub fn get_dispute_evidence(env: Env, escrow_id: u64) -> Vec<EvidenceEntry> {
-        crate::storage::read_evidence_log(&env, escrow_id)
+        read_all_evidence(&env, escrow_id)
     }
 
-    /// Returns one page of additional dispute evidence, oldest first.
-    /// `limit` is clamped to `MAX_IDS_PER_QUERY`; an out-of-range `start`
-    /// returns an empty page. Returns `EscrowNotFound` for an unknown escrow.
+    /// Returns one page of additional dispute evidence across all appeal
+    /// rounds, oldest first. `limit` is clamped to `MAX_IDS_PER_QUERY`; an
+    /// out-of-range `start` returns an empty page. Returns `EscrowNotFound`
+    /// for an unknown escrow.
     pub fn get_dispute_evidence_page(
         env: Env,
         escrow_id: u64,
@@ -247,7 +285,7 @@ impl Escrow {
         limit: u32,
     ) -> Result<Vec<EvidenceEntry>, ContractError> {
         load_escrow(&env, escrow_id)?;
-        let log = crate::storage::read_evidence_log(&env, escrow_id);
+        let log = read_all_evidence(&env, escrow_id);
         let mut page = Vec::new(&env);
         let start = start.min(log.len());
         let end = start
@@ -524,9 +562,26 @@ impl Escrow {
         }
         match (&resolution, &buyer_split) {
             (ResolutionType::Split(split_bps), Some(buyer)) => {
-                // payee_net + buyer_net == payout_amount: nothing is stranded.
-                let (payee_net, buyer_net) =
-                    crate::helpers::payout::split_net(payout_amount, *split_bps)?;
+                // Seller-side fee precedence (issue #1416): the principal is
+                // split fee-free first, then `total_fees` (platform + protocol)
+                // is deducted from the payee share. The buyer's share is
+                // refunded untaxed whenever the payee share can cover the
+                // fees; only an unavoidable shortfall (`payee_gross <
+                // total_fees`, e.g. `Split(0)`) spills onto the buyer so that
+                // `payee_net + buyer_net + total_fees == escrow.amount` holds
+                // exactly. `payout` skips zero shares, so strict tokens that
+                // reject 0-amount transfers are never called.
+                let (payee_gross, _) =
+                    crate::helpers::payout::split_net(escrow.amount, *split_bps)?;
+                // `max(0)` floors the share: `saturating_sub` alone can still
+                // go negative when the payee share is smaller than the fees.
+                let payee_net = payee_gross.saturating_sub(total_fees).max(0);
+                let buyer_net = escrow
+                    .amount
+                    .checked_sub(payee_net)
+                    .ok_or(ContractError::InsufficientBalance)?
+                    .checked_sub(total_fees)
+                    .ok_or(ContractError::InsufficientBalance)?;
                 payout(&env, &escrow.token, &recipient, payee_net);
                 payout(&env, &escrow.token, buyer, buyer_net);
                 crate::internal::payout_basket_tokens_split(
@@ -853,18 +908,22 @@ impl Escrow {
         Ok(())
     }
 
-    /// Permissionless, time-based escape hatch for a multi-resolver deadlock.
-    /// Once `DISPUTE_DEADLOCK_WINDOW` has elapsed since the dispute was raised
-    /// with votes cast but no threshold reached, resolves by simple majority;
-    /// a perfect tie resolves to `Refund`. The resolver fee (if any) is paid
-    /// to a resolver who backed the winning side.
+    /// Permissionless escape hatch for a multi-resolver deadlock. Once
+    /// `DISPUTE_DEADLOCK_WINDOW` has elapsed since the dispute was raised
+    /// with votes cast but no threshold reached — *or* immediately once every
+    /// committee member has voted, since no further vote can arrive (issue
+    /// #1419) — resolves by weighted average: each vote maps to a seller-side
+    /// basis-point weight (`Release → 10_000`, `Refund → 0`,
+    /// `Split(bps) → bps`) and the resolution is `Split` of the integer mean,
+    /// clamped to `Release`/`Refund` at the extremes. The resolver fee (if
+    /// any) is paid to a resolver who backed the winning side.
     ///
     /// Reverts with `InvalidState` if the escrow is not `Disputed` (including
     /// when a prior call already moved it to `PendingFinalization`) or the
     /// dispute is not `Active`, `DisputeNotDeadlocked` if the window has not
-    /// strictly elapsed or the votes already meet the threshold, or
-    /// `NoResolverVotes` when no resolver voted (that resolver-inaction case is
-    /// handled by `claim_dispute_timeout`).
+    /// strictly elapsed and not all resolvers have voted, or `NoResolverVotes`
+    /// when no resolver voted (that resolver-inaction case is handled by
+    /// `claim_dispute_timeout`).
     ///
     /// Idempotency / CEI: every guard below runs before any tallying or event
     /// emission, and `execute_resolution_transition` persists the
@@ -884,15 +943,6 @@ impl Escrow {
             return Err(ContractError::InvalidState);
         }
 
-        let deadline = dispute_data
-            .disputed_at
-            .checked_add(crate::DISPUTE_DEADLOCK_WINDOW)
-            .ok_or(ContractError::ArithmeticOverflow)?;
-        // The window must have strictly elapsed: `now == deadline` is rejected.
-        if env.ledger().timestamp() <= deadline {
-            return Err(ContractError::DisputeNotDeadlocked);
-        }
-
         let votes = load_resolver_votes(&env, escrow_id);
         if votes.is_empty() {
             return Err(ContractError::NoResolverVotes);
@@ -904,8 +954,31 @@ impl Escrow {
             return Err(ContractError::DisputeNotDeadlocked);
         }
 
-        let resolution = tally_votes_majority(&votes);
-        let actor = voter_for(&votes, &resolution).ok_or(ContractError::NoResolverVotes)?;
+        // The deadlock window must have strictly elapsed (`now == deadline` is
+        // rejected) — unless every committee member has already voted, in
+        // which case no additional vote can change the outcome and the
+        // fallback may run immediately (issue #1419).
+        let deadline = dispute_data
+            .disputed_at
+            .checked_add(crate::DISPUTE_DEADLOCK_WINDOW)
+            .ok_or(ContractError::ArithmeticOverflow)?;
+        let all_voted = votes.len() >= escrow.resolvers.count();
+        if env.ledger().timestamp() <= deadline && !all_voted {
+            return Err(ContractError::DisputeNotDeadlocked);
+        }
+
+        // Weighted-average fallback: `Split(bps)` votes contribute their `bps`
+        // rather than collapsing into a Release/Refund bucket, and a
+        // unanimous lean resolves directly to `Release`/`Refund` while a
+        // mixed vote yields `Split(avg)` with `avg` in `1..=9_999` (issue
+        // #1416 Part B / #1419 Part A).
+        let resolution = tally_votes_deadlock(&votes);
+        // A synthetic `Split(avg)` may match no recorded vote exactly, so fall
+        // back to the first voter for `resolved_by` attribution; either way a
+        // non-empty vote set always yields an actor.
+        let actor = voter_for(&votes, &resolution)
+            .or_else(|| votes.get(0).map(|vote| vote.resolver.clone()))
+            .ok_or(ContractError::NoResolverVotes)?;
         execute_resolution_transition(
             &env,
             escrow_id,
@@ -914,17 +987,30 @@ impl Escrow {
             resolution,
             votes,
             true,
-            None,
+            // Canonical marker so indexers can distinguish a deadlock-fallback
+            // ruling from a resolver-supplied reason (issue #1416 Part B).
+            Some(Symbol::new(&env, "DEADLOCK")),
             Bytes::new(&env),
         )
     }
 
-    /// Admin override to cancel an escrow in `PendingFinalization`.
+    /// Cancels an escrow in `PendingFinalization` by mutual agreement of the
+    /// buyer and the primary seller (payee).
     ///
-    /// Provides an escape hatch when appeals have maxed out or finalization bugs occur,
-    /// preventing funds from remaining indefinitely locked in `PendingFinalization`.
-    /// Transitions state to `Refunded`, refunds buyer principal and basket tokens,
-    /// and emits `escrow_canceled`.
+    /// Both parties must authorize the same call (`buyer.require_auth()` and
+    /// `seller.require_auth()`), mirroring `mutual_cancel`: neither side can
+    /// unwind a pending resolver ruling unilaterally. Gated by
+    /// `ensure_action_not_paused`, so a global or per-action pause blocks it.
+    /// The unconditional admin escape hatch is
+    /// [`Escrow::admin_cancel_finalization`]. Reverts with
+    /// `NotPendingFinalization` unless the escrow awaits finalization.
+    ///
+    /// On success the escrow transitions to `Canceled`, the provisional
+    /// arbitration/resolver fees recorded by the resolution transition are
+    /// restored to `escrow.amount`, the full principal and every basket token
+    /// are refunded to the buyer, and the dispute is marked `Resolved` with
+    /// its resolution cleared. Emits `escrow_canceled` with `cancelled_by`
+    /// set to `caller`.
     pub fn cancel_pending_finalization(
         env: Env,
         caller: Address,
@@ -932,62 +1018,121 @@ impl Escrow {
     ) -> Result<(), ContractError> {
         caller.require_auth();
         ensure_action_not_paused(&env, Symbol::new(&env, "cancel_pending_finalization"))?;
-        require_admin_caller(&env, &caller)?;
-        let mut escrow = load_escrow(&env, escrow_id)?;
+        let escrow = load_escrow(&env, escrow_id)?;
 
         if escrow.state != EscrowState::PendingFinalization {
             return Err(ContractError::NotPendingFinalization);
         }
 
-        let buyer = escrow
-            .buyer
-            .clone()
-            .ok_or(ContractError::EscrowHasNoBuyer)?;
+        let (buyer, seller_addr) = buyer_and_seller(&escrow)?;
+        // Dual authorization: the unwind of a pending ruling takes both
+        // parties' consent in a single call (same pattern as `mutual_cancel`).
+        buyer.require_auth();
+        seller_addr.require_auth();
 
-        let prev_state = escrow.state.clone();
-        escrow.state = EscrowState::Refunded;
-        record_escrow_refunded(&env, escrow_id)?;
-
-        if let Ok(mut dispute) = load_dispute(&env, escrow_id) {
-            dispute.status = DisputeStatus::Resolved;
-            dispute.resolved_by = Some(caller.clone());
-            dispute.set_resolution(ResolutionType::Refund);
-            dispute.resolved_at = env.ledger().timestamp();
-            save_dispute(&env, escrow_id, &dispute);
-        }
-
-        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
-            .ok_or(ContractError::InvalidStateTransition)?;
-
-        payout(&env, &escrow.token, &buyer, escrow.amount);
-        payout_basket_tokens(&env, escrow_id, &buyer, None)?;
-
-        let first_payee_addr = escrow
-            .payees
-            .get(0)
-            .ok_or(ContractError::IndexOutOfBounds)?
-            .address
-            .clone();
-
-        emit_escrow_canceled(
-            &env,
-            escrow_id,
-            transition_index,
-            first_payee_addr,
-            caller,
-            prev_state,
-            escrow.state.clone(),
-        );
-
-        Ok(())
+        execute_cancel_pending_finalization(&env, escrow_id, &caller)
     }
 
-    /// Admin override alias for `cancel_pending_finalization`.
+    /// Admin override to cancel an escrow in `PendingFinalization`.
+    ///
+    /// Unconditional escape hatch for the cases the co-signed
+    /// `cancel_pending_finalization` cannot cover — e.g. an unresponsive
+    /// party, exhausted appeals, or a finalization bug — so funds never stay
+    /// locked in `PendingFinalization` forever. Requires the stored admin
+    /// (`require_admin_caller`) and is gated only by the per-action admin
+    /// pause (`ensure_admin_action_not_paused`), deliberately ignoring the
+    /// global pause flag so the admin can still unwind escrows during an
+    /// incident. Shares [`execute_cancel_pending_finalization`] with the
+    /// co-signed path; `cancelled_by` in the emitted `escrow_canceled` event
+    /// records the admin address.
     pub fn admin_cancel_finalization(
         env: Env,
         caller: Address,
         escrow_id: u64,
     ) -> Result<(), ContractError> {
-        Self::cancel_pending_finalization(env, caller, escrow_id)
+        caller.require_auth();
+        ensure_admin_action_not_paused(&env, "admin_cancel_finalization")?;
+        require_admin_caller(&env, &caller)?;
+        execute_cancel_pending_finalization(&env, escrow_id, &caller)
     }
+}
+
+/// Shared core of `cancel_pending_finalization` and
+/// `admin_cancel_finalization` (issue #1418): transitions a
+/// `PendingFinalization` escrow to `Canceled`, restores the provisional
+/// arbitration/resolver fees that `execute_resolution_transition` deducted
+/// from `escrow.amount` (they were never transferred, so restoring them keeps
+/// `escrow.amount` equal to the custodied principal — the refund therefore
+/// returns *everything*, leaving no unallocated residual), marks the dispute
+/// resolved with its resolution cleared, refunds the full primary amount and
+/// every basket token to the buyer, and emits `escrow_canceled` with
+/// `cancelled_by = actor` so indexers can distinguish a party-agreed cancel
+/// from an admin-forced one.
+fn execute_cancel_pending_finalization(
+    env: &Env,
+    escrow_id: u64,
+    actor: &Address,
+) -> Result<(), ContractError> {
+    let mut escrow = load_escrow(env, escrow_id)?;
+
+    if escrow.state != EscrowState::PendingFinalization {
+        return Err(ContractError::NotPendingFinalization);
+    }
+
+    let buyer = escrow
+        .buyer
+        .clone()
+        .ok_or(ContractError::EscrowHasNoBuyer)?;
+    let seller_addr = escrow
+        .payees
+        .get(0)
+        .ok_or(ContractError::IndexOutOfBounds)?
+        .address
+        .clone();
+
+    // Restore the provisional dispute fees before refunding: they were
+    // deducted from `escrow.amount` at resolution time but never transferred,
+    // so the contract still custodies `escrow.amount + a + r`. Adding them
+    // back makes the refund equal the full funded principal (same restore as
+    // `appeal_dispute`).
+    let mut dispute = load_dispute(env, escrow_id).ok();
+    if let Some(ref d) = dispute {
+        escrow.amount = escrow
+            .amount
+            .checked_add(d.arbitration_fee)
+            .ok_or(ContractError::ArithmeticError)?
+            .checked_add(d.resolver_fee)
+            .ok_or(ContractError::ArithmeticError)?;
+    }
+
+    let prev_state = escrow.state.clone();
+    escrow.state = EscrowState::Canceled;
+    record_escrow_refunded(env, escrow_id)?;
+
+    if let Some(ref mut d) = dispute {
+        d.status = DisputeStatus::Resolved;
+        d.clear_resolution();
+        d.resolved_by = Some(actor.clone());
+        d.resolved_at = env.ledger().timestamp();
+        save_dispute(env, escrow_id, d);
+    }
+
+    let transition_index = save_escrow(env, escrow_id, &escrow, Some(&prev_state))
+        .ok_or(ContractError::InvalidStateTransition)?;
+
+    // ── INTERACTIONS (external token transfers) — state already persisted ──
+    payout(env, &escrow.token, &buyer, escrow.amount);
+    payout_basket_tokens(env, escrow_id, &buyer, None)?;
+
+    emit_escrow_canceled(
+        env,
+        escrow_id,
+        transition_index,
+        seller_addr,
+        actor.clone(),
+        prev_state,
+        escrow.state.clone(),
+    );
+
+    Ok(())
 }

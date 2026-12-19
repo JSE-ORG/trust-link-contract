@@ -1534,6 +1534,124 @@ fn multi_resolver_basket_dispute_votes_and_settles_all_tokens() {
     assert_eq!(client.get_escrow(&escrow_id).state, EscrowState::Completed);
 }
 
+/// Issue #1416 Part C / #1419: a deadlocked multi-resolver basket escrow is
+/// resolved by `resolve_deadlocked_dispute` into a weighted `Split`, and
+/// `finalize_dispute` settles the primary AND every basket token with the
+/// protocol + platform fees deducted seller-side-first. Every unit is
+/// conserved across seller, buyer, fee collector (accumulator), and treasury.
+#[test]
+fn deadlock_split_finalization_settles_basket_with_seller_side_fees() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(1_000_000);
+
+    let contract_id = env.register(Escrow, ());
+    let client = EscrowClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let fee_collector = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    client.initialize(&admin, &fee_collector, &0_u32);
+    // The public 2-step treasury flow cannot install the *first* treasury, so
+    // seed it through the internal writer (same approach as the #1219 tests).
+    env.as_contract(&contract_id, || {
+        crate::internal::write_treasury(&env, &treasury);
+    });
+    client.set_platform_fee(&admin, &50_u32); // 0.5%
+
+    let seller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let primary = make_token(&env);
+    let b = make_token(&env);
+
+    let resolvers = [
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+    let resolver_refs: std::vec::Vec<&Address> = resolvers.iter().collect();
+
+    // 1% protocol fee on every token; no arbitration/resolver fees.
+    let id = client.create_basket_escrow_multi(
+        &seller,
+        &Some(buyer.clone()),
+        &vec_addr(&env, &resolver_refs),
+        &3_u32,
+        &primary.address,
+        &10_000_i128,
+        &vec_addr(&env, &[&b.address]),
+        &vec_i128(&env, &[2_000_i128]),
+        &100_u32,
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+
+    primary.admin.mint(&buyer, &10_000);
+    b.admin.mint(&buyer, &2_000);
+    client.fund_basket_escrow(&id, &buyer);
+
+    client.raise_dispute(
+        &buyer,
+        &id,
+        &soroban_sdk::Symbol::new(&env, "OTHER"),
+        &soroban_sdk::Bytes::from_slice(&env, b"basket deadlock"),
+        &soroban_sdk::BytesN::from_array(&env, &[0xcd; 32]),
+    );
+
+    // Incompatible votes: no exact-type quorum is reachable, and with all
+    // three committee members voted the deadlock fallback runs immediately.
+    client.vote(&resolvers[0], &id, &crate::ResolutionType::Release);
+    client.vote(&resolvers[1], &id, &crate::ResolutionType::Refund);
+    client.vote(&resolvers[2], &id, &crate::ResolutionType::Split(6_000));
+    client.resolve_deadlocked_dispute(&id);
+    assert_eq!(
+        client.get_dispute(&id).unwrap().resolution_reason,
+        Some(soroban_sdk::symbol_short!("DEADLOCK"))
+    );
+
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + crate::APPEAL_WINDOW + 1);
+    client.finalize_dispute(&admin, &id);
+    assert_eq!(client.get_escrow(&id).state, EscrowState::Completed);
+
+    // Weighted average (10000 + 0 + 6000) / 3 = 5333 -> Split(5333).
+    //
+    // Primary (10_000): protocol fee 100 + platform fee 50 = 150 total,
+    // deducted from the payee share: payee_gross 5333 -> payee_net 5183,
+    // buyer_net 4667. The 100 protocol fee stays accrued in the contract.
+    assert_eq!(primary.token.balance(&seller), 5_183);
+    assert_eq!(primary.token.balance(&buyer), 4_667);
+    assert_eq!(primary.token.balance(&treasury), 50);
+    assert_eq!(primary.token.balance(&contract_id), 100);
+    assert_eq!(primary.token.balance(&fee_collector), 0);
+
+    // Basket token (2_000): protocol 20 + platform 10 = 30 total.
+    // payee_gross = floor(2000 * 5333 / 10000) = 1066 -> payee_net 1036,
+    // buyer_net 934. Same seller-side-first precedence as the primary.
+    assert_eq!(b.token.balance(&seller), 1_036);
+    assert_eq!(b.token.balance(&buyer), 934);
+    assert_eq!(b.token.balance(&treasury), 10);
+    assert_eq!(b.token.balance(&contract_id), 20);
+
+    // Exact conservation on both tokens.
+    assert_eq!(
+        primary.token.balance(&seller)
+            + primary.token.balance(&buyer)
+            + primary.token.balance(&treasury)
+            + primary.token.balance(&contract_id),
+        10_000
+    );
+    assert_eq!(
+        b.token.balance(&seller)
+            + b.token.balance(&buyer)
+            + b.token.balance(&treasury)
+            + b.token.balance(&contract_id),
+        2_000
+    );
+}
+
 #[test]
 fn create_basket_escrow_fallback_settles_basket_on_backup_refund() {
     let fx = setup();
