@@ -9,13 +9,12 @@ use crate::ResolutionType;
 /// Increment this constant whenever a field is added, removed, or renamed in
 /// any event struct.  Consumers can use it to guard against decoding stale
 /// snapshots with the wrong XDR shape.
-pub const EVENT_SCHEMA_VERSION: u32 = 4;
+pub const EVENT_SCHEMA_VERSION: u32 = 6;
 
 /// Event topic/data schemas used by the escrow contract.
 ///
-/// Each emitter publishes a single-symbol topic and a structured data payload.
-/// The topic symbol is the canonical event name and the payload is the data XDR
-/// stored by the Soroban event log.
+/// Each emitter publishes two short symbols identifying the event category and
+/// action. The Soroban event log stores the remaining fields in the payload.
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,7 +25,7 @@ pub struct FeeUpdated {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Fee"), symbol_short!("Updated"),)`, data: `FeeUpdated`.
+/// Topic: `(symbol_short!("Fee"), symbol_short!("Updated"))`, data: `FeeUpdated`.
 pub fn emit_fee_updated(env: &Env, old_fee_bps: u32, new_fee_bps: u32) {
     env.events().publish(
         (symbol_short!("Fee"), symbol_short!("Updated")),
@@ -48,7 +47,7 @@ pub struct ProtocolFeeUpdated {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("ProtoFee"), symbol_short!("Updated"),)`, data: `ProtocolFeeUpdated`.
+/// Topic: `(symbol_short!("ProtoFee"), symbol_short!("Updated"))`, data: `ProtocolFeeUpdated`.
 pub fn emit_protocol_fee_updated(env: &Env, old_fee_bps: u32, new_fee_bps: u32) {
     env.events().publish(
         (symbol_short!("ProtoFee"), symbol_short!("Updated")),
@@ -70,7 +69,7 @@ pub struct ArbitrationFeeUpdated {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("ArbFee"), symbol_short!("Updated"),)`, data: `ArbitrationFeeUpdated`.
+/// Topic: `(symbol_short!("ArbFee"), symbol_short!("Updated"))`, data: `ArbitrationFeeUpdated`.
 pub fn emit_arbitration_fee_updated(env: &Env, old_fee_bps: u32, new_fee_bps: u32) {
     env.events().publish(
         (symbol_short!("ArbFee"), symbol_short!("Updated")),
@@ -92,7 +91,7 @@ pub struct AdminRotated {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Admin"), symbol_short!("Rotated"),)`, data: `AdminRotated`.
+/// Topic: `(symbol_short!("Admin"), symbol_short!("Rotated"))`, data: `AdminRotated`.
 pub fn emit_admin_rotated(env: &Env, old_admin: Address, new_admin: Address) {
     env.events().publish(
         (symbol_short!("Admin"), symbol_short!("Rotated")),
@@ -113,14 +112,10 @@ pub struct ContractPausedEvent {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Contract"), symbol_short!("Paused"), admin.clone(),)`, data: `ContractPausedEvent`.
+/// Topic: `(symbol_short!("Contract"), symbol_short!("Paused"))`, data: `ContractPausedEvent`.
 pub fn emit_contract_paused(env: &Env, admin: Address) {
     env.events().publish(
-        (
-            symbol_short!("Contract"),
-            symbol_short!("Paused"),
-            admin.clone(),
-        ),
+        (symbol_short!("Contract"), symbol_short!("Paused")),
         ContractPausedEvent {
             schema_version: EVENT_SCHEMA_VERSION,
             admin,
@@ -137,14 +132,10 @@ pub struct ContractUnpausedEvent {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Contract"), symbol_short!("Unpaused"), admin.clone(),)`, data: `ContractUnpausedEvent`.
+/// Topic: `(symbol_short!("Contract"), symbol_short!("Unpaused"))`, data: `ContractUnpausedEvent`.
 pub fn emit_contract_unpaused(env: &Env, admin: Address) {
     env.events().publish(
-        (
-            symbol_short!("Contract"),
-            symbol_short!("Unpaused"),
-            admin.clone(),
-        ),
+        (symbol_short!("Contract"), symbol_short!("Unpaused")),
         ContractUnpausedEvent {
             schema_version: EVENT_SCHEMA_VERSION,
             admin,
@@ -158,6 +149,8 @@ pub fn emit_contract_unpaused(env: &Env, admin: Address) {
 pub struct EscrowCreated {
     pub schema_version: u32,
     pub escrow_id: u64,
+    /// Zero-based sequence of this state transition within the escrow.
+    pub transition_index: u32,
     pub seller: Address,
     pub resolver: Address,
     pub token: Address,
@@ -170,11 +163,12 @@ pub struct EscrowCreated {
     pub new_state: crate::EscrowState,
 }
 
-/// Topic: `(symbol_short!("Escrow"), symbol_short!("Created"), seller.clone(), resolver.clone())`, data: `EscrowCreated`.
+/// Topic: `(symbol_short!("Escrow"), symbol_short!("Created"))`, data: `EscrowCreated`.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_escrow_created(
     env: &Env,
     escrow_id: u64,
+    transition_index: u32,
     seller: Address,
     resolver: Address,
     token: Address,
@@ -186,15 +180,11 @@ pub fn emit_escrow_created(
     new_state: crate::EscrowState,
 ) {
     env.events().publish(
-        (
-            symbol_short!("Escrow"),
-            symbol_short!("Created"),
-            seller.clone(),
-            resolver.clone(),
-        ),
+        (symbol_short!("Escrow"), symbol_short!("Created")),
         EscrowCreated {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
+            transition_index,
             seller,
             resolver,
             token,
@@ -214,6 +204,8 @@ pub fn emit_escrow_created(
 pub struct EscrowFunded {
     pub schema_version: u32,
     pub escrow_id: u64,
+    /// Zero-based sequence of this state transition within the escrow.
+    pub transition_index: u32,
     pub buyer: Address,
     pub amount: i128,
     pub timestamp: u64,
@@ -224,10 +216,11 @@ pub struct EscrowFunded {
     pub basket_tokens: Option<soroban_sdk::Vec<(Address, i128)>>,
 }
 
-/// Topic: `(symbol_short!("Escrow"), symbol_short!("Funded"), escrow_id, buyer.clone())`, data: `EscrowFunded`.
+/// Topic: `(symbol_short!("Escrow"), symbol_short!("Funded"))`, data: `EscrowFunded`.
 pub fn emit_escrow_funded(
     env: &Env,
     escrow_id: u64,
+    transition_index: u32,
     buyer: Address,
     amount: i128,
     prev_state: crate::EscrowState,
@@ -235,15 +228,11 @@ pub fn emit_escrow_funded(
     basket_tokens: Option<soroban_sdk::Vec<(Address, i128)>>,
 ) {
     env.events().publish(
-        (
-            symbol_short!("Escrow"),
-            symbol_short!("Funded"),
-            escrow_id,
-            buyer.clone(),
-        ),
+        (symbol_short!("Escrow"), symbol_short!("Funded")),
         EscrowFunded {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
+            transition_index,
             buyer,
             amount,
             timestamp: env.ledger().timestamp(),
@@ -259,6 +248,8 @@ pub fn emit_escrow_funded(
 pub struct EscrowShipped {
     pub schema_version: u32,
     pub escrow_id: u64,
+    /// Zero-based sequence of this state transition within the escrow.
+    pub transition_index: u32,
     pub seller: Address,
     pub tracking_id: String,
     pub timestamp: u64,
@@ -266,24 +257,22 @@ pub struct EscrowShipped {
     pub new_state: crate::EscrowState,
 }
 
-/// Topic: `(symbol_short!("Escrow"), symbol_short!("Shipped"), seller.clone(),)`, data: `EscrowShipped`.
+/// Topic: `(symbol_short!("Escrow"), symbol_short!("Shipped"))`, data: `EscrowShipped`.
 pub fn emit_escrow_shipped(
     env: &Env,
     escrow_id: u64,
+    transition_index: u32,
     seller: Address,
     tracking_id: String,
     prev_state: crate::EscrowState,
     new_state: crate::EscrowState,
 ) {
     env.events().publish(
-        (
-            symbol_short!("Escrow"),
-            symbol_short!("Shipped"),
-            seller.clone(),
-        ),
+        (symbol_short!("Escrow"), symbol_short!("Shipped")),
         EscrowShipped {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
+            transition_index,
             seller,
             tracking_id,
             timestamp: env.ledger().timestamp(),
@@ -301,7 +290,7 @@ pub struct DeliveryRecorded {
     pub delivered_at: u64,
 }
 
-/// Topic: `(symbol_short!("Escrow"), symbol_short!("Delivered"),)`, data: `DeliveryRecorded`.
+/// Topic: `(symbol_short!("Escrow"), symbol_short!("Delivered"))`, data: `DeliveryRecorded`.
 pub fn emit_delivery_recorded(env: &Env, escrow_id: u64, delivered_at: u64) {
     env.events().publish(
         (symbol_short!("Escrow"), symbol_short!("Delivered")),
@@ -318,6 +307,8 @@ pub fn emit_delivery_recorded(env: &Env, escrow_id: u64, delivered_at: u64) {
 pub struct EscrowCompleted {
     pub schema_version: u32,
     pub escrow_id: u64,
+    /// Zero-based sequence of this state transition within the escrow.
+    pub transition_index: u32,
     pub recipient: Address,
     /// Gross escrowed amount **before** the protocol fee. This is not the
     /// amount transferred to `recipient`: the net payout is
@@ -325,33 +316,36 @@ pub struct EscrowCompleted {
     pub amount: i128,
     /// Protocol fee rate, in basis points, that was applied to `amount`.
     pub fee_bps: u32,
+    /// Number of payees that co-signed this release. `0` for completions that
+    /// were not driven by `co_signed_release` (e.g. `confirm_delivery`).
+    pub co_signed_payees: u32,
     pub timestamp: u64,
     pub prev_state: crate::EscrowState,
     pub new_state: crate::EscrowState,
 }
 
-/// Topic: `(symbol_short!("Escrow"), symbol_short!("Completed"), recipient.clone(),)`, data: `EscrowCompleted`.
+/// Topic: `(symbol_short!("Escrow"), symbol_short!("Completed"))`, data: `EscrowCompleted`.
 pub fn emit_escrow_completed(
     env: &Env,
     escrow_id: u64,
+    transition_index: u32,
     recipient: Address,
     amount: i128,
     fee_bps: u32,
+    co_signed_payees: u32,
     prev_state: crate::EscrowState,
     new_state: crate::EscrowState,
 ) {
     env.events().publish(
-        (
-            symbol_short!("Escrow"),
-            symbol_short!("Completed"),
-            recipient.clone(),
-        ),
+        (symbol_short!("Escrow"), symbol_short!("Completed")),
         EscrowCompleted {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
+            transition_index,
             recipient,
             amount,
             fee_bps,
+            co_signed_payees,
             timestamp: env.ledger().timestamp(),
             prev_state,
             new_state,
@@ -364,6 +358,8 @@ pub fn emit_escrow_completed(
 pub struct DisputeRaised {
     pub schema_version: u32,
     pub escrow_id: u64,
+    /// Zero-based sequence of this state transition within the escrow.
+    pub transition_index: u32,
     pub buyer: Address,
     pub reason: Symbol,
     pub description: Bytes,
@@ -373,11 +369,12 @@ pub struct DisputeRaised {
     pub new_state: crate::EscrowState,
 }
 
-/// Topic: `(symbol_short!("Dispute"), symbol_short!("Raised"), buyer.clone(),)`, data: `DisputeRaised`.
+/// Topic: `(symbol_short!("Dispute"), symbol_short!("Raised"))`, data: `DisputeRaised`.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_dispute_raised(
     env: &Env,
     escrow_id: u64,
+    transition_index: u32,
     buyer: Address,
     reason: Symbol,
     description: Bytes,
@@ -386,14 +383,11 @@ pub fn emit_dispute_raised(
     new_state: crate::EscrowState,
 ) {
     env.events().publish(
-        (
-            symbol_short!("Dispute"),
-            symbol_short!("Raised"),
-            buyer.clone(),
-        ),
+        (symbol_short!("Dispute"), symbol_short!("Raised")),
         DisputeRaised {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
+            transition_index,
             buyer,
             reason,
             description,
@@ -410,6 +404,8 @@ pub fn emit_dispute_raised(
 pub struct DisputeResolved {
     pub schema_version: u32,
     pub escrow_id: u64,
+    /// Zero-based sequence of this state transition within the escrow.
+    pub transition_index: u32,
     pub resolver: Address,
     pub resolution: ResolutionType,
     pub recipient: Address,
@@ -428,11 +424,12 @@ pub struct DisputeResolved {
     pub new_state: crate::EscrowState,
 }
 
-/// Topic: `(symbol_short!("Dispute"), symbol_short!("Resolved"), resolver.clone(),)`, data: `DisputeResolved`.
+/// Topic: `(symbol_short!("Dispute"), symbol_short!("Resolved"))`, data: `DisputeResolved`.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_dispute_resolved(
     env: &Env,
     escrow_id: u64,
+    transition_index: u32,
     resolver: Address,
     resolution: ResolutionType,
     recipient: Address,
@@ -444,14 +441,11 @@ pub fn emit_dispute_resolved(
     new_state: crate::EscrowState,
 ) {
     env.events().publish(
-        (
-            symbol_short!("Dispute"),
-            symbol_short!("Resolved"),
-            resolver.clone(),
-        ),
+        (symbol_short!("Dispute"), symbol_short!("Resolved")),
         DisputeResolved {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
+            transition_index,
             resolver,
             resolution,
             recipient,
@@ -478,7 +472,7 @@ pub struct ResolverVoteRecorded {
     pub voted_at: u64,
 }
 
-/// Topic: `(\"resolver_vote_recorded\",)`, data: `ResolverVoteRecorded`.
+/// Topic: `(symbol_short!("Resolver"), symbol_short!("Voted"))`, data: `ResolverVoteRecorded`.
 pub fn emit_resolver_vote_recorded(
     env: &Env,
     escrow_id: u64,
@@ -488,7 +482,7 @@ pub fn emit_resolver_vote_recorded(
     threshold: u32,
 ) {
     env.events().publish(
-        (Symbol::new(env, "resolver_vote_recorded"),),
+        (symbol_short!("Resolver"), symbol_short!("Voted")),
         ResolverVoteRecorded {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
@@ -506,6 +500,8 @@ pub fn emit_resolver_vote_recorded(
 pub struct AutoReleased {
     pub schema_version: u32,
     pub escrow_id: u64,
+    /// Zero-based sequence of this state transition within the escrow.
+    pub transition_index: u32,
     pub seller: Address,
     pub amount: i128,
     pub fee_bps: u32,
@@ -514,10 +510,11 @@ pub struct AutoReleased {
     pub new_state: crate::EscrowState,
 }
 
-/// Topic: `(symbol_short!("Escrow"), symbol_short!("Released"), seller.clone(),)`, data: `AutoReleased`.
+/// Topic: `(symbol_short!("Escrow"), symbol_short!("Released"))`, data: `AutoReleased`.
 pub fn emit_auto_released(
     env: &Env,
     escrow_id: u64,
+    transition_index: u32,
     seller: Address,
     amount: i128,
     fee_bps: u32,
@@ -525,14 +522,11 @@ pub fn emit_auto_released(
     new_state: crate::EscrowState,
 ) {
     env.events().publish(
-        (
-            symbol_short!("Escrow"),
-            symbol_short!("Released"),
-            seller.clone(),
-        ),
+        (symbol_short!("Escrow"), symbol_short!("Released")),
         AutoReleased {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
+            transition_index,
             seller,
             amount,
             fee_bps,
@@ -548,6 +542,8 @@ pub fn emit_auto_released(
 pub struct EscrowCanceled {
     pub schema_version: u32,
     pub escrow_id: u64,
+    /// Zero-based sequence of this state transition within the escrow.
+    pub transition_index: u32,
     pub seller: Address,
     /// Address that actually initiated the cancellation (buyer or a payee/seller).
     /// `seller` always reflects the escrow's seller; `cancelled_by` reflects the caller.
@@ -557,27 +553,25 @@ pub struct EscrowCanceled {
     pub new_state: crate::EscrowState,
 }
 
-/// Topic: `(symbol_short!("Escrow"), symbol_short!("Canceled"), cancelled_by.clone(),)`, data: `EscrowCanceled`.
+/// Topic: `(symbol_short!("Escrow"), symbol_short!("Canceled"))`, data: `EscrowCanceled`.
 ///
 /// `seller` is the escrow's seller (first payee). `cancelled_by` is the caller that
 /// triggered the cancellation, which may be the buyer rather than the seller.
 pub fn emit_escrow_canceled(
     env: &Env,
     escrow_id: u64,
+    transition_index: u32,
     seller: Address,
     cancelled_by: Address,
     prev_state: crate::EscrowState,
     new_state: crate::EscrowState,
 ) {
     env.events().publish(
-        (
-            symbol_short!("Escrow"),
-            symbol_short!("Canceled"),
-            cancelled_by.clone(),
-        ),
+        (symbol_short!("Escrow"), symbol_short!("Canceled")),
         EscrowCanceled {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
+            transition_index,
             seller,
             cancelled_by,
             timestamp: env.ledger().timestamp(),
@@ -592,6 +586,8 @@ pub fn emit_escrow_canceled(
 pub struct EscrowExpired {
     pub schema_version: u32,
     pub escrow_id: u64,
+    /// Zero-based sequence of this state transition within the escrow.
+    pub transition_index: u32,
     pub buyer: Address,
     pub amount: i128,
     pub timestamp: u64,
@@ -599,7 +595,7 @@ pub struct EscrowExpired {
     pub new_state: crate::EscrowState,
 }
 
-/// Topic: `(symbol_short!("Escrow"), symbol_short!("Expired"), buyer.clone(),)`, data: `EscrowExpired`.
+/// Topic: `(symbol_short!("Escrow"), symbol_short!("Expired"))`, data: `EscrowExpired`.
 ///
 /// Emitted by `reclaim_expired` once the buyer's principal (and any basket
 /// tokens) have been transferred back and the escrow has transitioned to
@@ -607,20 +603,18 @@ pub struct EscrowExpired {
 pub fn emit_escrow_expired(
     env: &Env,
     escrow_id: u64,
+    transition_index: u32,
     buyer: Address,
     amount: i128,
     prev_state: crate::EscrowState,
     new_state: crate::EscrowState,
 ) {
     env.events().publish(
-        (
-            symbol_short!("Escrow"),
-            symbol_short!("Expired"),
-            buyer.clone(),
-        ),
+        (symbol_short!("Escrow"), symbol_short!("Expired")),
         EscrowExpired {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
+            transition_index,
             buyer,
             amount,
             timestamp: env.ledger().timestamp(),
@@ -635,20 +629,23 @@ pub fn emit_escrow_expired(
 pub struct EscrowAutoCanceled {
     pub schema_version: u32,
     pub escrow_id: u64,
+    /// Zero-based sequence of this state transition within the escrow.
+    pub transition_index: u32,
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Escrow"), symbol_short!("AutoCncl"),)`, data: `EscrowAutoCanceled`.
+/// Topic: `(symbol_short!("Escrow"), symbol_short!("AutoCncl"))`, data: `EscrowAutoCanceled`.
 ///
 /// Emitted by `auto_cancel_pending`. Unlike `emit_escrow_canceled`, there is
 /// no `cancelled_by` actor — this is a permissionless keeper action, not
 /// attributable to a specific counterparty.
-pub fn emit_escrow_auto_canceled(env: &Env, escrow_id: u64) {
+pub fn emit_escrow_auto_canceled(env: &Env, escrow_id: u64, transition_index: u32) {
     env.events().publish(
         (symbol_short!("Escrow"), symbol_short!("AutoCncl")),
         EscrowAutoCanceled {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
+            transition_index,
             timestamp: env.ledger().timestamp(),
         },
     );
@@ -664,7 +661,7 @@ pub struct ContractInitialized {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Contract"), symbol_short!("Init"),)`, data: `ContractInitialized`.
+/// Topic: `(symbol_short!("Contract"), symbol_short!("Init"))`, data: `ContractInitialized`.
 pub fn emit_contract_initialized(
     env: &Env,
     admin: Address,
@@ -693,7 +690,7 @@ pub struct ResolverRotated {
     pub rotated_at: u64,
 }
 
-/// Topic: `(symbol_short!("Resolver"), symbol_short!("Rotated"),)`, data: `ResolverRotated`.
+/// Topic: `(symbol_short!("Resolver"), symbol_short!("Rotated"))`, data: `ResolverRotated`.
 pub fn emit_resolver_rotated(
     env: &Env,
     escrow_id: u64,
@@ -725,7 +722,7 @@ pub struct DisputeEvidenceSubmitted {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Dispute"), symbol_short!("Evidence"), submitter.clone(),)`, data: `DisputeEvidenceSubmitted`.
+/// Topic: `(symbol_short!("Dispute"), symbol_short!("Evidence"))`, data: `DisputeEvidenceSubmitted`.
 pub fn emit_dispute_evidence_submitted(
     env: &Env,
     escrow_id: u64,
@@ -735,11 +732,7 @@ pub fn emit_dispute_evidence_submitted(
     entry_count: u32,
 ) {
     env.events().publish(
-        (
-            symbol_short!("Dispute"),
-            symbol_short!("Evidence"),
-            submitter.clone(),
-        ),
+        (symbol_short!("Dispute"), symbol_short!("Evidence")),
         DisputeEvidenceSubmitted {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
@@ -763,7 +756,7 @@ pub struct ResolverSanctioned {
     pub sanctioned_at: u64,
 }
 
-/// Topic: `(symbol_short!("Resolver"), symbol_short!("Sanction"),)`, data: `ResolverSanctioned`.
+/// Topic: `(symbol_short!("Resolver"), symbol_short!("Sanction"))`, data: `ResolverSanctioned`.
 pub fn emit_resolver_sanctioned(
     env: &Env,
     escrow_id: u64,
@@ -788,20 +781,18 @@ pub fn emit_resolver_sanctioned(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TokenAllowlistUpdated {
     pub schema_version: u32,
+    pub token: Address,
     pub added: bool,
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Token"), symbol_short!("Allowlist"), token.clone(),)`, data: `TokenAllowlistUpdated`.
+/// Topic: `(symbol_short!("Token"), symbol_short!("Allowlist"))`, data: `TokenAllowlistUpdated`.
 pub fn emit_token_allowlist_updated(env: &Env, token: Address, added: bool) {
     env.events().publish(
-        (
-            symbol_short!("Token"),
-            symbol_short!("Allowlist"),
-            token.clone(),
-        ),
+        (symbol_short!("Token"), symbol_short!("Allowlist")),
         TokenAllowlistUpdated {
             schema_version: EVENT_SCHEMA_VERSION,
+            token,
             added,
             timestamp: env.ledger().timestamp(),
         },
@@ -816,7 +807,7 @@ pub struct AllowlistToggled {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Allowlist"), symbol_short!("Toggled"),)`, data: `AllowlistToggled`.
+/// Topic: `(symbol_short!("Allowlist"), symbol_short!("Toggled"))`, data: `AllowlistToggled`.
 pub fn emit_allowlist_toggled(env: &Env, enabled: bool) {
     env.events().publish(
         (symbol_short!("Allowlist"), symbol_short!("Toggled")),
@@ -833,6 +824,8 @@ pub fn emit_allowlist_toggled(env: &Env, enabled: bool) {
 pub struct DisputePendingFinalization {
     pub schema_version: u32,
     pub escrow_id: u64,
+    /// Zero-based sequence of this state transition within the escrow.
+    pub transition_index: u32,
     pub resolver: Address,
     pub resolution: crate::ResolutionType,
     pub amount: i128,
@@ -843,10 +836,11 @@ pub struct DisputePendingFinalization {
     pub resolution_reason: Option<Symbol>,
 }
 
-/// Topic: `(symbol_short!("Dispute"), symbol_short!("Pending"), resolver.clone(),)`, data: `DisputePendingFinalization`.
+/// Topic: `(symbol_short!("Dispute"), symbol_short!("Pending"))`, data: `DisputePendingFinalization`.
 pub fn emit_dispute_pending_finalization(
     env: &Env,
     escrow_id: u64,
+    transition_index: u32,
     resolver: Address,
     resolution: crate::ResolutionType,
     amount: i128,
@@ -854,14 +848,11 @@ pub fn emit_dispute_pending_finalization(
     resolution_reason: Option<Symbol>,
 ) {
     env.events().publish(
-        (
-            symbol_short!("Dispute"),
-            symbol_short!("Pending"),
-            resolver.clone(),
-        ),
+        (symbol_short!("Dispute"), symbol_short!("Pending")),
         DisputePendingFinalization {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
+            transition_index,
             resolver,
             resolution,
             amount,
@@ -877,6 +868,8 @@ pub fn emit_dispute_pending_finalization(
 pub struct DisputeAppealed {
     pub schema_version: u32,
     pub escrow_id: u64,
+    /// Zero-based sequence of this state transition within the escrow.
+    pub transition_index: u32,
     pub appellant: Address,
     pub timestamp: u64,
     /// Exact appeal fee deducted from the appellant for this round (0 when the
@@ -889,24 +882,22 @@ pub struct DisputeAppealed {
     pub fee_basis: i128,
 }
 
-/// Topic: `(symbol_short!("Dispute"), symbol_short!("Appealed"), appellant.clone(),)`, data: `DisputeAppealed`.
+/// Topic: `(symbol_short!("Dispute"), symbol_short!("Appealed"))`, data: `DisputeAppealed`.
 pub fn emit_dispute_appealed(
     env: &Env,
     escrow_id: u64,
+    transition_index: u32,
     appellant: Address,
     appeal_fee_charged: i128,
     appeal_round: u32,
     fee_basis: i128,
 ) {
     env.events().publish(
-        (
-            symbol_short!("Dispute"),
-            symbol_short!("Appealed"),
-            appellant.clone(),
-        ),
+        (symbol_short!("Dispute"), symbol_short!("Appealed")),
         DisputeAppealed {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
+            transition_index,
             appellant,
             timestamp: env.ledger().timestamp(),
             appeal_fee_charged,
@@ -925,7 +916,7 @@ pub struct PlatformFeeUpdated {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("PlatFee"), symbol_short!("Updated"),)`, data: `PlatformFeeUpdated`.
+/// Topic: `(symbol_short!("PlatFee"), symbol_short!("Updated"))`, data: `PlatformFeeUpdated`.
 pub fn emit_platform_fee_updated(env: &Env, old_fee_bps: u32, new_fee_bps: u32) {
     env.events().publish(
         (symbol_short!("PlatFee"), symbol_short!("Updated")),
@@ -947,7 +938,7 @@ pub struct TreasuryUpdated {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Treasury"), symbol_short!("Updated"),)`, data: `TreasuryUpdated`.
+/// Topic: `(symbol_short!("Treasury"), symbol_short!("Updated"))`, data: `TreasuryUpdated`.
 pub fn emit_treasury_updated(env: &Env, old_treasury: Address, new_treasury: Address) {
     env.events().publish(
         (symbol_short!("Treasury"), symbol_short!("Updated")),
@@ -971,7 +962,7 @@ pub struct PlatformFeeCollected {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Treasury"), symbol_short!("Fee"),)`, data: `PlatformFeeCollected`.
+/// Topic: `(symbol_short!("Treasury"), symbol_short!("Fee"))`, data: `PlatformFeeCollected`.
 ///
 /// Published for every non-zero platform fee disbursed to the treasury so
 /// accounting dashboards can stream fee accruals without parsing payout events.
@@ -1000,22 +991,27 @@ pub fn emit_platform_fee_collected(
 pub struct BasketEscrowCreated {
     pub schema_version: u32,
     pub escrow_id: u64,
+    /// Zero-based sequence of this state transition within the escrow.
+    pub transition_index: u32,
     pub seller: Address,
     pub token_count: u32,
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Basket"), symbol_short!("Created"), seller.clone(),)`, data: `BasketEscrowCreated`.
-pub fn emit_basket_escrow_created(env: &Env, escrow_id: u64, seller: Address, token_count: u32) {
+/// Topic: `(symbol_short!("Basket"), symbol_short!("Created"))`, data: `BasketEscrowCreated`.
+pub fn emit_basket_escrow_created(
+    env: &Env,
+    escrow_id: u64,
+    transition_index: u32,
+    seller: Address,
+    token_count: u32,
+) {
     env.events().publish(
-        (
-            symbol_short!("Basket"),
-            symbol_short!("Created"),
-            seller.clone(),
-        ),
+        (symbol_short!("Basket"), symbol_short!("Created")),
         BasketEscrowCreated {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
+            transition_index,
             seller,
             token_count,
             timestamp: env.ledger().timestamp(),
@@ -1035,7 +1031,7 @@ pub struct BasketTokenPayout {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Basket"), symbol_short!("Payout"), token.clone(),)`, data: `BasketTokenPayout`.
+/// Topic: `(symbol_short!("Basket"), symbol_short!("Payout"))`, data: `BasketTokenPayout`.
 pub fn emit_basket_token_payout(
     env: &Env,
     escrow_id: u64,
@@ -1045,11 +1041,7 @@ pub fn emit_basket_token_payout(
     fee: i128,
 ) {
     env.events().publish(
-        (
-            symbol_short!("Basket"),
-            symbol_short!("Payout"),
-            token.clone(),
-        ),
+        (symbol_short!("Basket"), symbol_short!("Payout")),
         BasketTokenPayout {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
@@ -1071,14 +1063,10 @@ pub struct MessagePosted {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Message"), symbol_short!("Posted"), sender.clone(),)`, data: `MessagePosted`.
+/// Topic: `(symbol_short!("Message"), symbol_short!("Posted"))`, data: `MessagePosted`.
 pub fn emit_message_posted(env: &Env, escrow_id: u64, sender: Address) {
     env.events().publish(
-        (
-            symbol_short!("Message"),
-            symbol_short!("Posted"),
-            sender.clone(),
-        ),
+        (symbol_short!("Message"), symbol_short!("Posted")),
         MessagePosted {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
@@ -1093,6 +1081,8 @@ pub fn emit_message_posted(env: &Env, escrow_id: u64, sender: Address) {
 pub struct RefundRequestedEvent {
     pub schema_version: u32,
     pub escrow_id: u64,
+    /// Zero-based sequence of this state transition within the escrow.
+    pub transition_index: u32,
     pub buyer: Address,
     pub timestamp: u64,
     pub prev_state: crate::EscrowState,
@@ -1102,24 +1092,22 @@ pub struct RefundRequestedEvent {
     pub basket_tokens: Option<soroban_sdk::Vec<(Address, i128)>>,
 }
 
-/// Topic: `(symbol_short!("Refund"), symbol_short!("Requested"), buyer.clone(),)`, data: `RefundRequestedEvent`.
+/// Topic: `(symbol_short!("Refund"), symbol_short!("Requested"))`, data: `RefundRequestedEvent`.
 pub fn emit_refund_requested(
     env: &Env,
     escrow_id: u64,
+    transition_index: u32,
     buyer: Address,
     prev_state: crate::EscrowState,
     new_state: crate::EscrowState,
     basket_tokens: Option<soroban_sdk::Vec<(Address, i128)>>,
 ) {
     env.events().publish(
-        (
-            symbol_short!("Refund"),
-            symbol_short!("Requested"),
-            buyer.clone(),
-        ),
+        (symbol_short!("Refund"), symbol_short!("Requested")),
         RefundRequestedEvent {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
+            transition_index,
             buyer,
             timestamp: env.ledger().timestamp(),
             prev_state,
@@ -1134,29 +1122,29 @@ pub fn emit_refund_requested(
 pub struct RefundApprovedEvent {
     pub schema_version: u32,
     pub escrow_id: u64,
+    /// Zero-based sequence of this state transition within the escrow.
+    pub transition_index: u32,
     pub seller: Address,
     pub timestamp: u64,
     pub prev_state: crate::EscrowState,
     pub new_state: crate::EscrowState,
 }
 
-/// Topic: `(symbol_short!("Refund"), symbol_short!("Approved"), seller.clone(),)`, data: `RefundApprovedEvent`.
+/// Topic: `(symbol_short!("Refund"), symbol_short!("Approved"))`, data: `RefundApprovedEvent`.
 pub fn emit_refund_approved(
     env: &Env,
     escrow_id: u64,
+    transition_index: u32,
     seller: Address,
     prev_state: crate::EscrowState,
     new_state: crate::EscrowState,
 ) {
     env.events().publish(
-        (
-            symbol_short!("Refund"),
-            symbol_short!("Approved"),
-            seller.clone(),
-        ),
+        (symbol_short!("Refund"), symbol_short!("Approved")),
         RefundApprovedEvent {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
+            transition_index,
             seller,
             timestamp: env.ledger().timestamp(),
             prev_state,
@@ -1174,10 +1162,10 @@ pub struct ContractUpgradedEvent {
     pub timestamp: u64,
 }
 
-/// Topic: `("contract_upgraded",)`, data: `ContractUpgradedEvent`.
+/// Topic: `(symbol_short!("Contract"), symbol_short!("Upgraded"))`, data: `ContractUpgradedEvent`.
 pub fn emit_contract_upgraded(env: &Env, admin: Address, new_wasm_hash: soroban_sdk::BytesN<32>) {
     env.events().publish(
-        (Symbol::new(env, "contract_upgraded"),),
+        (symbol_short!("Contract"), symbol_short!("Upgraded")),
         ContractUpgradedEvent {
             schema_version: EVENT_SCHEMA_VERSION,
             admin,
@@ -1197,10 +1185,10 @@ pub struct StorageMigratedEvent {
     pub timestamp: u64,
 }
 
-/// Topic: `("storage_migrated",)`, data: `StorageMigratedEvent`.
+/// Topic: `(symbol_short!("Storage"), symbol_short!("Migrated"))`, data: `StorageMigratedEvent`.
 pub fn emit_storage_migrated(env: &Env, admin: Address, from_version: u32, to_version: u32) {
     env.events().publish(
-        (Symbol::new(env, "storage_migrated"),),
+        (symbol_short!("Storage"), symbol_short!("Migrated")),
         StorageMigratedEvent {
             schema_version: EVENT_SCHEMA_VERSION,
             admin,
@@ -1221,7 +1209,7 @@ pub struct TtlExtensionUpdated {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("TtlExt"), symbol_short!("Updated"),)`, data: `TtlExtensionUpdated`.
+/// Topic: `(symbol_short!("TtlExt"), symbol_short!("Updated"))`, data: `TtlExtensionUpdated`.
 pub fn emit_ttl_extension_updated(env: &Env, old_ledgers: u32, new_ledgers: u32, caller: Address) {
     env.events().publish(
         (symbol_short!("TtlExt"), symbol_short!("Updated")),
@@ -1247,7 +1235,7 @@ pub struct AmountLimitsUpdated {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("AmtLimit"), symbol_short!("Updated"),)`, data: `AmountLimitsUpdated`.
+/// Topic: `(symbol_short!("AmtLimit"), symbol_short!("Updated"))`, data: `AmountLimitsUpdated`.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_amount_limits_updated(
     env: &Env,
@@ -1280,14 +1268,10 @@ pub struct ActionPausedEvent {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Action"), symbol_short!("Paused"), action.clone(),)`, data: `ActionPausedEvent`.
+/// Topic: `(symbol_short!("Action"), symbol_short!("Paused"))`, data: `ActionPausedEvent`.
 pub fn emit_action_paused(env: &Env, action: Symbol, caller: Address) {
     env.events().publish(
-        (
-            symbol_short!("Action"),
-            symbol_short!("Paused"),
-            action.clone(),
-        ),
+        (symbol_short!("Action"), symbol_short!("Paused")),
         ActionPausedEvent {
             schema_version: EVENT_SCHEMA_VERSION,
             action,
@@ -1306,14 +1290,10 @@ pub struct ActionUnpausedEvent {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Action"), symbol_short!("Unpaused"), action.clone(),)`, data: `ActionUnpausedEvent`.
+/// Topic: `(symbol_short!("Action"), symbol_short!("Unpaused"))`, data: `ActionUnpausedEvent`.
 pub fn emit_action_unpaused(env: &Env, action: Symbol, caller: Address) {
     env.events().publish(
-        (
-            symbol_short!("Action"),
-            symbol_short!("Unpaused"),
-            action.clone(),
-        ),
+        (symbol_short!("Action"), symbol_short!("Unpaused")),
         ActionUnpausedEvent {
             schema_version: EVENT_SCHEMA_VERSION,
             action,
@@ -1332,14 +1312,10 @@ pub struct ResolverApproved {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Resolver"), symbol_short!("Approved"), resolver.clone(),)`, data: `ResolverApproved`.
+/// Topic: `(symbol_short!("Resolver"), symbol_short!("Approved"))`, data: `ResolverApproved`.
 pub fn emit_resolver_approved(env: &Env, resolver: Address, caller: Address) {
     env.events().publish(
-        (
-            symbol_short!("Resolver"),
-            symbol_short!("Approved"),
-            resolver.clone(),
-        ),
+        (symbol_short!("Resolver"), symbol_short!("Approved")),
         ResolverApproved {
             schema_version: EVENT_SCHEMA_VERSION,
             resolver,
@@ -1358,14 +1334,10 @@ pub struct ResolverRemoved {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Resolver"), symbol_short!("Removed"), resolver.clone(),)`, data: `ResolverRemoved`.
+/// Topic: `(symbol_short!("Resolver"), symbol_short!("Removed"))`, data: `ResolverRemoved`.
 pub fn emit_resolver_removed(env: &Env, resolver: Address, caller: Address) {
     env.events().publish(
-        (
-            symbol_short!("Resolver"),
-            symbol_short!("Removed"),
-            resolver.clone(),
-        ),
+        (symbol_short!("Resolver"), symbol_short!("Removed")),
         ResolverRemoved {
             schema_version: EVENT_SCHEMA_VERSION,
             resolver,
@@ -1385,7 +1357,7 @@ pub struct ResolverStrictUpdated {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("ResStrct"), symbol_short!("Updated"),)`, data: `ResolverStrictUpdated`.
+/// Topic: `(symbol_short!("ResStrct"), symbol_short!("Updated"))`, data: `ResolverStrictUpdated`.
 pub fn emit_resolver_strict_updated(
     env: &Env,
     old_strict: bool,
@@ -1411,6 +1383,7 @@ pub fn emit_resolver_strict_updated(
 pub struct FeeCollectorUpdated {
     pub schema_version: u32,
     pub old_collector: Address,
+    pub new_collector: Address,
     pub timestamp: u64,
 }
 
@@ -1423,7 +1396,7 @@ pub struct FeeCollectorPending {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("FeeColl"), symbol_short!("Pending"),)`, data: `FeeCollectorPending`.
+/// Topic: `(symbol_short!("FeeColl"), symbol_short!("Pending"))`, data: `FeeCollectorPending`.
 pub fn emit_fee_collector_pending(env: &Env, old_collector: Address, pending_collector: Address) {
     env.events().publish(
         (symbol_short!("FeeColl"), symbol_short!("Pending")),
@@ -1445,7 +1418,7 @@ pub struct FeeCollectorAccepted {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("FeeColl"), symbol_short!("Accepted"),)`, data: `FeeCollectorAccepted`.
+/// Topic: `(symbol_short!("FeeColl"), symbol_short!("Accepted"))`, data: `FeeCollectorAccepted`.
 pub fn emit_fee_collector_accepted(env: &Env, old_collector: Address, new_collector: Address) {
     env.events().publish(
         (symbol_short!("FeeColl"), symbol_short!("Accepted")),
@@ -1458,17 +1431,14 @@ pub fn emit_fee_collector_accepted(env: &Env, old_collector: Address, new_collec
     );
 }
 
-/// Topic: `(symbol_short!("FeeColl"), symbol_short!("Updated"), new_collector.clone(),)`, data: `FeeCollectorUpdated`.
+/// Topic: `(symbol_short!("FeeColl"), symbol_short!("Updated"))`, data: `FeeCollectorUpdated`.
 pub fn emit_fee_collector_updated(env: &Env, old_collector: Address, new_collector: Address) {
     env.events().publish(
-        (
-            symbol_short!("FeeColl"),
-            symbol_short!("Updated"),
-            new_collector.clone(),
-        ),
+        (symbol_short!("FeeColl"), symbol_short!("Updated")),
         FeeCollectorUpdated {
             schema_version: EVENT_SCHEMA_VERSION,
             old_collector,
+            new_collector,
             timestamp: env.ledger().timestamp(),
         },
     );
@@ -1485,7 +1455,7 @@ pub struct TreasuryPending {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Treasury"), symbol_short!("Pending"),)`, data: `TreasuryPending`.
+/// Topic: `(symbol_short!("Treasury"), symbol_short!("Pending"))`, data: `TreasuryPending`.
 pub fn emit_treasury_pending(env: &Env, old_treasury: Address, pending_treasury: Address) {
     env.events().publish(
         (symbol_short!("Treasury"), symbol_short!("Pending")),
@@ -1507,7 +1477,7 @@ pub struct TreasuryAccepted {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Treasury"), symbol_short!("Accepted"),)`, data: `TreasuryAccepted`.
+/// Topic: `(symbol_short!("Treasury"), symbol_short!("Accepted"))`, data: `TreasuryAccepted`.
 pub fn emit_treasury_accepted(env: &Env, old_treasury: Address, new_treasury: Address) {
     env.events().publish(
         (symbol_short!("Treasury"), symbol_short!("Accepted")),
@@ -1527,18 +1497,27 @@ pub fn emit_treasury_accepted(env: &Env, old_treasury: Address, new_treasury: Ad
 pub struct EmergencyDrain {
     pub schema_version: u32,
     pub escrow_id: u64,
+    /// Zero-based sequence of this state transition within the escrow.
+    pub transition_index: u32,
     pub token: Address,
     pub amount: i128,
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Emergency"), symbol_short!("Drain"),)`, data: `EmergencyDrain`.
-pub fn emit_emergency_drain(env: &Env, escrow_id: u64, token: Address, amount: i128) {
+/// Topic: `(symbol_short!("Emergency"), symbol_short!("Drain"))`, data: `EmergencyDrain`.
+pub fn emit_emergency_drain(
+    env: &Env,
+    escrow_id: u64,
+    transition_index: u32,
+    token: Address,
+    amount: i128,
+) {
     env.events().publish(
         (symbol_short!("Emergency"), symbol_short!("Drain")),
         EmergencyDrain {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
+            transition_index,
             token,
             amount,
             timestamp: env.ledger().timestamp(),
@@ -1568,7 +1547,7 @@ pub struct PayeeShareSkipped {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Payee"), symbol_short!("Skip"), payee.clone())`, data: `PayeeShareSkipped`.
+/// Topic: `(symbol_short!("Payee"), symbol_short!("Skip"))`, data: `PayeeShareSkipped`.
 pub fn emit_payee_share_skipped(
     env: &Env,
     escrow_id: u64,
@@ -1577,7 +1556,7 @@ pub fn emit_payee_share_skipped(
     net_pool: i128,
 ) {
     env.events().publish(
-        (symbol_short!("Payee"), symbol_short!("Skip"), payee.clone()),
+        (symbol_short!("Payee"), symbol_short!("Skip")),
         PayeeShareSkipped {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
@@ -1589,7 +1568,7 @@ pub fn emit_payee_share_skipped(
     );
 }
 
-/// Diagnostic. Topic: `(symbol_short!("Emergency"), symbol_short!("Blocked"),)`, data: `EmergencyDrainBlocked`.
+/// Diagnostic. Topic: `(symbol_short!("Emergency"), symbol_short!("Blocked"))`, data: `EmergencyDrainBlocked`.
 pub fn emit_emergency_drain_blocked(env: &Env, escrow_id: u64) {
     env.events().publish(
         (symbol_short!("Emergency"), symbol_short!("Blocked")),
@@ -1610,7 +1589,7 @@ pub struct DeliveryProposed {
     pub unlock_at: u64,
 }
 
-/// Topic: `(symbol_short!("Delivery"), symbol_short!("Proposed"),)`, data: `DeliveryProposed`.
+/// Topic: `(symbol_short!("Delivery"), symbol_short!("Proposed"))`, data: `DeliveryProposed`.
 pub fn emit_delivery_proposed(env: &Env, escrow_id: u64, proposed_at: u64, unlock_at: u64) {
     env.events().publish(
         (symbol_short!("Delivery"), symbol_short!("Proposed")),
@@ -1631,7 +1610,7 @@ pub struct DeliveryProposalCancelled {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Delivery"), symbol_short!("Cancelled"),)`, data: `DeliveryProposalCancelled`.
+/// Topic: `(symbol_short!("Delivery"), symbol_short!("Cancelled"))`, data: `DeliveryProposalCancelled`.
 pub fn emit_delivery_proposal_cancelled(env: &Env, escrow_id: u64) {
     env.events().publish(
         (symbol_short!("Delivery"), symbol_short!("Cancelled")),
@@ -1651,10 +1630,10 @@ pub struct PendingExpiryClear {
     pub timestamp: u64,
 }
 
-/// Topic: `(Symbol::new(env, "PendingExpiry"), symbol_short!("Cleared"),)`, data: `PendingExpiryClear`.
+/// Topic: `(symbol_short!("PendExp"), symbol_short!("Cleared"))`, data: `PendingExpiryClear`.
 pub fn emit_pending_expiry_cleared(env: &Env, escrow_id: u64) {
     env.events().publish(
-        (Symbol::new(env, "PendingExpiry"), symbol_short!("Cleared")),
+        (symbol_short!("PendExp"), symbol_short!("Cleared")),
         PendingExpiryClear {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
@@ -1673,7 +1652,7 @@ pub struct TimelockQueued {
     pub ready_at: u64,
 }
 
-/// Topic: `(symbol_short!("Timelock"), symbol_short!("Queued"), operation as u32,)`, data: `TimelockQueued`.
+/// Topic: `(symbol_short!("Timelock"), symbol_short!("Queued"))`, data: `TimelockQueued`.
 pub fn emit_timelock_queued(
     env: &Env,
     operation: u32,
@@ -1704,7 +1683,7 @@ pub struct TimelockExecuted {
     pub executed_at: u64,
 }
 
-/// Topic: `(symbol_short!("Timelock"), symbol_short!("Executed"), operation as u32,)`, data: `TimelockExecuted`.
+/// Topic: `(symbol_short!("Timelock"), symbol_short!("Executed"))`, data: `TimelockExecuted`.
 pub fn emit_timelock_executed(
     env: &Env,
     operation: u32,
@@ -1735,7 +1714,7 @@ pub struct TimelockCancelled {
     pub cancelled_at: u64,
 }
 
-/// Topic: `(symbol_short!("Timelock"), symbol_short!("Cancelled"), operation as u32,)`, data: `TimelockCancelled`.
+/// Topic: `(symbol_short!("Timelock"), symbol_short!("Cancelled"))`, data: `TimelockCancelled`.
 pub fn emit_timelock_cancelled(env: &Env, operation: u32, proposer: Address, canceller: Address) {
     env.events().publish(
         (symbol_short!("Timelock"), symbol_short!("Cancelled")),
@@ -1784,7 +1763,7 @@ pub struct MaxAppealsUpdated {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("MaxAppeal"), symbol_short!("Updated"),)`, data: `MaxAppealsUpdated`.
+/// Topic: `(symbol_short!("MaxAppeal"), symbol_short!("Updated"))`, data: `MaxAppealsUpdated`.
 pub fn emit_max_appeals_updated(env: &Env, old_max: u32, new_max: u32) {
     env.events().publish(
         (symbol_short!("MaxAppeal"), symbol_short!("Updated")),
@@ -1806,7 +1785,7 @@ pub struct MaxBasketSizeUpdated {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("MaxBasket"), symbol_short!("Updated"),)`, data: `MaxBasketSizeUpdated`.
+/// Topic: `(symbol_short!("MaxBasket"), symbol_short!("Updated"))`, data: `MaxBasketSizeUpdated`.
 pub fn emit_max_basket_size_updated(env: &Env, old_max: u32, new_max: u32) {
     env.events().publish(
         (symbol_short!("MaxBasket"), symbol_short!("Updated")),
@@ -1824,18 +1803,27 @@ pub fn emit_max_basket_size_updated(env: &Env, old_max: u32, new_max: u32) {
 pub struct RecoveryWithdraw {
     pub schema_version: u32,
     pub escrow_id: u64,
+    /// Zero-based sequence of this state transition within the escrow.
+    pub transition_index: u32,
     pub buyer: Address,
     pub amount: i128,
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Recovery"), symbol_short!("Withdraw"),)`, data: `RecoveryWithdraw`.
-pub fn emit_recovery_withdraw(env: &Env, escrow_id: u64, buyer: Address, amount: i128) {
+/// Topic: `(symbol_short!("Recovery"), symbol_short!("Withdraw"))`, data: `RecoveryWithdraw`.
+pub fn emit_recovery_withdraw(
+    env: &Env,
+    escrow_id: u64,
+    transition_index: u32,
+    buyer: Address,
+    amount: i128,
+) {
     env.events().publish(
         (symbol_short!("Recovery"), symbol_short!("Withdraw")),
         RecoveryWithdraw {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,
+            transition_index,
             buyer,
             amount,
             timestamp: env.ledger().timestamp(),
@@ -1853,7 +1841,7 @@ pub struct TimelockDelayUpdated {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Admin"), symbol_short!("DelayUpd"),)`, data: `TimelockDelayUpdated`.
+/// Topic: `(symbol_short!("Admin"), symbol_short!("DelayUpd"))`, data: `TimelockDelayUpdated`.
 pub fn emit_timelock_delay_updated(env: &Env, old_delay: u64, new_delay: u64, caller: Address) {
     env.events().publish(
         (symbol_short!("Admin"), symbol_short!("DelayUpd")),
@@ -1876,7 +1864,7 @@ pub struct AppealFeeUpdated {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("AppealFee"), symbol_short!("Updated"),)`, data: `AppealFeeUpdated`.
+/// Topic: `(symbol_short!("AppealFee"), symbol_short!("Updated"))`, data: `AppealFeeUpdated`.
 pub fn emit_appeal_fee_updated(env: &Env, old_fee_bps: u32, new_fee_bps: u32) {
     env.events().publish(
         (symbol_short!("AppealFee"), symbol_short!("Updated")),
@@ -1898,7 +1886,7 @@ pub struct RecoveryModeUpdated {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Recovery"), symbol_short!("ModeUpd"),)`, data: `RecoveryModeUpdated`.
+/// Topic: `(symbol_short!("Recovery"), symbol_short!("ModeUpd"))`, data: `RecoveryModeUpdated`.
 pub fn emit_recovery_mode_updated(env: &Env, enabled: bool, caller: Address) {
     env.events().publish(
         (symbol_short!("Recovery"), symbol_short!("ModeUpd")),
@@ -1921,15 +1909,10 @@ pub struct AccumulatedFeesClaimed {
     pub timestamp: u64,
 }
 
-/// Topic: `(symbol_short!("Fees"), symbol_short!("Claimed"), collector.clone(), token.clone())`, data: `AccumulatedFeesClaimed`.
+/// Topic: `(symbol_short!("Fees"), symbol_short!("Claimed"))`, data: `AccumulatedFeesClaimed`.
 pub fn emit_accumulated_fees_claimed(env: &Env, collector: Address, token: Address, amount: i128) {
     env.events().publish(
-        (
-            symbol_short!("Fees"),
-            symbol_short!("Claimed"),
-            collector.clone(),
-            token.clone(),
-        ),
+        (symbol_short!("Fees"), symbol_short!("Claimed")),
         AccumulatedFeesClaimed {
             schema_version: EVENT_SCHEMA_VERSION,
             collector,

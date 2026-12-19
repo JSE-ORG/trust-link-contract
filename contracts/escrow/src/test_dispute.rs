@@ -697,6 +697,19 @@ fn seller_can_submit_rebuttal_evidence() {
     fx.client
         .submit_dispute_evidence(&fx.seller, &fx.id, &hash, &description);
 
+    let event: crate::events::DisputeEvidenceSubmitted = crate::test_state_history::event_payload(
+        &fx.env,
+        &fx.client.address,
+        soroban_sdk::symbol_short!("Dispute"),
+        soroban_sdk::symbol_short!("Evidence"),
+    );
+    assert_eq!(event.schema_version, crate::EVENT_SCHEMA_VERSION);
+    assert_eq!(event.escrow_id, fx.id);
+    assert_eq!(event.submitter, fx.seller);
+    assert_eq!(event.evidence_hash, hash);
+    assert_eq!(event.description, description);
+    assert_eq!(event.timestamp, fx.env.ledger().timestamp());
+
     let log = fx.client.get_dispute_evidence(&fx.id);
     assert_eq!(log.len(), 1);
     let entry = log.get(0).unwrap();
@@ -726,6 +739,45 @@ fn buyer_and_resolver_can_submit_evidence() {
     assert_eq!(log.len(), 2);
     assert_eq!(log.get(0).unwrap().submitter, fx.buyer);
     assert_eq!(log.get(1).unwrap().submitter, fx.resolver);
+}
+
+#[test]
+fn evidence_pages_and_count_match_the_log() {
+    let fx = disputed_fixture();
+    for i in 0_u8..2 {
+        fx.client.submit_dispute_evidence(
+            &fx.seller,
+            &fx.id,
+            &BytesN::from_array(&fx.env, &[i + 1; 32]),
+            &soroban_sdk::Bytes::from_slice(&fx.env, &[b'a' + i]),
+        );
+    }
+
+    fx.client
+        .resolve_dispute(&fx.resolver, &fx.id, &crate::ResolutionType::Release);
+    fx.client.appeal_dispute(&fx.buyer, &fx.id);
+    fx.client.submit_dispute_evidence(
+        &fx.seller,
+        &fx.id,
+        &BytesN::from_array(&fx.env, &[3; 32]),
+        &soroban_sdk::Bytes::from_slice(&fx.env, b"c"),
+    );
+
+    assert_eq!(fx.client.get_dispute_evidence_count(&fx.id), 3);
+    let page = fx.client.get_dispute_evidence_page(&fx.id, &1, &2);
+    assert_eq!(page.len(), 2);
+    assert_eq!(
+        page.get(0).unwrap().description,
+        soroban_sdk::Bytes::from_slice(&fx.env, b"b"),
+    );
+    assert_eq!(
+        page.get(1).unwrap().description,
+        soroban_sdk::Bytes::from_slice(&fx.env, b"c"),
+    );
+    assert!(fx
+        .client
+        .get_dispute_evidence_page(&fx.id, &u32::MAX, &u32::MAX)
+        .is_empty());
 }
 
 #[test]
@@ -907,15 +959,17 @@ fn test_split_resolution_50_50_pays_both_sides_with_no_stranded_funds() {
     let fee_bal = tc.balance(&fee_collector);
     let contract_bal = tc.balance(&contract_id);
 
-    // Net principal = everything that is not a fee.
-    let net = amount - fee_bal;
+    // The 1% protocol fee is accrued in the contract; the collector holds 0.
+    let protocol_fee = amount * 100 / 10_000;
+    let net = amount - protocol_fee;
+    assert_eq!(fee_bal, 0);
     assert_eq!(seller_bal, net * 5_000 / 10_000, "payee gets 50% of net");
     assert_eq!(buyer_bal, net - seller_bal, "buyer gets the remainder");
 
     // Invariants: payee_net + buyer_net == net, and zero stroops stranded.
     assert_eq!(seller_bal + buyer_bal, net);
-    assert_eq!(seller_bal + buyer_bal + fee_bal, amount);
-    assert_eq!(contract_bal, 0);
+    assert_eq!(seller_bal + buyer_bal + contract_bal, amount);
+    assert_eq!(contract_bal, protocol_fee);
 }
 
 #[test]
@@ -941,7 +995,8 @@ fn test_split_resolution_extremes_match_release_and_refund() {
             assert_eq!(tc.balance(&seller), 0);
             assert!(tc.balance(&buyer) > 0);
         }
-        assert_eq!(tc.balance(&contract_id), 0);
+        // The 1% protocol fee (100 of 10_001) is accrued in the contract.
+        assert_eq!(tc.balance(&contract_id), 100);
     }
 }
 
@@ -1154,4 +1209,36 @@ fn test_legacy_dispute_entry_without_reason_fields_still_loads() {
         client.get_dispute(&id).unwrap().get_resolution_reason(),
         Some(Symbol::new(&env, "MUTUAL"))
     );
+}
+
+#[test]
+fn dispute_event_indexes_follow_the_appeal_cycle() {
+    use crate::{test_state_history::transition_index, ResolutionType};
+    use soroban_sdk::symbol_short;
+
+    let fx = disputed_fixture();
+    let index = |action| {
+        transition_index(
+            &fx.env,
+            &fx.client.address,
+            symbol_short!("Dispute"),
+            action,
+        )
+    };
+    assert_eq!(index(symbol_short!("Raised")), 3);
+
+    fx.client
+        .resolve_dispute(&fx.resolver, &fx.id, &ResolutionType::Release);
+    assert_eq!(index(symbol_short!("Pending")), 4);
+    fx.client.appeal_dispute(&fx.buyer, &fx.id);
+    assert_eq!(index(symbol_short!("Appealed")), 5);
+
+    fx.client
+        .resolve_dispute(&fx.resolver, &fx.id, &ResolutionType::Release);
+    assert_eq!(index(symbol_short!("Pending")), 6);
+    fx.env
+        .ledger()
+        .set_timestamp(fx.env.ledger().timestamp() + crate::APPEAL_WINDOW + 1);
+    fx.client.finalize_dispute(&fx.resolver, &fx.id);
+    assert_eq!(index(symbol_short!("Resolved")), 7);
 }
