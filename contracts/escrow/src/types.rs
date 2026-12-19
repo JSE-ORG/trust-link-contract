@@ -935,8 +935,11 @@ pub struct DisputeData {
     pub disputed_at: u64,
     pub tracking_id: Option<String>,
     /// Resolution code: 0 = not resolved, 1 = Release, 2 = Refund,
-    /// `3 + bps` = `Split(bps)` (payee share in basis points, so the valid
-    /// range is `3..=10_003`). See [`ResolutionType::to_code`].
+    /// `3 + bps` = `Split(bps)` (payee share in basis points). Votes only
+    /// accept `bps` in `1..=9_999`; the boundary codes `3` (`Split(0)`) and
+    /// `10_003` (`Split(10_000)`) remain decodable for storage compatibility
+    /// but are rejected by `finalize_dispute` via `validate_resolution`.
+    /// See [`ResolutionType::to_code`].
     pub resolution: u32,
     /// Which address made the resolution (the resolver who triggered finalization)
     pub resolved_by: Option<Address>,
@@ -1025,8 +1028,10 @@ pub enum ResolutionType {
     /// 100% of the net principal goes to the buyer.
     Refund,
     /// Partial settlement: the payee receives `bps / 10_000` of the net
-    /// principal and the buyer receives the remainder. `bps` must be
-    /// `<= 10_000` (enforced by [`ResolutionType::validate`]).
+    /// principal and the buyer receives the remainder. `bps` must be a strict
+    /// partial split in `1..=9_999` — `0` and `10_000` duplicate `Refund` and
+    /// `Release` and are rejected with `InvalidSplitBps` (enforced by
+    /// [`ResolutionType::validate`]).
     Split(u32),
 }
 
@@ -1035,10 +1040,14 @@ pub enum ResolutionType {
 const SPLIT_CODE_BASE: u32 = 3;
 
 impl ResolutionType {
-    /// Rejects a `Split` whose payee share exceeds `BASIS_POINTS`.
+    /// Rejects a `Split` whose payee share is not a strict partial split:
+    /// `bps` must lie in `1..=9_999`. `0` and `10_000` are full-refund and
+    /// full-release outcomes and must use `Refund` / `Release` instead, so
+    /// every resolution has exactly one canonical encoding and indexers can
+    /// rely on `Split` always meaning a non-trivial partial settlement.
     pub fn validate(&self) -> Result<(), crate::ContractError> {
         match self {
-            ResolutionType::Split(bps) if *bps > crate::BASIS_POINTS => {
+            ResolutionType::Split(bps) if !(1..crate::BASIS_POINTS).contains(bps) => {
                 Err(crate::ContractError::InvalidSplitBps)
             }
             _ => Ok(()),

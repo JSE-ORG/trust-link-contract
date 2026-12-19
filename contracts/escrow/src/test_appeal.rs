@@ -584,3 +584,99 @@ fn stats_rejected_appeal_does_not_increment_total_appeals() {
     assert_eq!(stats.total_disputed, 1);
     assert_eq!(stats.total_appeals, 0);
 }
+
+// ── Issue #1420: appeal fee basis consistency + preview query ────────────────
+
+/// Multi-round appeal: the escrowed principal is never touched by appeal fees
+/// (they are pulled from the appellant's own balance to the fee collector),
+/// `escrow.amount` is restored to the exact funded amount each round, and the
+/// read-only `calculate_appeal_fee` preview matches what is actually charged.
+#[test]
+fn multi_round_appeals_charge_caller_only_and_preview_matches() {
+    let setup = setup_funded_escrow_with_fees(500, 200); // 5% arbitration, 2% resolver
+    let client = EscrowClient::new(&setup.env, &setup.contract_id);
+    let token_client = token::Client::new(&setup.env, &setup.token);
+    token::StellarAssetClient::new(&setup.env, &setup.token).mint(&setup.buyer, &100_000);
+
+    const BASE_BPS: u32 = 100; // 1%
+    client.set_appeal_fee(&setup.admin, &BASE_BPS);
+    raise_and_resolve(&setup);
+
+    // Funded principal is 1_000; escrow.amount is provisionally reduced to 930.
+    assert_eq!(client.get_escrow(&setup.escrow_id).amount, 930);
+
+    let mut buyer_fees_paid = 0_i128;
+    let mut collector_fees = 0_i128;
+    for round in 1..=2_u32 {
+        // Preview before signing must equal the enforced charge.
+        let preview = client.calculate_appeal_fee(&setup.escrow_id);
+        let expected_bps = (BASE_BPS * round).min(crate::BASIS_POINTS);
+        let expected = crate::helpers::payout::calculate_fee(1_000, expected_bps).unwrap();
+        assert_eq!(preview, expected, "round {round} preview");
+
+        let collector_before = token_client.balance(&setup.fee_collector);
+        let buyer_before = token_client.balance(&setup.buyer);
+        let contract_before = token_client.balance(&setup.contract_id);
+
+        client.appeal_dispute(&setup.buyer, &setup.escrow_id);
+
+        let charged = token_client.balance(&setup.fee_collector) - collector_before;
+        assert_eq!(charged, expected, "round {round} charged fee");
+        assert_eq!(buyer_before - token_client.balance(&setup.buyer), charged);
+        // The contract's custodied balance is unchanged by the appeal: the
+        // fee comes out of the appellant's pocket, never the escrow.
+        assert_eq!(token_client.balance(&setup.contract_id), contract_before);
+        // escrow.amount is restored to the exact funded principal each round.
+        assert_eq!(client.get_escrow(&setup.escrow_id).amount, 1_000);
+
+        buyer_fees_paid += charged;
+        collector_fees += charged;
+
+        client.resolve_dispute(&setup.resolver, &setup.escrow_id, &ResolutionType::Release);
+        // After re-resolution the provisional fees reduce escrow.amount again.
+        assert_eq!(client.get_escrow(&setup.escrow_id).amount, 930);
+    }
+
+    assert_eq!(collector_fees, buyer_fees_paid);
+    // Round fees escalate: round 2 charged exactly double round 1.
+    let round1 = crate::helpers::payout::calculate_fee(1_000, BASE_BPS).unwrap();
+    let round2 = crate::helpers::payout::calculate_fee(1_000, BASE_BPS * 2).unwrap();
+    assert_eq!(buyer_fees_paid, round1 + round2);
+}
+
+/// `calculate_appeal_fee` is a pure preview: it works for anyone, returns 0
+/// when the fee is disabled, and errors once appeals are exhausted.
+#[test]
+fn calculate_appeal_fee_preview_edges() {
+    let setup = setup_funded_escrow();
+    let client = EscrowClient::new(&setup.env, &setup.contract_id);
+
+    // No dispute yet -> DisputeNotFound.
+    assert_eq!(
+        client.try_calculate_appeal_fee(&setup.escrow_id),
+        Err(Ok(ContractError::DisputeNotFound))
+    );
+
+    client.set_appeal_fee(&setup.admin, &200_u32);
+    raise_and_resolve(&setup);
+
+    // Fee disabled path is covered by setup_funded_escrow default (0 bps);
+    // with 200 bps on a 1_000 principal the round-1 fee is 20.
+    assert_eq!(client.calculate_appeal_fee(&setup.escrow_id), 20);
+
+    // Unknown escrow -> EscrowNotFound.
+    assert_eq!(
+        client.try_calculate_appeal_fee(&999_999),
+        Err(Ok(ContractError::EscrowNotFound))
+    );
+}
+
+/// With the appeal fee disabled the preview returns 0.
+#[test]
+fn calculate_appeal_fee_returns_zero_when_disabled() {
+    let setup = setup_funded_escrow();
+    let client = EscrowClient::new(&setup.env, &setup.contract_id);
+
+    raise_and_resolve(&setup);
+    assert_eq!(client.calculate_appeal_fee(&setup.escrow_id), 0);
+}

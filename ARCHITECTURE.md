@@ -176,6 +176,7 @@ An escrow's dispute resolver is not always a single address. `EscrowData.resolve
 For all three variants, the same entry points are used to resolve a dispute:
 
 - `resolve_dispute(escrow_id, resolution)` or `vote(escrow_id, resolution)` — either name may be used; both call into the same voting logic. The caller must be authorized by the escrow's `ResolverSet`; fallback authorization uses `can_resolve_now` so the backup is gated by its deadline.
+- `resolve_dispute_with_reason(escrow_id, resolution, reason, memo)` and `vote_with_reason(escrow_id, resolution, reason, memo)` — same voting logic plus an optional standardized reason symbol and free-form memo (≤ `MAX_DESCRIPTION_LEN` bytes, else `InputTooLong` before any state changes). The rationale is persisted on `DisputeData.resolution_reason` / `resolution_memo` (readable via `get_dispute`) and included in the `DisputePendingFinalization` event when the vote completes the quorum; below threshold only the vote itself is recorded.
 - Each call records or overwrites that resolver's vote (`ResolverVote { resolver, resolution, voted_at }`) — a resolver changing their mind simply votes again.
 - Votes are tallied separately per `ResolutionType` (`Release` vs `Refund`). Once either tally reaches `ResolverSet::threshold()`, the resolution executes automatically in the same transaction and the escrow moves to `PendingFinalization` (see [Appeal Flow](#appeal-flow)) — no separate "finalize the vote" step is needed to reach that state.
 - Full vote history for an escrow is queryable via `get_resolver_votes(escrow_id) -> Vec<ResolverVote>`.
@@ -264,7 +265,8 @@ flowchart LR
 | `fund_basket_escrow` | Buyer | Locks all basket tokens into the contract in one call |
 | `confirm_delivery` | Buyer | Releases funds to seller on satisfied delivery |
 | `raise_dispute` | Buyer | Moves escrow to `Disputed` with a 32-byte evidence hash |
-| `resolve_dispute` / `vote` | Resolver (any member of the escrow's `ResolverSet`) | Casts a resolution vote; once the threshold is met, moves to `PendingFinalization` — see [Multi-Resolver Dispute Resolution](#multi-resolver-dispute-resolution-m-of-n-voting) |
+| `resolve_dispute` / `vote` / `vote_with_reason` (`resolve_dispute_with_reason` alias) | Resolver (any member of the escrow's `ResolverSet`) | Casts a resolution vote; once the threshold is met, moves to `PendingFinalization` — see [Multi-Resolver Dispute Resolution](#multi-resolver-dispute-resolution-m-of-n-voting). The `_with_reason` variants additionally record an optional rationale |
+| `calculate_appeal_fee` | Anyone | Read-only preview of the exact appeal fee the next `appeal_dispute` would charge |
 | `finalize_dispute` | Anyone (permissionless) | After the appeal window elapses, pays out the recorded resolution — see [Appeal Flow](#appeal-flow) |
 | `appeal_dispute` | Buyer or seller | Reopens a `PendingFinalization` dispute back to `Disputed` within the appeal window |
 | `get_resolver_votes` | Anyone | Read-only view of an escrow's vote history |
@@ -443,7 +445,7 @@ Selected admin entry points can additionally be paused one at a time with `pause
 | `fund_escrow` / `fund_basket_escrow` | `buyer` |
 | `confirm_delivery` | `buyer` (retrieved from stored `EscrowData`) |
 | `raise_dispute` | `buyer` (retrieved from stored `EscrowData`) |
-| `resolve_dispute` / `vote` | caller must be authorized by `EscrowData.resolvers` (any resolver for `Multi`, primary always or backup at/after its fallback deadline for `Fallback`, the single resolver for `Single`) |
+| `resolve_dispute` / `vote` / `vote_with_reason` / `resolve_dispute_with_reason` | caller must be authorized by `EscrowData.resolvers` (any resolver for `Multi`, primary always or backup at/after its fallback deadline for `Fallback`, the single resolver for `Single`) |
 | `finalize_dispute` | No auth restriction beyond signing the transaction — permissionless once the appeal window has elapsed |
 | `appeal_dispute` | `buyer` or the first `payees` entry (seller), retrieved from stored `EscrowData` |
 | `add_approved_resolver` / `remove_approved_resolver` / `set_resolver_strict` | `admin` |

@@ -2262,6 +2262,10 @@ impl Escrow {
     ) -> Result<(), ContractError> {
         caller.require_auth();
         require_admin_caller(&env, &caller)?;
+        // Admin recovery path: gated per-action but deliberately NOT by the
+        // global pause, so governance can rotate out a malicious or
+        // unresponsive resolver while user flows stay frozen.
+        ensure_admin_action_not_paused(&env, "sanction_resolver")?;
 
         let mut escrow = load_escrow(&env, escrow_id)?;
 

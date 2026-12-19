@@ -281,8 +281,7 @@ impl Escrow {
         escrow_id: u64,
         resolution: ResolutionType,
     ) -> Result<(), ContractError> {
-        caller.require_auth();
-        crate::resolve_or_vote_internal(&env, caller, escrow_id, resolution, None, Bytes::new(&env))
+        Self::vote(env, caller, escrow_id, resolution)
     }
 
     /// Like `resolve_dispute`, but also records *why* the resolver decided as
@@ -305,11 +304,7 @@ impl Escrow {
         reason: Option<Symbol>,
         memo: Bytes,
     ) -> Result<(), ContractError> {
-        caller.require_auth();
-        if memo.len() > MAX_DESCRIPTION_LEN {
-            return Err(ContractError::InputTooLong);
-        }
-        crate::resolve_or_vote_internal(&env, caller, escrow_id, resolution, reason, memo)
+        Self::vote_with_reason(env, caller, escrow_id, resolution, reason, memo)
     }
 
     /// Cast or change a vote on a disputed escrow.
@@ -320,8 +315,45 @@ impl Escrow {
         escrow_id: u64,
         resolution: ResolutionType,
     ) -> Result<(), ContractError> {
+        Self::vote_with_reason(
+            env.clone(),
+            caller,
+            escrow_id,
+            resolution,
+            None,
+            Bytes::new(&env),
+        )
+    }
+
+    /// Like [`Self::vote`], but also records *why* the resolver decided as
+    /// they did: an optional standardized `reason` symbol (e.g.
+    /// `NON_DELIVERY`, `DAMAGED`, `MUTUAL`) and a free-form `memo` (pass an
+    /// empty `Bytes` for none). They are stored on `DisputeData`
+    /// (`resolution_reason` / `resolution_memo`, readable via `get_dispute`)
+    /// when this call — or the multi-resolver quorum it completes — moves the
+    /// escrow to `PendingFinalization`, exactly as
+    /// `resolve_dispute_with_reason` does, and the reason is included in the
+    /// `DisputePendingFinalization` event. Below the threshold the vote is
+    /// recorded but the rationale is not persisted — `reason`/`memo` only take
+    /// effect on the vote that completes the quorum (or on a `Single` /
+    /// `Fallback` resolver's first vote).
+    ///
+    /// Reverts with `InputTooLong` if `memo` exceeds `MAX_DESCRIPTION_LEN`
+    /// bytes — checked before any vote is recorded or state is mutated — plus
+    /// every error `vote` can return.
+    pub fn vote_with_reason(
+        env: Env,
+        caller: Address,
+        escrow_id: u64,
+        resolution: ResolutionType,
+        reason: Option<Symbol>,
+        memo: Bytes,
+    ) -> Result<(), ContractError> {
         caller.require_auth();
-        crate::resolve_or_vote_internal(&env, caller, escrow_id, resolution, None, Bytes::new(&env))
+        if memo.len() > MAX_DESCRIPTION_LEN {
+            return Err(ContractError::InputTooLong);
+        }
+        crate::resolve_or_vote_internal(&env, caller, escrow_id, resolution, reason, memo)
     }
 
     /// Get the resolver votes for a disputed escrow (for multi-resolver voting tracking)
@@ -359,6 +391,10 @@ impl Escrow {
         let resolution = dispute_data
             .get_resolution()
             .ok_or(ContractError::InvalidState)?;
+        // Re-validate the stored resolution: boundary `Split` codes written
+        // before the strict `1..=9_999` range was enforced (or injected via
+        // storage) must not reach the payout math.
+        validate_resolution(&resolution)?;
         let resolved_by = dispute_data
             .resolved_by
             .clone()
@@ -635,34 +671,22 @@ impl Escrow {
         // Escalation (issue #1205): round `n` charges `n * appeal_fee_bps`
         // (1x, 2x, 3x, ...), so repeated appeals cost progressively more. The
         // multiplier and the escalated rate are bounded by
-        // `MAX_APPEAL_FEE_MULTIPLIER` and `BASIS_POINTS` respectively.
+        // `MAX_APPEAL_FEE_MULTIPLIER` and `BASIS_POINTS` respectively. The fee
+        // is always pulled from `caller`'s own balance — never skimmed from
+        // the escrowed principal — and computed on the reconstructed funded
+        // basis by `compute_appeal_fee`, shared with the read-only
+        // `calculate_appeal_fee` preview query.
         let appeal_round = dispute_data
             .appeal_count
             .checked_add(1)
             .ok_or(ContractError::MaxAppealsReached)?;
-        let multiplier = appeal_round.min(crate::MAX_APPEAL_FEE_MULTIPLIER);
-        let appeal_fee_bps = read_appeal_fee_bps(&env)
-            .checked_mul(multiplier)
-            .ok_or(ContractError::ArithmeticError)?
-            .min(crate::BASIS_POINTS);
-        // Fee basis: the original funded principal. `escrow.amount` was
-        // provisionally reduced by the arbitration and resolver fees, so add
-        // them back (checked) — consistent with `finalize_dispute`. Skipped
-        // entirely when the appeal fee is disabled.
-        let (appeal_fee, fee_basis) = if appeal_fee_bps == 0 {
-            (0, escrow.amount)
-        } else {
-            let fee_basis = escrow
-                .amount
-                .checked_add(dispute_data.arbitration_fee)
-                .ok_or(ContractError::ArithmeticError)?
-                .checked_add(dispute_data.resolver_fee)
-                .ok_or(ContractError::ArithmeticError)?;
-            (
-                crate::helpers::payout::calculate_fee(fee_basis, appeal_fee_bps)?,
-                fee_basis,
-            )
-        };
+        let (appeal_fee, fee_basis, _appeal_fee_bps) = compute_appeal_fee(
+            &env,
+            escrow.amount,
+            dispute_data.arbitration_fee,
+            dispute_data.resolver_fee,
+            dispute_data.appeal_count,
+        )?;
         let fee_collector: Option<Address> = if appeal_fee > 0 {
             Some(
                 crate::storage::read_global_config(&env)
@@ -931,7 +955,11 @@ impl Escrow {
         escrow_id: u64,
     ) -> Result<(), ContractError> {
         caller.require_auth();
-        ensure_action_not_paused(&env, Symbol::new(&env, "cancel_pending_finalization"))?;
+        // Admin recovery path: gated per-action but deliberately NOT by the
+        // global pause, so governance can unstick a `PendingFinalization`
+        // escrow (maxed appeals, finalization bug) while user flows stay
+        // frozen during an incident.
+        ensure_admin_action_not_paused(&env, "cancel_pending_finalization")?;
         require_admin_caller(&env, &caller)?;
         let mut escrow = load_escrow(&env, escrow_id)?;
 

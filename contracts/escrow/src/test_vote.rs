@@ -186,3 +186,143 @@ fn resolver_can_change_vote_to_flip_outcome() {
     let dispute = client.get_dispute(&escrow_id).expect("dispute exists");
     assert_eq!(dispute.get_resolution(), Some(ResolutionType::Refund));
 }
+
+// ── vote_with_reason (#1421) ────────────────────────────────────────────────
+
+#[test]
+fn vote_with_reason_stores_rationale_on_quorum() {
+    let (env, contract_id, _buyer, r, escrow_id) = setup_disputed_multi(2);
+    let client = EscrowClient::new(&env, &contract_id);
+
+    let reason = Some(Symbol::new(&env, "NON_DELIVERY"));
+    let memo = soroban_sdk::Bytes::from_slice(&env, b"never shipped");
+
+    // Below threshold: the vote is recorded but the rationale is not yet
+    // persisted anywhere.
+    client.vote_with_reason(&r[0], &escrow_id, &ResolutionType::Release, &reason, &memo);
+    assert_eq!(
+        state_of(&env, &contract_id, escrow_id),
+        EscrowState::Disputed
+    );
+    let dispute = client.get_dispute(&escrow_id).expect("dispute exists");
+    assert_eq!(dispute.resolution_reason, None);
+    assert_eq!(dispute.resolution_memo.len(), 0);
+
+    // The quorum-completing vote's rationale is what gets stored.
+    let deciding_reason = Some(Symbol::new(&env, "MUTUAL"));
+    let deciding_memo = soroban_sdk::Bytes::from_slice(&env, b"agreed split");
+    client.vote_with_reason(
+        &r[1],
+        &escrow_id,
+        &ResolutionType::Release,
+        &deciding_reason,
+        &deciding_memo,
+    );
+    assert_eq!(
+        state_of(&env, &contract_id, escrow_id),
+        EscrowState::PendingFinalization
+    );
+    let dispute = client.get_dispute(&escrow_id).expect("dispute exists");
+    assert_eq!(dispute.resolution_reason, deciding_reason);
+    assert_eq!(dispute.resolution_memo, deciding_memo);
+}
+
+#[test]
+fn vote_with_reason_single_resolver_resolves_immediately() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let resolver = Address::generate(&env);
+    let fee_collector = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+
+    let contract_id = env.register(Escrow, ());
+    let client = EscrowClient::new(&env, &contract_id);
+    client.initialize(&admin, &fee_collector, &0_u32);
+
+    let mut resolvers = Vec::new(&env);
+    resolvers.push_back(resolver.clone());
+    let escrow_id = client.create_escrow_multi(
+        &seller,
+        &None::<Address>,
+        &resolvers,
+        &1,
+        &token,
+        &AMOUNT,
+        &0_u32,
+        &3600_u64,
+    );
+    token::StellarAssetClient::new(&env, &token).mint(&buyer, &AMOUNT);
+    client.fund_escrow(&escrow_id, &buyer);
+    client.raise_dispute(
+        &buyer,
+        &escrow_id,
+        &Symbol::new(&env, "OTHER"),
+        &soroban_sdk::Bytes::from_slice(&env, b"desc"),
+        &BytesN::from_array(&env, &[0xab; 32]),
+    );
+
+    client.vote_with_reason(
+        &resolver,
+        &escrow_id,
+        &ResolutionType::Refund,
+        &Some(Symbol::new(&env, "FRAUD")),
+        &soroban_sdk::Bytes::from_slice(&env, b"counterfeit goods"),
+    );
+    assert_eq!(
+        state_of(&env, &contract_id, escrow_id),
+        EscrowState::PendingFinalization
+    );
+    let dispute = client.get_dispute(&escrow_id).expect("dispute exists");
+    assert_eq!(dispute.get_resolution(), Some(ResolutionType::Refund));
+    assert_eq!(dispute.resolution_reason, Some(Symbol::new(&env, "FRAUD")));
+    assert_eq!(
+        dispute.resolution_memo,
+        soroban_sdk::Bytes::from_slice(&env, b"counterfeit goods")
+    );
+}
+
+#[test]
+fn vote_with_reason_rejects_oversized_memo_before_recording() {
+    let (env, contract_id, _buyer, r, escrow_id) = setup_disputed_multi(2);
+    let client = EscrowClient::new(&env, &contract_id);
+
+    // MAX_DESCRIPTION_LEN is 256; one byte over must be rejected.
+    let oversized = soroban_sdk::Bytes::from_slice(&env, &[b'x'; 257]);
+    let res = client.try_vote_with_reason(
+        &r[0],
+        &escrow_id,
+        &ResolutionType::Release,
+        &Some(Symbol::new(&env, "DAMAGED")),
+        &oversized,
+    );
+    assert_eq!(res, Err(Ok(ContractError::InputTooLong)));
+
+    // The rejected call must not have recorded a vote or touched state.
+    assert_eq!(client.get_resolver_votes(&escrow_id).len(), 0);
+    assert_eq!(
+        state_of(&env, &contract_id, escrow_id),
+        EscrowState::Disputed
+    );
+}
+
+#[test]
+fn vote_with_reason_validates_split_bps() {
+    let (env, contract_id, _buyer, r, escrow_id) = setup_disputed_multi(2);
+    let client = EscrowClient::new(&env, &contract_id);
+
+    let res = client.try_vote_with_reason(
+        &r[0],
+        &escrow_id,
+        &ResolutionType::Split(0),
+        &None::<Symbol>,
+        &soroban_sdk::Bytes::new(&env),
+    );
+    assert_eq!(res, Err(Ok(ContractError::InvalidSplitBps)));
+    assert_eq!(client.get_resolver_votes(&escrow_id).len(), 0);
+}

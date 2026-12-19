@@ -215,6 +215,17 @@ pub(crate) fn ensure_action_not_paused(env: &Env, action: Symbol) -> Result<(), 
     Ok(())
 }
 
+/// Shared validation for a resolver-supplied [`ResolutionType`], invoked by
+/// every entry point that records or acts on a resolution
+/// (`resolve_dispute`, `resolve_dispute_with_reason`, `vote`,
+/// `vote_with_reason`, and `finalize_dispute`). `Split(bps)` must be a strict
+/// partial split in `1..=9_999` basis points; `0` and `10_000` duplicate
+/// `Refund` and `Release` and are rejected with `InvalidSplitBps` so full
+/// outcomes have exactly one canonical encoding.
+pub(crate) fn validate_resolution(res: &ResolutionType) -> Result<(), ContractError> {
+    res.validate()
+}
+
 pub(crate) fn require_admin(env: &Env) -> Result<Address, ContractError> {
     env.storage()
         .instance()
@@ -1681,6 +1692,45 @@ pub(crate) fn validate_appeal_fee_bps(fee_bps: u32) -> Result<(), ContractError>
         return Err(ContractError::AppealFeeExceedsMax);
     }
     Ok(())
+}
+
+/// Computes the out-of-pocket appeal fee for the *next* appeal round of an
+/// escrow awaiting finalization: round `n = appeal_count + 1` (1-based)
+/// charges `n * appeal_fee_bps`, capped at `BASIS_POINTS` (issue #1205),
+/// applied to the original funded principal — `escrow_amount` plus the
+/// provisional arbitration and resolver fees recorded on the dispute
+/// (issue #1202).
+///
+/// Returns `(fee, fee_basis, escalated_bps)`. When the appeal fee is disabled
+/// (`appeal_fee_bps == 0`) the basis reconstruction is skipped and the result
+/// is `(0, escrow_amount, 0)`. Shared by `appeal_dispute` (which collects the
+/// fee) and the read-only `calculate_appeal_fee` query so previews always
+/// match what the contract will charge.
+pub(crate) fn compute_appeal_fee(
+    env: &Env,
+    escrow_amount: i128,
+    arbitration_fee: i128,
+    resolver_fee: i128,
+    appeal_count: u32,
+) -> Result<(i128, i128, u32), ContractError> {
+    let appeal_round = appeal_count
+        .checked_add(1)
+        .ok_or(ContractError::MaxAppealsReached)?;
+    let multiplier = appeal_round.min(crate::MAX_APPEAL_FEE_MULTIPLIER);
+    let appeal_fee_bps = read_appeal_fee_bps(env)
+        .checked_mul(multiplier)
+        .ok_or(ContractError::ArithmeticError)?
+        .min(crate::BASIS_POINTS);
+    if appeal_fee_bps == 0 {
+        return Ok((0, escrow_amount, 0));
+    }
+    let fee_basis = escrow_amount
+        .checked_add(arbitration_fee)
+        .ok_or(ContractError::ArithmeticError)?
+        .checked_add(resolver_fee)
+        .ok_or(ContractError::ArithmeticError)?;
+    let fee = crate::helpers::payout::calculate_fee(fee_basis, appeal_fee_bps)?;
+    Ok((fee, fee_basis, appeal_fee_bps))
 }
 
 /// Returns whether recovery mode is enabled (issue #914). When true,

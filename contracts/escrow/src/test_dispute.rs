@@ -973,8 +973,10 @@ fn test_split_resolution_50_50_pays_both_sides_with_no_stranded_funds() {
 }
 
 #[test]
-fn test_split_resolution_extremes_match_release_and_refund() {
-    for (bps, payee_gets_all) in [(10_000_u32, true), (0_u32, false)] {
+fn test_split_resolution_rejects_boundary_bps() {
+    // `Split(0)` and `Split(10_000)` duplicate `Refund`/`Release`; the strict
+    // `1..=9_999` range rejects them with `InvalidSplitBps` (#1423).
+    for bps in [0_u32, 10_000] {
         let (env, admin, seller, buyer, resolver, token, fee_collector) = setup_env();
         let contract_id = env.register(Escrow, ());
         let client = EscrowClient::new(&env, &contract_id);
@@ -982,21 +984,12 @@ fn test_split_resolution_extremes_match_release_and_refund() {
 
         let id =
             disputed_escrow_for_split(&env, &client, &seller, &buyer, &resolver, &token, 10_001);
-        client.resolve_dispute(&resolver, &id, &crate::ResolutionType::Split(bps));
-        env.ledger()
-            .set_timestamp(env.ledger().timestamp() + crate::APPEAL_WINDOW + 1);
-        client.finalize_dispute(&resolver, &id);
-
-        let tc = token::Client::new(&env, &token);
-        if payee_gets_all {
-            assert_eq!(tc.balance(&buyer), 0);
-            assert!(tc.balance(&seller) > 0);
-        } else {
-            assert_eq!(tc.balance(&seller), 0);
-            assert!(tc.balance(&buyer) > 0);
-        }
-        // The 1% protocol fee (100 of 10_001) is accrued in the contract.
-        assert_eq!(tc.balance(&contract_id), 100);
+        assert_eq!(
+            client.try_resolve_dispute(&resolver, &id, &crate::ResolutionType::Split(bps)),
+            Err(Ok(crate::ContractError::InvalidSplitBps)),
+            "bps={bps}"
+        );
+        assert_eq!(client.get_escrow(&id).state, crate::EscrowState::Disputed);
     }
 }
 
