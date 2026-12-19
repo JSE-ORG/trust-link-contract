@@ -81,13 +81,11 @@ impl Escrow {
         ensure_action_not_paused(&env, Symbol::new(&env, "raise_dispute"))?;
         let mut escrow = load_escrow(&env, escrow_id)?;
 
+        crate::auth_guard::require_buyer(&escrow, &caller)?;
         let buyer = escrow
             .buyer
             .clone()
             .ok_or(ContractError::EscrowHasNoBuyer)?;
-        if caller != buyer {
-            return Err(ContractError::NotAuthorizedBuyer);
-        }
 
         if escrow.state != EscrowState::Funded && escrow.state != EscrowState::Shipped {
             return Err(terminal_state_error(
@@ -140,7 +138,8 @@ impl Escrow {
             resolution_memo: Bytes::new(&env),
         };
 
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
         save_dispute(&env, escrow_id, &dispute_data);
         crate::internal::clear_delivery_proposal(&env, escrow_id);
         // Counts unique disputed escrows: bumped here exactly once per escrow
@@ -150,6 +149,7 @@ impl Escrow {
         emit_dispute_raised(
             &env,
             escrow_id,
+            transition_index,
             buyer,
             reason,
             description,
@@ -235,6 +235,37 @@ impl Escrow {
     /// from `raise_dispute` lives on the dispute record (`get_dispute`).
     pub fn get_dispute_evidence(env: Env, escrow_id: u64) -> Vec<EvidenceEntry> {
         crate::storage::read_evidence_log(&env, escrow_id)
+    }
+
+    /// Returns one page of additional dispute evidence, oldest first.
+    /// `limit` is clamped to `MAX_IDS_PER_QUERY`; an out-of-range `start`
+    /// returns an empty page. Returns `EscrowNotFound` for an unknown escrow.
+    pub fn get_dispute_evidence_page(
+        env: Env,
+        escrow_id: u64,
+        start: u32,
+        limit: u32,
+    ) -> Result<Vec<EvidenceEntry>, ContractError> {
+        load_escrow(&env, escrow_id)?;
+        let log = crate::storage::read_evidence_log(&env, escrow_id);
+        let mut page = Vec::new(&env);
+        let start = start.min(log.len());
+        let end = start
+            .saturating_add(limit.min(crate::MAX_IDS_PER_QUERY))
+            .min(log.len());
+        for index in start..end {
+            if let Some(entry) = log.get(index) {
+                page.push_back(entry);
+            }
+        }
+        Ok(page)
+    }
+
+    /// Returns the number of additional evidence entries without loading the
+    /// full log when its count key is available.
+    pub fn get_dispute_evidence_count(env: Env, escrow_id: u64) -> Result<u32, ContractError> {
+        load_escrow(&env, escrow_id)?;
+        Ok(crate::storage::read_evidence_count(&env, escrow_id))
     }
 
     /// Casts `caller`'s vote for `resolution` on a disputed escrow. An alias
@@ -418,7 +449,8 @@ impl Escrow {
             ResolutionType::Refund => EscrowState::Refunded,
         };
         escrow.state = new_state.clone();
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
 
         dispute_data.status = DisputeStatus::Resolved;
         dispute_data.fees_charged = true;
@@ -515,6 +547,7 @@ impl Escrow {
         emit_dispute_resolved(
             &env,
             escrow_id,
+            transition_index,
             resolved_by,
             resolution,
             recipient,
@@ -656,10 +689,7 @@ impl Escrow {
         let mut updated_dispute = dispute_data;
         updated_dispute.status = DisputeStatus::Active;
         updated_dispute.clear_resolution();
-        updated_dispute.appeal_count = updated_dispute
-            .appeal_count
-            .checked_add(1)
-            .ok_or(ContractError::MaxAppealsReached)?;
+        updated_dispute.appeal_count = appeal_round;
 
         // Clear votes so a fresh round begins. `ResolverVotes(escrow_id)` holds
         // the whole tally as one entry, so a single `remove` drops every voter
@@ -673,7 +703,8 @@ impl Escrow {
             .remove(&DataKey::ResolverVotes(escrow_id));
 
         // ── EFFECTS (state mutations) — must precede all external calls (CEI) ──
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
         save_dispute(&env, escrow_id, &updated_dispute);
         // Accounting invariant: an appeal re-enters `Disputed` but is NOT a new
         // disputed escrow, so `COUNTER_KIND_DISPUTED` (unique disputed escrows,
@@ -690,7 +721,15 @@ impl Escrow {
             token::Client::new(&env, &escrow.token).transfer(&caller, &fee_collector, &appeal_fee);
         }
 
-        emit_dispute_appealed(&env, escrow_id, caller, appeal_fee, appeal_round, fee_basis);
+        emit_dispute_appealed(
+            &env,
+            escrow_id,
+            transition_index,
+            caller,
+            appeal_fee,
+            appeal_round,
+            fee_basis,
+        );
         Ok(())
     }
 
@@ -780,7 +819,8 @@ impl Escrow {
         dispute_data.arbitration_fee = 0;
         dispute_data.resolver_fee = 0;
         dispute_data.fees_charged = true;
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
         save_dispute(&env, escrow_id, &dispute_data);
         record_escrow_refunded(&env, escrow_id)?;
 
@@ -799,6 +839,7 @@ impl Escrow {
         emit_dispute_resolved(
             &env,
             escrow_id,
+            transition_index,
             timeout_resolver,
             ResolutionType::Refund,
             buyer,
@@ -915,7 +956,8 @@ impl Escrow {
             save_dispute(&env, escrow_id, &dispute);
         }
 
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
 
         payout(&env, &escrow.token, &buyer, escrow.amount);
         payout_basket_tokens(&env, escrow_id, &buyer, None)?;
@@ -930,6 +972,7 @@ impl Escrow {
         emit_escrow_canceled(
             &env,
             escrow_id,
+            transition_index,
             first_payee_addr,
             caller,
             prev_state,

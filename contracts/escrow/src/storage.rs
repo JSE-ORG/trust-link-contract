@@ -335,7 +335,20 @@ pub fn append_evidence(
     log.push_back(entry.clone());
     env.storage().persistent().set(&key, &log);
     extend_ttl_for_key(env, &key);
-    Ok(log.len())
+    let count = log.len();
+    let count_key = DataKey::EvidenceCount(escrow_id);
+    env.storage().persistent().set(&count_key, &count);
+    extend_ttl_for_key(env, &count_key);
+    Ok(count)
+}
+
+/// Returns the number of evidence entries without loading their descriptions
+/// when the count key is available. Legacy logs fall back to their vector size.
+pub fn read_evidence_count(env: &Env, escrow_id: u64) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::EvidenceCount(escrow_id))
+        .unwrap_or_else(|| read_evidence_log(env, escrow_id).len())
 }
 
 /// One-time relocation of `escrow_id`'s messages from the pre-paging vector

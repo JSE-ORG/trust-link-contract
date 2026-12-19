@@ -1078,7 +1078,7 @@
           "v0": {
             "topics": [
               {
-                "symbol": "PendingExpiry"
+                "symbol": "PendExp"
               },
               {
                 "symbol": "Cleared"
@@ -1099,7 +1099,7 @@
                     "symbol": "schema_version"
                   },
                   "val": {
-                    "u32": 4
+                    "u32": 6
                   }
                 },
                 {
@@ -1130,12 +1130,6 @@
               },
               {
                 "symbol": "Funded"
-              },
-              {
-                "u64": "1"
-              },
-              {
-                "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M"
               }
             ],
             "data": {
@@ -1199,7 +1193,7 @@
                     "symbol": "schema_version"
                   },
                   "val": {
-                    "u32": 4
+                    "u32": 6
                   }
                 },
                 {
@@ -1208,6 +1202,14 @@
                   },
                   "val": {
                     "u64": "0"
+                  }
+                },
+                {
+                  "key": {
+                    "symbol": "transition_index"
+                  },
+                  "val": {
+                    "u32": 1
                   }
                 }
               ]

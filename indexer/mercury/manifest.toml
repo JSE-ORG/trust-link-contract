@@ -113,7 +113,13 @@ topic_2_xdr = "AAAADwAAAAdSb3RhdGVk"      # Symbol("Rotated")
 max_single_size = 200
 
 [[subscription]]
-# resolver_vote_recorded uses a long symbol (> 9 chars), encoded as SCV_SYMBOL
+type        = "event"
+topic_1_xdr = "AAAADwAAAAhSZXNvbHZlcg==" # Symbol("Resolver")
+topic_2_xdr = "AAAADwAAAAVWb3RlZAAAAA==" # Symbol("Voted")
+max_single_size = 200
+
+# Historical resolver votes
+[[subscription]]
 type        = "event"
 topic_1_xdr = "AAAADwAAABZyZXNvbHZlcl92b3RlX3JlY29yZGVk" # Symbol("resolver_vote_recorded")
 max_single_size = 200

@@ -55,35 +55,49 @@ const FEE_BPS = 50;
 const SHIPPING_WINDOW = 172_800n;
 
 const MOCK_ESCROW: EscrowData = {
-  payees: [{ address: SELLER, bps: 10000 }],
+  payees: { inner: [{ address: SELLER, bps: 10000 }] },
   buyer: BUYER,
-  resolver: RESOLVER,
+  resolvers: { tag: "Single", values: [RESOLVER] },
   token: TOKEN,
   amount: AMOUNT,
   fee_bps: FEE_BPS,
   resolver_fee_bps: 0,
+  platform_fee_bps: 0,
+  arbitration_fee_bps: 0,
   shipping_window: SHIPPING_WINDOW,
-  funded_at: 1_700_000_000n,
-  dispute_deadline: 1_700_172_800n,
+  packed_timestamps: 7_301_726_531_705_172_800n,
   state: EscrowState.Funded,
   shipped_at: 0n,
   tracking_id: null,
   delivered_at: 0n,
-  notes: null,
+  notes: "",
+  expires_at: null,
+  grace_period: 0n,
 };
 
 const MOCK_DISPUTE: DisputeData = {
   escrow_id: ESCROW_ID,
   reason: "damaged",
-  description: "Item arrived damaged",
+  description: new TextEncoder().encode("Item arrived damaged"),
   evidence_hash: new Uint8Array(32),
   status: DisputeStatus.Active,
   disputed_at: 1_700_100_000n,
+  tracking_id: null,
+  resolution: 0,
+  resolved_by: null,
+  appeal_count: 0,
+  resolved_at: 0n,
+  arbitration_fee: 0n,
+  resolver_fee: 0n,
+  fees_charged: false,
+  compensated_resolvers: [],
+  resolution_reason: null,
+  resolution_memo: new Uint8Array(),
 };
 
 const MOCK_FEE_CONFIG: FeeConfig = {
-  collector: FEE_COLLECTOR,
-  max_fee_bps: 500,
+  protocol_fee_bps: 50,
+  arbitration_fee_bps: 100,
 };
 
 // ---------------------------------------------------------------------------
@@ -98,6 +112,15 @@ describe("initialize", () => {
     assert.equal(calls.length, 1);
     assert.equal(calls[0].method, "initialize");
     assert.deepEqual(calls[0].args, [ADMIN, FEE_COLLECTOR, 200]);
+  });
+
+  it("invokes 'initialize_with_allowlist' with strict genesis token list", () => {
+    const { transport, calls } = makeMockTransport();
+    const client = new EscrowClient(transport);
+    client.initialize_with_allowlist(ADMIN, FEE_COLLECTOR, 200, [TOKEN]);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, "initialize_with_allowlist");
+    assert.deepEqual(calls[0].args, [ADMIN, FEE_COLLECTOR, 200, [TOKEN]]);
   });
 });
 
@@ -251,6 +274,23 @@ describe("get_dispute", () => {
     assert.equal(calls[0].method, "get_dispute");
     assert.deepEqual(calls[0].args, [ESCROW_ID]);
     assert.deepEqual(dispute, MOCK_DISPUTE);
+  });
+
+  describe("dispute evidence queries", () => {
+    it("invokes the paginated evidence and count queries", () => {
+      const { transport, calls } = makeMockTransport([]);
+      const client = new EscrowClient(transport);
+      client.get_dispute_evidence_page(ESCROW_ID, 2, 10);
+      client.get_dispute_evidence_count(ESCROW_ID);
+
+      assert.deepEqual(calls, [
+        {
+          method: "get_dispute_evidence_page",
+          args: [ESCROW_ID, 2, 10],
+        },
+        { method: "get_dispute_evidence_count", args: [ESCROW_ID] },
+      ]);
+    });
   });
 
   it("returns null when no dispute exists", () => {

@@ -48,7 +48,8 @@ import {
   type ContractUpgradedPayload,
 } from "./types.js";
 
-const SUPPORTED_SCHEMA_VERSION = 1;
+const MINIMUM_SCHEMA_VERSION = 1;
+const SUPPORTED_SCHEMA_VERSION = 6;
 
 // ---------------------------------------------------------------------------
 // Entry point
@@ -64,9 +65,9 @@ export async function processEvent(client: pg.PoolClient, event: RawEvent): Prom
         `Upgrade the indexer before continuing.`,
     );
   }
-  if (version < SUPPORTED_SCHEMA_VERSION) {
+  if (version < MINIMUM_SCHEMA_VERSION) {
     console.warn(
-      `[apply] schema_version ${version} < ${SUPPORTED_SCHEMA_VERSION} for event ` +
+      `[apply] schema_version ${version} < ${MINIMUM_SCHEMA_VERSION} for event ` +
         `${event.ledger_sequence}/${event.tx_index}/${event.event_index} — processing with best-effort.`,
     );
   }
@@ -104,7 +105,7 @@ export async function processEvent(client: pg.PoolClient, event: RawEvent): Prom
       return applyRefundApproved(client, event);
     case "Basket:Created":
       return applyBasketCreated(client, event);
-    case "resolver_vote_recorded":
+    case "Resolver:Voted":
       return applyResolverVoteRecorded(client, event);
     case "Message:Posted":
       return applyMessagePosted(client, event);
@@ -146,7 +147,7 @@ export async function processEvent(client: pg.PoolClient, event: RawEvent): Prom
       return applyResolverRegistryChange(client, event, false);
     case "ResStrct:Updated":
       return applyResolverStrictUpdated(client, event);
-    case "contract_upgraded":
+    case "Contract:Upgraded":
       return applyContractUpgraded(client, event);
 
     default:
@@ -545,6 +546,9 @@ async function applyAllowlistToggled(client: pg.PoolClient, event: RawEvent): Pr
 
 async function applyTokenAllowlistUpdated(client: pg.PoolClient, event: RawEvent): Promise<void> {
   const d = p<TokenAllowlistUpdatedPayload>(event);
+  const token = d.token ?? (d.schema_version < 6 ? event.topics[2] : undefined);
+  if (!token) throw new Error("Token:Allowlist event is missing its token address");
+
   await client.query(
     `INSERT INTO token_allowlist (token, allowed, updated_at, updated_ledger)
      VALUES ($1,$2,$3,$4)
@@ -553,7 +557,7 @@ async function applyTokenAllowlistUpdated(client: pg.PoolClient, event: RawEvent
            updated_at     = EXCLUDED.updated_at,
            updated_ledger = EXCLUDED.updated_ledger
      WHERE token_allowlist.updated_ledger <= EXCLUDED.updated_ledger`,
-    [d.token, Boolean(d.added), ts(event.payload), event.ledger_sequence],
+    [token, Boolean(d.added), ts(event.payload), event.ledger_sequence],
   );
 }
 
