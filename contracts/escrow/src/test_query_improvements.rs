@@ -4,7 +4,7 @@
 
 use crate::test_helpers::{create_funded_escrow, setup_contract};
 use crate::{Payee, ResolutionType};
-use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, IntoVal, Symbol, Vec};
+use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, IntoVal, String, Symbol, Vec};
 
 fn register_token(env: &Env) -> Address {
     let token_admin = Address::generate(env);
@@ -15,6 +15,83 @@ fn register_token(env: &Env) -> Address {
 fn mint_tokens(env: &Env, token: &Address, to: &Address, amount: i128) {
     let sac = soroban_sdk::token::StellarAssetClient::new(env, token);
     sac.mint(to, &amount);
+}
+
+fn private_query_fixture(
+    env: &Env,
+) -> (
+    crate::EscrowClient<'_>,
+    u64,
+    Address,
+    Address,
+    Address,
+    Address,
+) {
+    let token = register_token(env);
+    let (contract_id, client, admin, _fee_collector) = setup_contract(env);
+    let seller = Address::generate(env);
+    let buyer = Address::generate(env);
+    let resolver = Address::generate(env);
+    let id = create_funded_escrow(
+        env, &client, &seller, &buyer, &resolver, &token, 1_000, 100, 3_600,
+    );
+
+    env.as_contract(&contract_id, || {
+        let mut escrow = crate::internal::load_escrow(env, id).unwrap();
+        escrow.notes = String::from_str(env, "private escrow notes");
+        crate::storage::write_escrow_data(env, id, &escrow);
+    });
+
+    (client, id, admin, seller, buyer, resolver)
+}
+
+#[test]
+fn private_escrow_query_returns_full_notes_to_privileged_roles() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, id, admin, seller, buyer, resolver) = private_query_fixture(&env);
+    let expected = client.get_escrow(&id);
+
+    for caller in [&admin, &seller, &buyer, &resolver] {
+        assert_eq!(client.get_escrow_private(caller, &id), expected);
+    }
+}
+
+#[test]
+fn private_escrow_query_masks_only_notes_for_authenticated_random_caller() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, id, _admin, _seller, _buyer, _resolver) = private_query_fixture(&env);
+    let caller = Address::generate(&env);
+    let original = client.get_escrow(&id);
+    let mut expected = original.clone();
+    expected.notes = String::from_str(&env, "");
+
+    assert_eq!(client.get_escrow_private(&caller, &id), expected);
+    assert_eq!(client.get_escrow(&id), original);
+}
+
+#[test]
+fn private_escrow_query_requires_caller_authentication() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, id, _admin, _seller, _buyer, _resolver) = private_query_fixture(&env);
+    let caller = Address::generate(&env);
+    env.mock_auths(&[]);
+
+    assert!(client.try_get_escrow_private(&caller, &id).is_err());
+}
+
+#[test]
+fn public_escrow_query_keeps_returning_original_notes() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, id, _admin, _seller, _buyer, _resolver) = private_query_fixture(&env);
+
+    assert_eq!(
+        client.get_escrow(&id).notes,
+        String::from_str(&env, "private escrow notes")
+    );
 }
 
 // ── Issue #823: get_escrows_by_buyer fallback scan without TTL extension ─────
@@ -138,7 +215,7 @@ fn test_get_state_history_new_escrow() {
 
     let history = client.get_state_history(&id);
     // New escrow should have history with at least Pending and Funded states
-    assert!(history.len() >= 1);
+    assert!(!history.is_empty());
 }
 
 // ── Issue #825: get_basket_tokens distinguishes missing vs single-token ──────
@@ -225,7 +302,7 @@ fn test_get_resolver_votes_with_fifty_votes() {
         &escrow_id,
         &Symbol::new(&env, "ITEM_NOT_RECEIVED"),
         &soroban_sdk::Bytes::from_slice(&env, b"not received"),
-        &BytesN::from_array(&env, &[0; 32]),
+        &BytesN::from_array(&env, &[1; 32]),
     );
 
     for resolver in resolvers.iter() {
@@ -316,4 +393,89 @@ fn test_get_escrows_by_ids_under_cap() {
     for i in 0..5 {
         assert!(results.get(i).unwrap().is_some());
     }
+}
+
+// ── Basket token balance inspection ─────────────────────────────────────────
+
+#[test]
+fn test_get_basket_balances_before_and_after_funding() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_contract_id, client, _admin, _fee_collector) = setup_contract(&env);
+    let primary = register_token(&env);
+    let secondary = register_token(&env);
+    let seller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let resolver = Address::generate(&env);
+
+    let mut tokens = Vec::new(&env);
+    tokens.push_back(primary.clone());
+    tokens.push_back(secondary.clone());
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1_000_i128);
+    amounts.push_back(500_i128);
+
+    let escrow_id = client.create_basket_escrow(
+        &seller,
+        &Some(buyer.clone()),
+        &resolver,
+        &tokens,
+        &amounts,
+        &0_u32,
+        &3600_u64,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+
+    let before = client.get_basket_balances(&escrow_id);
+    assert_eq!(before.len(), 2);
+    assert_eq!(before.get(0).unwrap().token, primary);
+    assert_eq!(before.get(0).unwrap().pledged_amount, 1_000);
+    assert_eq!(before.get(0).unwrap().contract_balance, 0);
+    assert_eq!(before.get(1).unwrap().token, secondary);
+    assert_eq!(before.get(1).unwrap().pledged_amount, 500);
+    assert_eq!(before.get(1).unwrap().contract_balance, 0);
+
+    mint_tokens(&env, &primary, &buyer, 1_000);
+    mint_tokens(&env, &secondary, &buyer, 500);
+    client.fund_basket_escrow(&escrow_id, &buyer);
+
+    let after = client.get_basket_balances(&escrow_id);
+    assert_eq!(after.len(), 2);
+    assert_eq!(after.get(0).unwrap().pledged_amount, 1_000);
+    assert_eq!(after.get(0).unwrap().contract_balance, 1_000);
+    assert_eq!(after.get(1).unwrap().pledged_amount, 500);
+    assert_eq!(after.get(1).unwrap().contract_balance, 500);
+}
+
+#[test]
+fn test_get_basket_balances_missing_escrow() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_contract_id, client, _admin, _fee_collector) = setup_contract(&env);
+
+    assert_eq!(
+        client.try_get_basket_balances(&42_u64),
+        Err(Ok(crate::ContractError::EscrowNotFound))
+    );
+}
+
+#[test]
+fn test_get_basket_balances_empty_for_single_token_escrow() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let token = register_token(&env);
+    let (_contract_id, client, _admin, _fee_collector) = setup_contract(&env);
+    let seller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let resolver = Address::generate(&env);
+
+    let escrow_id = create_funded_escrow(
+        &env, &client, &seller, &buyer, &resolver, &token, 1_000, 100, 3600,
+    );
+
+    assert_eq!(client.get_basket_balances(&escrow_id).len(), 0);
 }

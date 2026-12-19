@@ -222,6 +222,43 @@ export class EscrowBatch {
   rotate_resolver(caller: AddressLike, escrowId: bigint, newResolver: AddressLike): this {
     return this.push("rotate_resolver", [caller, escrowId, newResolver]);
   }
+
+  /** Batch `create_basket_escrow(seller, buyer, resolver, tokens, amounts, feeBps, shippingWindow, notes, expiresAt, gracePeriod)`. */
+  create_basket_escrow(
+    seller: AddressLike,
+    buyer: AddressLike | null,
+    resolver: AddressLike,
+    tokens: readonly AddressLike[],
+    amounts: readonly bigint[],
+    feeBps: number,
+    shippingWindow: bigint,
+    notes: string | null = null,
+    expiresAt: bigint | null = null,
+    gracePeriod: bigint = 0n,
+  ): this {
+    return this.push("create_basket_escrow", [
+      seller,
+      buyer,
+      resolver,
+      tokens,
+      amounts,
+      feeBps,
+      shippingWindow,
+      notes,
+      expiresAt,
+      gracePeriod,
+    ]);
+  }
+
+  /** Batch `fund_basket_escrow(escrowId, buyer)`. */
+  fund_basket_escrow(escrowId: bigint, buyer: AddressLike): this {
+    return this.push("fund_basket_escrow", [escrowId, buyer]);
+  }
+
+  /** Batch `get_basket_tokens(escrowId)` (read-only). */
+  get_basket_tokens(escrowId: bigint): this {
+    return this.push("get_basket_tokens", [escrowId]);
+  }
 }
 
 /**

@@ -1,6 +1,6 @@
 use soroban_sdk::{Address, Env, Vec};
 
-use crate::types::Message;
+use crate::types::{EvidenceEntry, Message};
 use crate::{
     ContractError, DataKey, EscrowData, FeeConfig, GlobalConfig, TimelockProposal,
     DEFAULT_APPEAL_FEE_BPS, DEFAULT_DISPUTE_TIMEOUT, DEFAULT_TTL_EXTENSION, MAX_ESCROW_AMOUNT,
@@ -30,6 +30,11 @@ pub fn get_ttl_extension(env: &Env) -> u32 {
 
 /// Configuration a contract has before any admin setting is written. Each
 /// value matches what the matching pre-v2 key fell back to when absent.
+///
+/// `min_amount`/`max_amount` here are the *defaults* taken from
+/// [`MIN_ESCROW_AMOUNT`]/[`MAX_ESCROW_AMOUNT`]. Once written, the stored
+/// `GlobalConfig` is the canonical source of the amount bounds — the constants
+/// are not consulted during validation.
 pub fn default_global_config() -> GlobalConfig {
     GlobalConfig {
         fee_collector: None,
@@ -67,6 +72,70 @@ pub fn update_global_config(env: &Env, f: impl FnOnce(&mut GlobalConfig)) {
     let mut config = read_global_config(env);
     f(&mut config);
     write_global_config(env, &config);
+}
+
+/// Registered merchant discount in basis points (0 when unset).
+pub fn merchant_fee_discount_bps(env: &Env, merchant: &Address) -> u32 {
+    env.storage()
+        .instance()
+        .get(&crate::DataKey::MerchantFeeTier(merchant.clone()))
+        .unwrap_or(0)
+}
+
+pub fn write_merchant_fee_tier(env: &Env, merchant: &Address, discount_bps: u32) {
+    let key = crate::DataKey::MerchantFeeTier(merchant.clone());
+    if discount_bps == 0 {
+        env.storage().instance().remove(&key);
+    } else {
+        env.storage().instance().set(&key, &discount_bps);
+    }
+}
+
+/// Fee collector required for settlement paths that accrue or move protocol fees.
+pub fn require_fee_collector(env: &Env) -> Result<Address, ContractError> {
+    read_global_config(env)
+        .fee_collector
+        .ok_or(ContractError::NotInitialized)
+}
+
+/// Treasury is optional; platform fees are skipped when unset.
+pub fn get_treasury_address(env: &Env) -> Option<Address> {
+    read_global_config(env).treasury
+}
+
+// ── Accumulated protocol fees (pull pattern) ────────────────────────────────
+
+/// Returns the accumulated unclaimed protocol fees for `token`.
+pub fn read_accumulated_fees(env: &Env, token: &Address) -> i128 {
+    env.storage()
+        .instance()
+        .get(&DataKey::AccumulatedFees(token.clone()))
+        .unwrap_or(0)
+}
+
+/// Credits `amount` to `DataKey::AccumulatedFees(token)` for later pull
+/// withdrawal by the configured fee collector.
+pub fn add_accumulated_fee(env: &Env, token: &Address, amount: i128) -> Result<(), ContractError> {
+    if amount <= 0 {
+        return Ok(());
+    }
+    let key = DataKey::AccumulatedFees(token.clone());
+    let current: i128 = env.storage().instance().get(&key).unwrap_or(0);
+    let updated = current
+        .checked_add(amount)
+        .ok_or(ContractError::FeeCalculationOverflow)?;
+    env.storage().instance().set(&key, &updated);
+    Ok(())
+}
+
+/// Atomically reads and zeroes out `DataKey::AccumulatedFees(token)`.
+pub fn take_accumulated_fees(env: &Env, token: &Address) -> i128 {
+    let key = DataKey::AccumulatedFees(token.clone());
+    let amount: i128 = env.storage().instance().get(&key).unwrap_or(0);
+    if amount > 0 {
+        env.storage().instance().set(&key, &0i128);
+    }
+    amount
 }
 
 /// Pre-v2 keys whose values now live in [`GlobalConfig`].
@@ -237,6 +306,49 @@ pub fn append_message(
     env.storage().persistent().set(&count_key, &(count + 1));
     extend_ttl_for_key(env, &count_key);
     Ok(())
+}
+
+// ── Dispute evidence log ────────────────────────────────────────────────────
+
+/// Reads the evidence log for `escrow_id` (empty if nothing was submitted).
+pub fn read_evidence_log(env: &Env, escrow_id: u64) -> Vec<EvidenceEntry> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::EvidenceLog(escrow_id))
+        .unwrap_or(Vec::new(env))
+}
+
+/// Appends `entry` to the evidence log for `escrow_id`, rejecting with
+/// `EvidenceLimitReached` once `cap` entries already exist. Returns the new
+/// number of entries.
+pub fn append_evidence(
+    env: &Env,
+    escrow_id: u64,
+    entry: &EvidenceEntry,
+    cap: u32,
+) -> Result<u32, ContractError> {
+    let key = DataKey::EvidenceLog(escrow_id);
+    let mut log = read_evidence_log(env, escrow_id);
+    if log.len() >= cap {
+        return Err(ContractError::EvidenceLimitReached);
+    }
+    log.push_back(entry.clone());
+    env.storage().persistent().set(&key, &log);
+    extend_ttl_for_key(env, &key);
+    let count = log.len();
+    let count_key = DataKey::EvidenceCount(escrow_id);
+    env.storage().persistent().set(&count_key, &count);
+    extend_ttl_for_key(env, &count_key);
+    Ok(count)
+}
+
+/// Returns the number of evidence entries without loading their descriptions
+/// when the count key is available. Legacy logs fall back to their vector size.
+pub fn read_evidence_count(env: &Env, escrow_id: u64) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::EvidenceCount(escrow_id))
+        .unwrap_or_else(|| read_evidence_log(env, escrow_id).len())
 }
 
 /// One-time relocation of `escrow_id`'s messages from the pre-paging vector

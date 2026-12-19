@@ -3,7 +3,7 @@
 use crate::{Escrow, EscrowClient, Payee, ResolutionType};
 use soroban_sdk::{
     testutils::{Address as _, Ledger},
-    token, Address, Env, IntoVal, String as SorobanString, Symbol, Vec,
+    token, Address, Bytes, Env, IntoVal, String as SorobanString, Symbol, Vec,
 };
 
 fn setup(env: &Env) -> (Address, Address, Address, Address, Address, Address) {
@@ -73,7 +73,7 @@ fn test_arbitration_fee_deduction_on_resolve_release() {
         &id,
         &Symbol::new(&env, "OTHER"),
         &soroban_sdk::Bytes::from_slice(&env, b"desc"),
-        &soroban_sdk::BytesN::from_array(&env, &[0u8; 32]),
+        &soroban_sdk::BytesN::from_array(&env, &[1u8; 32]),
     );
 
     // Initial total arbitration fees should be 0
@@ -92,9 +92,10 @@ fn test_arbitration_fee_deduction_on_resolve_release() {
 
     assert_eq!(balance(&env, &token, &seller), 930);
 
-    // arbitration fee (50) and protocol fee (20) go to fee_collector
-    assert_eq!(balance(&env, &token, &contract_id), 0);
-    assert_eq!(balance(&env, &token, &fee_collector), 70);
+    // Arbitration fee is paid to fee_collector at finalization; protocol fee accrues for pull-claim.
+    assert_eq!(balance(&env, &token, &fee_collector), 50);
+    assert_eq!(client.get_accumulated_fees(&token), 20);
+    assert_eq!(balance(&env, &token, &contract_id), 20);
 
     // Dedicated tracking variable should be updated
     assert_eq!(client.get_total_arbitration_fees(&token), 50);
@@ -144,7 +145,7 @@ fn test_arbitration_fee_deduction_on_resolve_refund() {
         &id,
         &Symbol::new(&env, "OTHER"),
         &soroban_sdk::Bytes::from_slice(&env, b"desc"),
-        &soroban_sdk::BytesN::from_array(&env, &[0u8; 32]),
+        &soroban_sdk::BytesN::from_array(&env, &[1u8; 32]),
     );
 
     client.resolve_dispute(&resolver, &id, &ResolutionType::Refund);
@@ -158,14 +159,16 @@ fn test_arbitration_fee_deduction_on_resolve_refund() {
     // 4. buyer refund = 1000 - 50 - 30 = 920
 
     assert_eq!(balance(&env, &token, &buyer), 920);
-    assert_eq!(balance(&env, &token, &contract_id), 0);
-    assert_eq!(balance(&env, &token, &fee_collector), 80);
+    assert_eq!(balance(&env, &token, &fee_collector), 50);
+    assert_eq!(client.get_accumulated_fees(&token), 30);
+    assert_eq!(balance(&env, &token, &contract_id), 30);
     assert_eq!(client.get_total_arbitration_fees(&token), 50);
 }
 
 /// A dispute that is resolved, appealed, and resolved again must be charged
-/// the arbitration fee only once — the appeal round reuses the fee already
-/// deducted instead of taking a second cut out of the escrow.
+/// the arbitration fee only once — the fee is only provisional while the
+/// dispute is pending, is dropped by the appeal, and is settled a single time
+/// at finalization.
 #[test]
 fn test_arbitration_fee_charged_once_across_appeal() {
     let env = Env::default();
@@ -210,22 +213,28 @@ fn test_arbitration_fee_charged_once_across_appeal() {
         &id,
         &Symbol::new(&env, "OTHER"),
         &soroban_sdk::Bytes::from_slice(&env, b"desc"),
-        &soroban_sdk::BytesN::from_array(&env, &[0u8; 32]),
+        &soroban_sdk::BytesN::from_array(&env, &[1u8; 32]),
     );
 
-    // First resolution: arbitration fee of 50 is deducted and forwarded.
+    // First resolution: the arbitration fee of 50 is only recorded; nothing
+    // leaves the contract until finalization.
     client.resolve_dispute(&resolver, &id, &ResolutionType::Release);
-    assert_eq!(client.get_total_arbitration_fees(&token), 50);
-    assert_eq!(balance(&env, &token, &fee_collector), 50);
+    assert_eq!(client.get_total_arbitration_fees(&token), 0);
+    assert_eq!(balance(&env, &token, &fee_collector), 0);
+    assert_eq!(balance(&env, &token, &contract_id), amount);
     assert_eq!(client.get_dispute(&id).unwrap().arbitration_fee, 50);
+    assert!(!client.get_dispute(&id).unwrap().fees_charged);
 
-    // Appeal within the appeal window, then resolve again.
+    // Appeal within the appeal window: provisional allocations are cleared.
     client.appeal_dispute(&buyer, &id);
+    assert_eq!(client.get_dispute(&id).unwrap().arbitration_fee, 0);
+    assert_eq!(client.get_escrow(&id).amount, amount);
     client.resolve_dispute(&resolver, &id, &ResolutionType::Release);
 
-    // No second arbitration fee: totals and the fee collector are unchanged.
-    assert_eq!(client.get_total_arbitration_fees(&token), 50);
-    assert_eq!(balance(&env, &token, &fee_collector), 50);
+    // No second arbitration fee: still a single provisional allocation.
+    assert_eq!(client.get_total_arbitration_fees(&token), 0);
+    assert_eq!(balance(&env, &token, &fee_collector), 0);
+    assert_eq!(balance(&env, &token, &contract_id), amount);
     assert_eq!(client.get_dispute(&id).unwrap().arbitration_fee, 50);
 
     // Finalize once the appeal window has elapsed.
@@ -237,11 +246,13 @@ fn test_arbitration_fee_charged_once_across_appeal() {
     assert_eq!(balance(&env, &token, &fee_collector), 50);
     assert_eq!(balance(&env, &token, &contract_id), 0);
     assert_eq!(client.get_total_arbitration_fees(&token), 50);
+    assert!(client.get_dispute(&id).unwrap().fees_charged);
 }
 
-/// A dispute first resolved while every fee is configured to 0 has still had
-/// its fees "charged" (as zero). Raising the global arbitration fee before an
-/// appeal must not let the appeal round charge the new, higher fee.
+/// Fees are only provisional while a dispute is `PendingFinalization`, so an
+/// appeal drops them and the final resolution round records the fee schedule
+/// in force at that time. A first round resolved with zero fees therefore
+/// leaves nothing behind, and the fee is settled once, at finalization.
 #[test]
 fn test_zero_fee_dispute_not_charged_on_appeal_after_fee_increase() {
     let env = Env::default();
@@ -283,36 +294,40 @@ fn test_zero_fee_dispute_not_charged_on_appeal_after_fee_increase() {
         &id,
         &Symbol::new(&env, "OTHER"),
         &soroban_sdk::Bytes::from_slice(&env, b"desc"),
-        &soroban_sdk::BytesN::from_array(&env, &[0u8; 32]),
+        &soroban_sdk::BytesN::from_array(&env, &[1u8; 32]),
     );
     assert!(!client.get_dispute(&id).unwrap().fees_charged);
 
-    // First resolution with zero fees still marks the dispute as charged.
+    // First resolution with zero fees records zero provisional fees and does
+    // not mark the dispute as charged (that only happens at finalization).
     client.resolve_dispute(&resolver, &id, &ResolutionType::Release);
     let dispute = client.get_dispute(&id).unwrap();
-    assert!(dispute.fees_charged);
+    assert!(!dispute.fees_charged);
     assert_eq!(dispute.arbitration_fee, 0);
     assert_eq!(dispute.resolver_fee, 0);
 
-    // Admin raises the arbitration fee to 5% before the appeal round.
+    // Admin raises the arbitration fee to 5% before the appeal round — the
+    // escrow still uses the 0 bps rate snapshotted at funding (#1255).
     client.set_arbitration_fee(&admin, &500_u32);
 
     client.appeal_dispute(&buyer, &id);
     client.resolve_dispute(&resolver, &id, &ResolutionType::Release);
 
-    // The appeal round did not pick up the new fee.
     let dispute = client.get_dispute(&id).unwrap();
-    assert!(dispute.fees_charged);
+    assert!(!dispute.fees_charged);
     assert_eq!(dispute.arbitration_fee, 0);
     assert_eq!(client.get_total_arbitration_fees(&token), 0);
     assert_eq!(balance(&env, &token, &fee_collector), 0);
+    assert_eq!(balance(&env, &token, &contract_id), amount);
 
     env.ledger().set_timestamp(env.ledger().timestamp() + 86401);
     client.finalize_dispute(&resolver, &id);
 
+    assert!(client.get_dispute(&id).unwrap().fees_charged);
     assert_eq!(balance(&env, &token, &seller), amount);
     assert_eq!(balance(&env, &token, &fee_collector), 0);
     assert_eq!(balance(&env, &token, &contract_id), 0);
+    assert_eq!(client.get_total_arbitration_fees(&token), 0);
 }
 
 #[test]
@@ -383,7 +398,7 @@ fn test_resolution_transition_min_amount_max_fees_does_not_underflow() {
         &id,
         &Symbol::new(&env, "OTHER"),
         &soroban_sdk::Bytes::from_slice(&env, b"desc"),
-        &soroban_sdk::BytesN::from_array(&env, &[0u8; 32]),
+        &soroban_sdk::BytesN::from_array(&env, &[1u8; 32]),
     );
 
     // Must not panic or underflow when resolving at min amount + max fees.
@@ -448,7 +463,7 @@ fn test_execute_resolution_transition_min_amount_max_combined_fees_pins_outcome(
         &id,
         &Symbol::new(&env, "OTHER"),
         &soroban_sdk::Bytes::from_slice(&env, b"desc"),
-        &soroban_sdk::BytesN::from_array(&env, &[0u8; 32]),
+        &soroban_sdk::BytesN::from_array(&env, &[1u8; 32]),
     );
 
     // Resolution must complete without an underflow/ArithmeticError.
@@ -459,12 +474,13 @@ fn test_execute_resolution_transition_min_amount_max_combined_fees_pins_outcome(
     assert_eq!(pending.state, crate::EscrowState::PendingFinalization);
 
     let dispute = client.get_dispute(&id).unwrap();
-    assert!(dispute.fees_charged);
+    assert!(!dispute.fees_charged);
     assert_eq!(dispute.arbitration_fee, 0);
     assert_eq!(dispute.resolver_fee, 0);
 
     env.ledger().set_timestamp(env.ledger().timestamp() + 86401);
     client.finalize_dispute(&resolver, &id);
+    assert!(client.get_dispute(&id).unwrap().fees_charged);
 
     // The winner receives the full remainder: there is nothing left in the
     // contract and no fee was charged.
@@ -531,7 +547,7 @@ fn test_execute_resolution_transition_rejects_fees_exceeding_amount() {
         &id,
         &Symbol::new(&env, "OTHER"),
         &soroban_sdk::Bytes::from_slice(&env, b"desc"),
-        &soroban_sdk::BytesN::from_array(&env, &[0u8; 32]),
+        &soroban_sdk::BytesN::from_array(&env, &[1u8; 32]),
     );
 
     // Bypass every public validation path to force resolver_fee_bps = 100%.
@@ -553,6 +569,8 @@ fn test_execute_resolution_transition_rejects_fees_exceeding_amount() {
             ResolutionType::Release,
             votes,
             true,
+            None,
+            Bytes::new(&env),
         );
 
         let escrow_after = crate::internal::load_escrow(&env, id).unwrap();

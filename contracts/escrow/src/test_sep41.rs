@@ -73,10 +73,11 @@ fn test_sep41_fund_and_confirm_delivery() {
     env.ledger().set_timestamp(escrow.dispute_deadline() + 1);
     client.confirm_delivery(&buyer, &id, &false);
 
-    // 1% fee on 500 = 5 routed to the fee collector; 495 to seller
+    // 1% fee on 500 = 5 accrued for pull-claim; 495 to seller
     assert_eq!(balance(&env, &token, &seller), 495);
-    assert_eq!(balance(&env, &token, &fee_collector), 5);
-    assert_eq!(balance(&env, &token, &contract_id), 0);
+    assert_eq!(client.get_accumulated_fees(&token), 5);
+    assert_eq!(balance(&env, &token, &fee_collector), 0);
+    assert_eq!(balance(&env, &token, &contract_id), 5);
     assert_eq!(client.get_escrow(&id).state, EscrowState::Completed);
 }
 
@@ -325,11 +326,12 @@ fn test_sep41_dispute_and_release() {
     // arbitration_fee = 1000 * 50 / 10000 = 5 → fee_collector
     // escrow_fee = 1000 * 100 / 10000 = 10 (flat 1% of the principal, not of 995)
     // net payout = 1000 - 5 - 10 = 985 → seller
-    // fee_collector total = 5 + 10 = 15
+    // fee_collector total = 5 (arbitration); protocol fee 10 is accrued
     assert_eq!(balance(&env, &token, &seller), 985);
     assert_eq!(balance(&env, &token, &buyer), 0);
-    assert_eq!(balance(&env, &token, &fee_collector), 15);
-    assert_eq!(balance(&env, &token, &contract_id), 0);
+    assert_eq!(balance(&env, &token, &fee_collector), 5);
+    assert_eq!(client.get_accumulated_fees(&token), 10);
+    assert_eq!(balance(&env, &token, &contract_id), 10);
     assert_eq!(client.get_escrow(&id).state, EscrowState::Completed);
 
     // Verify fee tracking
@@ -388,7 +390,8 @@ fn test_sep41_auto_release_with_fees() {
     // fee = 1000 * 100 / 10000 = 10
     // net = 1000 - 10 = 990
     assert_eq!(balance(&env, &token, &seller), 990);
-    assert_eq!(balance(&env, &token, &fee_collector), 10);
-    assert_eq!(balance(&env, &token, &contract_id), 0);
+    assert_eq!(client.get_accumulated_fees(&token), 10);
+    assert_eq!(balance(&env, &token, &fee_collector), 0);
+    assert_eq!(balance(&env, &token, &contract_id), 10);
     assert_eq!(client.get_escrow(&id).state, EscrowState::Completed);
 }

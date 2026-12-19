@@ -17,8 +17,9 @@ An upgrade is always two transactions, in this order:
 2. `migrate(caller)` — bring storage up to the new schema.
 
 Both are admin-only. Step 2 is a no-op for releases that did not change the
-storage layout: it returns `AlreadyInitialized` when storage is already current,
-which makes the whole sequence safe to retry.
+storage layout: calling it when storage is already current succeeds without
+rewriting storage or emitting another migration event, which makes the whole
+sequence safe to retry.
 
 ```bash
 make build-wasm
@@ -44,16 +45,23 @@ Two independent numbers are tracked:
 | `CONTRACT_VERSION` | compiled into the WASM, read via `get_version` | semantic version of the *code* |
 | `STORAGE_VERSION` | `DataKey::StorageVersion` in instance storage, read via `get_storage_version` | schema version of the *data* |
 
-`get_storage_version` returns `0` for contracts deployed before versioning
-existed. `initialize` stamps the current version, so fresh deployments never
-need a migration.
+`get_storage_version` returns `1` for initialized legacy contracts that predate
+the version marker. `initialize` stamps the current version, so fresh
+deployments never need a migration.
 
 Deciding whether a release needs a migration:
 
 ```
 get_storage_version() < STORAGE_VERSION   →  migrate() must run
-get_storage_version() == STORAGE_VERSION  →  migrate() is a no-op
+get_storage_version() == STORAGE_VERSION  →  migrate() succeeds as a no-op
 ```
+
+Before upgrading, record `get_storage_version()` for the deployed contract.
+After `upgrade` and before `migrate`, query it again to confirm the previous
+schema version is still present. Then run `migrate` and query once more; the
+result must equal the release's `STORAGE_VERSION` (currently `2`). The
+`scripts/migrate.sh` flow invokes `migrate` automatically, so run the final
+query after the script completes as well.
 
 ## Backward-compatible storage layout strategy
 
@@ -129,24 +137,24 @@ When a release does change the layout:
 
 | Step | Change |
 |---|---|
-| v0 -> v1 | Stamps `StorageVersion`; no data rewritten. |
+| Legacy -> v1 | Initialized contracts without a version marker are read as v1; no data is rewritten. |
 | v1 -> v2 | Folds the per-setting admin keys (`FeeCollector`, `Treasury`, `FeeConfig`, `PlatformFeeBps`, `AppealFeeBps`, `MinAmount`, `MaxAmount`, `DisputeTimeout`, `TtlExtensionLedgers`, `Paused`, `TokenAllowlistEnabled`, `ResolverStrict`, `RecoveryMode`) into one `DataKey::GlobalConfig` entry and deletes them. Until `migrate` runs, `read_global_config` falls back to the old keys, so an upgraded-but-unmigrated contract keeps working. |
 
 ## What the tests cover
 
 `contracts/escrow/src/test_upgrade_migration.rs` verifies that:
 
-- a fresh deployment is already at `STORAGE_VERSION` and `migrate` refuses to
-  run;
+- a fresh deployment is already at `STORAGE_VERSION` and `migrate` is a
+  successful no-op;
 - `migrate` on an unversioned deployment leaves `EscrowData` byte-identical;
 - a migrated escrow continues through its lifecycle normally;
-- `migrate` is idempotent — a retried call is rejected, not applied twice;
+- `migrate` is idempotent — a retried call is a no-op, not applied twice;
 - a non-admin caller is rejected and storage is left unchanged;
 - v1 per-setting config keys are readable before `migrate`, folded into
   `GlobalConfig` by it, and not lost when a setter runs before `migrate`.
 
 The "old deployment" is reproduced by removing `DataKey::StorageVersion` from
-instance storage, which is exactly what a pre-versioning build's storage looks
+instance storage, which is exactly what an initialized v1 build's storage looks
 like to the new code. Swapping a real WASM artifact needs two compiled binaries
 and belongs to the deployment rehearsal (`scripts/migrate.sh --dry-run` against
 a devnet from `scripts/start-testnet.sh`), not to the unit test suite.

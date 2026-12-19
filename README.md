@@ -612,7 +612,7 @@ Each meaningful lifecycle step emits an event (examples):
 - `EscrowFunded`
 - `EscrowShipped`
 - `EscrowCompleted`
-- `EscrowCancelled`
+- `EscrowCanceled`
 - `DisputeRaised`
 - `DisputeResolved`
 - `AutoReleased`
@@ -689,6 +689,8 @@ When a payout is split across multiple payees, the contract calculates floor-rou
 
 **Dust-to-first-payee policy.** Payees `1..N` (every payee except `payees[0]`) receive `floor(net * bps / 10000)`; `payees[0]` receives `net` minus the sum of those floored amounts. Dust is therefore always credited to the first payee, never to the others, so for multi-payee splits the first payee is systematically favoured by strictly less than `N - 1` stroops (at most `N - 1`) per payout. For a single payee there is no dust. Order the payees list accordingly if this bias matters to you. No stroop is lost or created: the payouts always sum exactly to `net`.
 
+**Zero-share payouts.** When `floor(net * bps / 10000)` is `0` for a secondary payee, the contract does not issue a token transfer to that address; the skipped stroops stay in the primary payee's remainder. Indexers should use `calculate_multi_payee_allocations` (or listen for the diagnostic `PayeeShareSkipped` event) rather than assuming every listed payee receives a transfer. As a rule of thumb, a secondary payee needs `net * bps >= 10_000` for a 1-stroop payout (e.g. `1 bps` requires `net >= 10_000` stroops).
+
 ---
 
 ## 6. Fee model
@@ -729,9 +731,15 @@ The pause behavior is tested in `test_pause.rs` and corresponding snapshots.
 
 ### 7.2 Admin rotation
 
-Admin rotation is performed by `set_admin(new_admin)`.
+Admin rotation is performed by `queue_set_admin(new_admin)` followed by
+`execute_set_admin(new_admin)` after the timelock delay (the `set_admin(new_admin)`
+helper exists only in test builds).
 
-Only the current admin can rotate; rotation emits an `AdminRotated` event.
+Only the current admin can queue a rotation; rotation emits an `AdminRotated`
+event. As part of the rotation every queued timelock proposal from the previous
+admin is purged from storage and a `TimelockCancelled` event is emitted for each
+one, so the incoming admin starts with a clean governance slate. See
+[ADMIN.md → Automatic invalidation on admin rotation](ADMIN.md#automatic-invalidation-on-admin-rotation).
 
 This is useful to recover from lost keys and to evolve operational security posture.
 
@@ -812,7 +820,7 @@ to 10,000 bps) to split the payout across multiple payees.
 
 - **Auth:** seller require auth (escrow.seller).
 - **Guards:** escrow must be in `Pending`.
-- **Effects:** state = `Canceled` and emits `EscrowCancelled`.
+- **Effects:** state = `Canceled` and emits `EscrowCanceled`.
 
 ### 8.3 Delivery & dispute flows
 
