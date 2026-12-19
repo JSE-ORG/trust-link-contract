@@ -166,6 +166,7 @@ pub enum DataKey {
     /// Discriminant: 16
     /// Serialization: u32 (~4 bytes XDR)
     /// TTL: Extended when migrations run
+    /// v1 contracts, which is read as version 1.
     StorageVersion,
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -438,6 +439,13 @@ pub enum DataKey {
     /// Discriminant: 51
     /// Serialization: Vec<UpgradeRecord> (unbounded but typically 1–10 entries, ~100–500 bytes)
     /// TTL: Extended when upgrades are executed; persisted for contract lifetime
+    /// Number of additional evidence entries for an escrow. Older logs
+    /// without this key derive their count from `EvidenceLog`.
+    EvidenceCount(u64),
+    /// Persistent on-chain log of contract upgrades. Each entry is an
+    /// [`UpgradeRecord`] appended by `execute_upgrade`. Stored as a
+    /// bounded `Vec` under a single persistent key; callers read it via
+    /// `get_upgrade_history`.
     UpgradeHistory,
 
     /// Marks a timelock proposal invalidated by an admin rotation or manual cancellation

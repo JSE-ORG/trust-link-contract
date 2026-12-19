@@ -527,35 +527,52 @@ impl Escrow {
         Ok(())
     }
 
+    /// Returns the stored schema version, treating initialized pre-versioning
+    /// deployments as v1 and uninitialized contracts as v0.
     pub fn get_storage_version(env: Env) -> u32 {
-        env.storage()
-            .instance()
-            .get(&DataKey::StorageVersion)
-            .unwrap_or(0)
+        if let Some(version) = env.storage().instance().get(&DataKey::StorageVersion) {
+            version
+        } else if env.storage().instance().has(&DataKey::Admin) {
+            1
+        } else {
+            0
+        }
     }
 
+    /// Applies each pending storage migration in order. Current-version calls
+    /// succeed as no-ops; newer storage versions are never downgraded.
     pub fn migrate(env: Env, caller: Address) -> Result<(), ContractError> {
         caller.require_auth();
         let admin = require_admin_caller(&env, &caller)?;
 
         let from = Self::get_storage_version(env.clone());
-        if from >= STORAGE_VERSION {
-            return Err(ContractError::AlreadyInitialized);
+        if from > STORAGE_VERSION {
+            return Err(ContractError::InvalidOperation);
+        }
+        if from == STORAGE_VERSION {
+            return Ok(());
         }
 
-        if from < 2 {
-            // v1 -> v2: fold the per-setting admin config keys into the single
-            // `GlobalConfig` entry. Until this runs, reads fall back to the
-            // legacy keys, so the contract stays fully operable in between.
-            storage::migrate_legacy_global_config(&env);
+        let mut version = from;
+        while version < STORAGE_VERSION {
+            match version {
+                1 => {
+                    // v1 -> v2: fold the per-setting admin config keys into
+                    // the single `GlobalConfig` entry. Until this runs, reads
+                    // fall back to the legacy keys.
+                    storage::migrate_legacy_global_config(&env);
+                }
+                _ => return Err(ContractError::InvalidOperation),
+            }
+            version += 1;
         }
 
         env.storage()
             .instance()
-            .set(&DataKey::StorageVersion, &STORAGE_VERSION);
+            .set(&DataKey::StorageVersion, &version);
         storage::extend_instance_ttl(&env);
 
-        emit_storage_migrated(&env, admin, from, STORAGE_VERSION);
+        emit_storage_migrated(&env, admin, from, version);
         Ok(())
     }
 

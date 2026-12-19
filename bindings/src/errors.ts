@@ -88,7 +88,9 @@ export const enum ErrorCode {
   InvalidWasmHash = 78,
   NoPendingTreasury = 79,
   DuplicateResolver = 80,
-  EvidenceLimitReached = 81,
+  DirectUnpauseBlocked = 81,
+  InvalidSplitBps = 82,
+  EvidenceLimitReached = 83,
 }
 
 /** Human-readable message for every contract error code. */
@@ -237,8 +239,12 @@ export const ERROR_MESSAGES: Readonly<Record<ErrorCode, string>> = {
     "No pending treasury is set for accept_treasury.",
   [ErrorCode.DuplicateResolver]:
     "The same address appears more than once in the resolver configuration.",
+  [ErrorCode.DirectUnpauseBlocked]:
+    "Unpausing requires the timelocked queue_unpause_contract and execute_unpause_contract flow.",
+  [ErrorCode.InvalidSplitBps]:
+    "The payee share in a split resolution must be between 0 and 10,000 basis points.",
   [ErrorCode.EvidenceLimitReached]:
-    "The escrow's dispute evidence log has reached its maximum number of entries.",
+    "The dispute evidence limit has been reached; include remaining evidence off-chain.",
 };
 
 /**

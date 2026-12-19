@@ -81,13 +81,8 @@ impl Escrow {
         ensure_action_not_paused(&env, Symbol::new(&env, "raise_dispute"))?;
         let mut escrow = load_escrow(&env, escrow_id)?;
 
-        let buyer = escrow
-            .buyer
-            .clone()
-            .ok_or(ContractError::EscrowHasNoBuyer)?;
-        if caller != buyer {
-            return Err(ContractError::NotAuthorizedBuyer);
-        }
+        crate::auth_guard::require_buyer(&escrow, &caller)?;
+        let buyer = escrow.buyer.clone().ok_or(ContractError::EscrowHasNoBuyer)?;
 
         if escrow.state != EscrowState::Funded && escrow.state != EscrowState::Shipped {
             return Err(terminal_state_error(
@@ -235,6 +230,37 @@ impl Escrow {
     /// from `raise_dispute` lives on the dispute record (`get_dispute`).
     pub fn get_dispute_evidence(env: Env, escrow_id: u64) -> Vec<EvidenceEntry> {
         crate::storage::read_evidence_log(&env, escrow_id)
+    }
+
+    /// Returns one page of additional dispute evidence, oldest first.
+    /// `limit` is clamped to `MAX_IDS_PER_QUERY`; an out-of-range `start`
+    /// returns an empty page. Returns `EscrowNotFound` for an unknown escrow.
+    pub fn get_dispute_evidence_page(
+        env: Env,
+        escrow_id: u64,
+        start: u32,
+        limit: u32,
+    ) -> Result<Vec<EvidenceEntry>, ContractError> {
+        load_escrow(&env, escrow_id)?;
+        let log = crate::storage::read_evidence_log(&env, escrow_id);
+        let mut page = Vec::new(&env);
+        let start = start.min(log.len());
+        let end = start
+            .saturating_add(limit.min(crate::MAX_IDS_PER_QUERY))
+            .min(log.len());
+        for index in start..end {
+            if let Some(entry) = log.get(index) {
+                page.push_back(entry);
+            }
+        }
+        Ok(page)
+    }
+
+    /// Returns the number of additional evidence entries without loading the
+    /// full log when its count key is available.
+    pub fn get_dispute_evidence_count(env: Env, escrow_id: u64) -> Result<u32, ContractError> {
+        load_escrow(&env, escrow_id)?;
+        Ok(crate::storage::read_evidence_count(&env, escrow_id))
     }
 
     /// Casts `caller`'s vote for `resolution` on a disputed escrow. An alias

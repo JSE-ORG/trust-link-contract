@@ -729,6 +729,45 @@ fn buyer_and_resolver_can_submit_evidence() {
 }
 
 #[test]
+fn evidence_pages_and_count_match_the_log() {
+    let fx = disputed_fixture();
+    for i in 0_u8..2 {
+        fx.client.submit_dispute_evidence(
+            &fx.seller,
+            &fx.id,
+            &BytesN::from_array(&fx.env, &[i + 1; 32]),
+            &soroban_sdk::Bytes::from_slice(&fx.env, &[b'a' + i]),
+        );
+    }
+
+    fx.client
+        .resolve_dispute(&fx.resolver, &fx.id, &crate::ResolutionType::Release);
+    fx.client.appeal_dispute(&fx.buyer, &fx.id);
+    fx.client.submit_dispute_evidence(
+        &fx.seller,
+        &fx.id,
+        &BytesN::from_array(&fx.env, &[3; 32]),
+        &soroban_sdk::Bytes::from_slice(&fx.env, b"c"),
+    );
+
+    assert_eq!(fx.client.get_dispute_evidence_count(&fx.id), 3);
+    let page = fx.client.get_dispute_evidence_page(&fx.id, &1, &2);
+    assert_eq!(page.len(), 2);
+    assert_eq!(
+        page.get(0).unwrap().description,
+        soroban_sdk::Bytes::from_slice(&fx.env, b"b"),
+    );
+    assert_eq!(
+        page.get(1).unwrap().description,
+        soroban_sdk::Bytes::from_slice(&fx.env, b"c"),
+    );
+    assert!(fx
+        .client
+        .get_dispute_evidence_page(&fx.id, &u32::MAX, &u32::MAX)
+        .is_empty());
+}
+
+#[test]
 fn outsider_cannot_submit_evidence() {
     let fx = disputed_fixture();
     let outsider = Address::generate(&fx.env);
