@@ -89,6 +89,7 @@ export const enum ErrorCode {
   NoPendingTreasury = 79,
   DuplicateResolver = 80,
   EvidenceLimitReached = 81,
+  TimelockProposalExpired = 84,
   DirectUnpauseBlocked = 82,
   InvalidSplitBps = 83,
 }
@@ -245,6 +246,8 @@ export const ERROR_MESSAGES: Readonly<Record<ErrorCode, string>> = {
     "The payee share in a split resolution must be between 0 and 10,000 basis points.",
   [ErrorCode.EvidenceLimitReached]:
     "The escrow's dispute evidence log has reached its maximum number of entries.",
+  [ErrorCode.TimelockProposalExpired]:
+    "The timelock proposal has expired after its execution grace period.",
 };
 
 /**
