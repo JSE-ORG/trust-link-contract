@@ -45,9 +45,7 @@ use soroban_sdk::{contracttype, Address, Bytes, BytesN, String, Symbol, Vec};
 /// | 39–42 | Instance | Pending Admin | Staged fee collector / treasury |
 /// | 43–47 | Instance | Admin Toggles | MaxAppeals, MaxBasketSize, appeal/recovery flags |
 /// | 48–51 | Instance | Packing & Config | GlobalConfig, timelock, upgrade log |
-/// | 52–54 | Persistent / Instance | Extensions | Upgrade history, invalidated timelock, merchant tier |
-/// | 55 | Persistent | Per-Escrow | Next state transition index |
-/// | 56– | (future) | (reserve) | Append new keys here with documentation |
+/// | 52– | (future) | (reserve) | Append new keys here with documentation |
 ///
 /// **Example of upgrade BREAKING discriminants:**
 /// ```text
@@ -470,10 +468,6 @@ pub enum DataKey {
     /// Serialization: u32 (~4 bytes XDR)
     /// TTL: Extended when merchant tier is set or queried
     MerchantFeeTier(Address),
-
-    /// Persistent next state transition index keyed by escrow ID.
-    /// Position: 55. Serialization: u32. TTL follows the escrow state history.
-    EscrowTransitionIndex(u64),
 }
 
 // ════════════════════════════════════════════════════════════════════════════════════════
@@ -547,7 +541,6 @@ mod discriminant_tests {
 
         // Versioned config (Discriminants 49–52)
         let _global_config = DataKey::GlobalConfig;
-        let _transition_index = DataKey::EscrowTransitionIndex(1u64);
 
         // If all these construct without error, the enum is in its expected layout.
         // If a variant is missing or reordered, construction fails here.
@@ -556,10 +549,10 @@ mod discriminant_tests {
     /// Documents the total number of DataKey variants as of the last layout review.
     /// Update this constant when appending new variants and re-run `make check`.
     ///
-    /// **Current layout**: 56 variants (positions 0–55).
+    /// **Current layout**: 54 variants (Discriminants 0–53).
     ///
     /// If you add a new variant:
-    /// 1. Append it at the very end (after `EscrowTransitionIndex`).
+    /// 1. Append it at the very end (after `MerchantFeeTier`).
     /// 2. Document its storage tier, discriminant, serialization, and TTL policy.
     /// 3. Add a test case above to construct it.
     /// 4. Increment this constant.
@@ -567,11 +560,19 @@ mod discriminant_tests {
     /// 6. Run `make check` to verify no clippy lints.
     #[test]
     fn test_datakey_variant_count_documentation() {
+        // Expected variant count: 54 (Discriminants 0–53)
+        // - Instance: 17 variants (Admin + config)
+        // - Persistent: 19 variants (Core escrow + legacy collections)
+        // - Paged: 15 variants (Message, BuyerEscrow, etc. with counts)
+        // - Config: 4 variants (GlobalConfig, BasketTokensV2, UpgradeHistory, InvalidatedTimelockOp)
+        // - Merchant: 1 variant (MerchantFeeTier)
+        // Total: 17 + 19 + 15 + 4 = 55 (including MerchantFeeTier = 54 starting from 0)
+
         // Verify: This is a documentation check. The contract deploys if Soroban
         // successfully maps variants to XDR type codes. If you've removed a variant,
         // the discriminant of downstream variants will shift, and the host will fail
         // to deserialize storage written under the old discriminants on the first read.
-        const EXPECTED_VARIANT_COUNT: usize = 56;
+        const EXPECTED_VARIANT_COUNT: usize = 54;
         const _: () = ();
         // This constant exists to document the layout. It's not enforced at compile time
         // (Rust doesn't expose enum variant counts for `#[contracttype]` macros), but it

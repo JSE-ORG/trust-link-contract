@@ -724,6 +724,9 @@ pub(crate) fn load_escrow(env: &Env, id: u64) -> Result<EscrowData, ContractErro
 /// a `(EscrowState, u64)` tuple.
 const HISTORY_TIMESTAMP_BITS: u32 = 56;
 const HISTORY_TIMESTAMP_MASK: u64 = (1u64 << HISTORY_TIMESTAMP_BITS) - 1;
+// The history starts with this marker only after pruning begins. Its low
+// bits contain the next transition index, while valid entries use state codes.
+const HISTORY_INDEX_MARKER: u64 = 0xff << HISTORY_TIMESTAMP_BITS;
 
 fn pack_history_entry(state: &EscrowState, timestamp: u64) -> u64 {
     (u64::from(state.to_history_code()) << HISTORY_TIMESTAMP_BITS)
@@ -740,7 +743,10 @@ fn unpack_history_entry(packed: u64) -> (EscrowState, u64) {
 
 fn decode_history(env: &Env, packed: &Vec<u64>) -> Vec<(EscrowState, u64)> {
     let mut result = Vec::new(env);
-    for entry in packed.iter() {
+    for entry in packed
+        .iter()
+        .filter(|entry| entry & HISTORY_INDEX_MARKER != HISTORY_INDEX_MARKER)
+    {
         result.push_back(unpack_history_entry(entry));
     }
     result
@@ -755,20 +761,23 @@ pub(crate) fn append_state_history(env: &Env, id: u64, state: &EscrowState) -> u
         .get(&key)
         .unwrap_or_else(|| Vec::new(env));
 
-    // Backfill existing escrows from their saved history. Keep counting
-    // after the bounded history starts evicting its oldest entries.
-    let persistent = env.storage().persistent();
-    let index_key = DataKey::EscrowTransitionIndex(id);
-    let transition_index = persistent.get(&index_key).unwrap_or(history.len());
-    let next_index = transition_index
-        .checked_add(1)
-        .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, ContractError::ArithmeticOverflow));
-    persistent.set(&index_key, &next_index);
-    persistent.extend_ttl(&index_key, ext / TTL_THRESHOLD_DIVISOR, ext);
+    let mut transition_index = history.len();
+    if transition_index > MAX_STATE_HISTORY_ENTRIES {
+        let marker = history
+            .pop_front()
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, ContractError::InvalidState));
+        transition_index = u32::try_from(marker & HISTORY_TIMESTAMP_MASK).unwrap_or_else(|_| {
+            soroban_sdk::panic_with_error!(env, ContractError::ArithmeticOverflow)
+        });
+    }
 
     history.push_back(pack_history_entry(state, env.ledger().timestamp()));
-    while history.len() > MAX_STATE_HISTORY_ENTRIES {
+    if history.len() > MAX_STATE_HISTORY_ENTRIES {
         history.pop_front();
+        let next_index = transition_index.checked_add(1).unwrap_or_else(|| {
+            soroban_sdk::panic_with_error!(env, ContractError::ArithmeticOverflow)
+        });
+        history.push_front(HISTORY_INDEX_MARKER | u64::from(next_index));
     }
     env.storage().persistent().set(&key, &history);
     env.storage()
@@ -787,12 +796,9 @@ pub(crate) fn load_state_history(env: &Env, id: u64) -> Vec<(EscrowState, u64)> 
         .unwrap_or_else(|| Vec::new(env));
 
     if !packed.is_empty() {
-        let persistent = env.storage().persistent();
-        persistent.extend_ttl(&key, ext / TTL_THRESHOLD_DIVISOR, ext);
-        let index_key = DataKey::EscrowTransitionIndex(id);
-        if persistent.has(&index_key) {
-            persistent.extend_ttl(&index_key, ext / TTL_THRESHOLD_DIVISOR, ext);
-        }
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, ext / TTL_THRESHOLD_DIVISOR, ext);
     }
     decode_history(env, &packed)
 }
@@ -944,7 +950,6 @@ pub(crate) fn extend_escrow_ttl(env: &Env, escrow_id: u64) -> Result<(), Contrac
     persistent.extend_ttl(&escrow_key, ext, ext);
     for key in [
         DataKey::EscrowStateHistory(escrow_id),
-        DataKey::EscrowTransitionIndex(escrow_id),
         DataKey::Dispute(escrow_id),
         DataKey::Messages(escrow_id),
         DataKey::PendingExpiry(escrow_id),
