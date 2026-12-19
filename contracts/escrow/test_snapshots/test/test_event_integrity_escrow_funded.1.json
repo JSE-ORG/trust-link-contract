@@ -1099,7 +1099,7 @@
                     "symbol": "schema_version"
                   },
                   "val": {
-                    "u32": 6
+                    "u32": 7
                   }
                 },
                 {
@@ -1193,7 +1193,7 @@
                     "symbol": "schema_version"
                   },
                   "val": {
-                    "u32": 6
+                    "u32": 7
                   }
                 },
                 {

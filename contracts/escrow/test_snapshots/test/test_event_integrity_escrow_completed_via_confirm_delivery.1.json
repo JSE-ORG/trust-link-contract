@@ -1316,6 +1316,14 @@
                 },
                 {
                   "key": {
+                    "symbol": "net_amount"
+                  },
+                  "val": {
+                    "i128": "980"
+                  }
+                },
+                {
+                  "key": {
                     "symbol": "new_state"
                   },
                   "val": {
@@ -1324,6 +1332,14 @@
                         "symbol": "Completed"
                       }
                     ]
+                  }
+                },
+                {
+                  "key": {
+                    "symbol": "platform_fee"
+                  },
+                  "val": {
+                    "i128": "0"
                   }
                 },
                 {
@@ -1340,6 +1356,14 @@
                 },
                 {
                   "key": {
+                    "symbol": "protocol_fee"
+                  },
+                  "val": {
+                    "i128": "20"
+                  }
+                },
+                {
+                  "key": {
                     "symbol": "recipient"
                   },
                   "val": {
@@ -1348,10 +1372,18 @@
                 },
                 {
                   "key": {
+                    "symbol": "release_type"
+                  },
+                  "val": {
+                    "symbol": "Manual"
+                  }
+                },
+                {
+                  "key": {
                     "symbol": "schema_version"
                   },
                   "val": {
-                    "u32": 6
+                    "u32": 7
                   }
                 },
                 {

@@ -403,7 +403,7 @@ export interface DeliveryRecorded {
   delivered_at: bigint;
 }
 
-/** Emitted by `confirm_delivery` and `resolve_dispute` (release). Topic: "escrow_completed" */
+/** Emitted by `confirm_delivery`, `auto_release`, and `co_signed_release`. Topic: "escrow_completed" */
 export interface EscrowCompleted {
   schema_version: number;
   /** Zero-based state transition index, present since schema version 6. */
@@ -417,6 +417,12 @@ export interface EscrowCompleted {
   amount: bigint;
   /** Protocol fee rate in basis points that was applied to `amount`. */
   fee_bps: number;
+  /** Present from schema version 7. */
+  release_type?: "Manual" | "Auto" | "CoSigned";
+  net_amount?: bigint;
+  protocol_fee?: bigint;
+  platform_fee?: bigint;
+  co_signed_payees?: number;
   timestamp: bigint;
   prev_state: EscrowState;
   new_state: EscrowState;
@@ -528,6 +534,16 @@ export interface TokenAllowlistUpdated {
   schema_version: number;
   token: AddressLike;
   added: boolean;
+  timestamp: bigint;
+}
+
+/** Secondary-token recipient transfer. On-chain topics: Basket, Settled. */
+export interface BasketTokensSettled {
+  schema_version: number;
+  escrow_id: bigint;
+  token: AddressLike;
+  recipient: AddressLike;
+  amount: bigint;
   timestamp: bigint;
 }
 

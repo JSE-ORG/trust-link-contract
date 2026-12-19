@@ -276,7 +276,7 @@ pub(crate) fn transfer_basket_split_with_fees(
     platform_fee_bps: u32,
     _fee_collector: &Address,
     treasury: Option<&Address>,
-) -> Result<(), ContractError> {
+) -> Result<(i128, i128), ContractError> {
     let protocol_fee = calculate_fee(amount, fee_bps)?;
     let platform_fee = match treasury {
         Some(_) => calculate_fee(amount, platform_fee_bps)?,
@@ -295,7 +295,7 @@ pub(crate) fn transfer_basket_split_with_fees(
     if let Some(treasury_addr) = treasury {
         payout(env, token_addr, treasury_addr, platform_fee);
     }
-    Ok(())
+    Ok((payee_net, buyer_net))
 }
 
 #[contracttype]

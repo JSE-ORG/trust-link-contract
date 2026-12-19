@@ -1478,9 +1478,10 @@ impl Escrow {
             escrow.amount,
             escrow.fee_bps,
             0,
+            soroban_sdk::symbol_short!("Manual"),
             prev_state,
             crate::EscrowState::Completed,
-        );
+        )?;
         Ok(())
     }
 
@@ -1577,9 +1578,10 @@ impl Escrow {
             updated.amount,
             fee_config.protocol_fee_bps,
             co_signed_payees,
+            soroban_sdk::symbol_short!("CoSigned"),
             prev_state,
             crate::EscrowState::Completed,
-        );
+        )?;
         Ok(())
     }
 
@@ -1621,12 +1623,24 @@ impl Escrow {
             &env,
             escrow_id,
             transition_index,
-            first_payee_addr,
+            first_payee_addr.clone(),
             escrow.amount,
-            escrow.fee_bps,
-            prev_state,
+            protocol_fee_bps,
+            prev_state.clone(),
             crate::EscrowState::Completed,
         );
+        emit_escrow_completed(
+            &env,
+            escrow_id,
+            transition_index,
+            first_payee_addr,
+            escrow.amount,
+            protocol_fee_bps,
+            0,
+            soroban_sdk::symbol_short!("Auto"),
+            prev_state,
+            crate::EscrowState::Completed,
+        )?;
         Ok(())
     }
 

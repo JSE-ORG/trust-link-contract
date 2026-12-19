@@ -1212,6 +1212,13 @@ pub(crate) fn payout_basket_tokens(
             net_amount,
             fee,
         );
+        crate::events::emit_basket_token_settled(
+            env,
+            escrow_id,
+            entry.token,
+            recipient.clone(),
+            net_amount,
+        );
     }
     Ok(())
 }
@@ -1241,7 +1248,7 @@ pub(crate) fn payout_basket_tokens_split(
         if !is_transferable_basket_entry(&entry, primary_token) {
             continue;
         }
-        crate::helpers::payout::transfer_basket_split_with_fees(
+        let (payee_net, buyer_net) = crate::helpers::payout::transfer_basket_split_with_fees(
             env,
             &entry.token,
             payee,
@@ -1253,6 +1260,15 @@ pub(crate) fn payout_basket_tokens_split(
             &fee_collector,
             config.treasury.as_ref(),
         )?;
+        for (recipient, amount) in [(payee, payee_net), (buyer, buyer_net)] {
+            crate::events::emit_basket_token_settled(
+                env,
+                escrow_id,
+                entry.token.clone(),
+                recipient.clone(),
+                amount,
+            );
+        }
     }
     Ok(())
 }
