@@ -44,7 +44,7 @@ type Call<T> = T | Promise<T>;
  * `void`; the transport surfaces contract errors as rejected calls.
  */
 export class EscrowClient {
-  constructor(private readonly transport: ContractTransport) {}
+  constructor(private readonly transport: ContractTransport) { }
 
   // ── Lifecycle & administration ──────────────────────────────────────────
 
@@ -327,13 +327,20 @@ export class EscrowClient {
 
   /**
    * Buyer accepts delivery and releases the held funds to the payees (minus
-   * fees), moving the escrow to `Completed`. Only callable once the dispute
-   * window has closed; reverts with `DisputeWindowStillOpen` otherwise.
+   * fees), moving the escrow to `Completed`. By default the dispute window
+   * must have closed; pass `waiveShippingWindow: true` to skip that check
+   * (requires both buyer and all payees to co-authorise the call).
    *
    * @param caller - The buyer address, which must authorize the call.
+   * @param waiveShippingWindow - When `true`, bypasses the dispute-window
+   *   guard. Defaults to `false`. Matches the on-chain third parameter.
    */
-  confirm_delivery(caller: AddressLike, escrowId: bigint): Call<void> {
-    return this.transport.invoke("confirm_delivery", [caller, escrowId]);
+  confirm_delivery(
+    caller: AddressLike,
+    escrowId: bigint,
+    waiveShippingWindow = false,
+  ): Call<void> {
+    return this.transport.invoke("confirm_delivery", [caller, escrowId, waiveShippingWindow]);
   }
 
   /**
@@ -490,8 +497,12 @@ export class EscrowClient {
    * returns funds to the buyer. Arbitration and resolver fees are deducted
    * either way.
    *
-   * @param caller - The escrow's resolver (or, for a multi-resolver escrow, one
-   *   of them — this records a vote). Must authorize the call.
+   * For single-resolver escrows this transitions the dispute to
+   * `PendingFinalization` (not immediate settlement). For multi-resolver
+   * escrows, use {@link vote} instead — this records a vote and auto-advances
+   * to `PendingFinalization` when the threshold is reached.
+   *
+   * @param caller - The escrow's resolver. Must authorize the call.
    * @throws `NotAuthorized` (wrong resolver / strict mode), `InvalidState`
    *   (no active dispute), `DisputeNotFound`.
    */
@@ -501,6 +512,52 @@ export class EscrowClient {
     resolution: ResolutionType,
   ): Call<void> {
     return this.transport.invoke("resolve_dispute", [caller, escrowId, resolution]);
+  }
+
+  /**
+   * Cast a vote in a multi-resolver dispute. Automatically transitions to
+   * `PendingFinalization` when the resolver-set threshold is reached.
+   *
+   * @param caller - One of the escrow's configured resolvers.
+   * @param resolution - The caller's vote: `Release` or `Refund`.
+   * @throws `NotAuthorized`, `InvalidState`, `DisputeNotFound`.
+   */
+  vote(caller: AddressLike, escrowId: bigint, resolution: ResolutionType): Call<void> {
+    return this.transport.invoke("vote", [caller, escrowId, resolution]);
+  }
+
+  /**
+   * Returns the current resolver vote tally for a multi-resolver dispute.
+   * Returns an empty vector when no votes have been cast yet. Read-only.
+   *
+   * @throws `DisputeNotFound` for an escrow with no active dispute.
+   */
+  get_resolver_votes(escrowId: bigint): Call<unknown[]> {
+    return this.transport.invoke("get_resolver_votes", [escrowId]);
+  }
+
+  /**
+   * Finalizes a dispute in the `PendingFinalization` state once the appeal
+   * window has elapsed. Executes the previously recorded resolution (Release
+   * or Refund) and settles the escrow.
+   *
+   * @param caller - Any authorized caller (typically the resolver or admin).
+   * @throws `NotPendingFinalization`, `AppealWindowActive`, `DisputeNotFound`.
+   */
+  finalize_dispute(caller: AddressLike, escrowId: bigint): Call<void> {
+    return this.transport.invoke("finalize_dispute", [caller, escrowId]);
+  }
+
+  /**
+   * Appeal a pending finalization. Clears the recorded resolution, increments
+   * the appeal counter, and resets multi-resolver votes so the dispute
+   * re-enters active review. Reverts once `MaxAppealsReached`.
+   *
+   * @param caller - The buyer or seller (must be a party to the escrow).
+   * @throws `NotPendingFinalization`, `MaxAppealsReached`, `NotAuthorized`.
+   */
+  appeal_dispute(caller: AddressLike, escrowId: bigint): Call<void> {
+    return this.transport.invoke("appeal_dispute", [caller, escrowId]);
   }
 
   /**
