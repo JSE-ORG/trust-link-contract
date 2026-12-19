@@ -9,8 +9,8 @@
 //!
 //! Simulating a real WASM swap requires two compiled artifacts, which the unit
 //! test environment does not have. Instead the "old deployment" is reproduced
-//! by removing the version marker from instance storage — byte-for-byte what an
-//! escrow written by a pre-versioning build looks like to the new code.
+//! by removing the version marker from instance storage — what an initialized
+//! v1 contract looks like to the new code.
 
 use crate::{
     ContractError, DataKey, Escrow, EscrowClient, EscrowData, EscrowState, FeeConfig, Payee,
@@ -98,11 +98,9 @@ fn fresh_deployment_is_already_at_current_storage_version() {
     let f = setup(&env);
 
     assert_eq!(f.client.get_storage_version(), STORAGE_VERSION);
-    // Nothing to migrate, so the call must refuse rather than re-run steps.
-    assert_eq!(
-        f.client.try_migrate(&f.admin),
-        Err(Ok(ContractError::AlreadyInitialized)),
-    );
+    // Nothing to migrate; a retry is a successful no-op.
+    f.client.migrate(&f.admin);
+    assert_eq!(f.client.get_storage_version(), STORAGE_VERSION);
 }
 
 #[test]
@@ -116,7 +114,7 @@ fn migrate_preserves_escrow_data() {
     assert_eq!(before.state, EscrowState::Funded);
 
     downgrade_to_unversioned(&env, &f.contract_id);
-    assert_eq!(f.client.get_storage_version(), 0);
+    assert_eq!(f.client.get_storage_version(), 1);
 
     f.client.migrate(&f.admin);
 
@@ -157,11 +155,8 @@ fn migrate_is_idempotent() {
     f.client.migrate(&f.admin);
     let after_first: EscrowData = f.client.get_escrow(&escrow_id);
 
-    // A retried deployment step must be rejected, not applied twice.
-    assert_eq!(
-        f.client.try_migrate(&f.admin),
-        Err(Ok(ContractError::AlreadyInitialized)),
-    );
+    // A retried deployment step is a successful no-op, not a downgrade.
+    f.client.migrate(&f.admin);
     assert_eq!(f.client.get_escrow(&escrow_id), after_first);
     assert_eq!(f.client.get_storage_version(), STORAGE_VERSION);
 }
@@ -178,8 +173,25 @@ fn migrate_rejects_non_admin() {
         f.client.try_migrate(&intruder),
         Err(Ok(ContractError::NotAuthorized)),
     );
-    // The failed attempt must leave the version marker absent.
-    assert_eq!(f.client.get_storage_version(), 0);
+    // The failed attempt must leave the legacy version unchanged.
+    assert_eq!(f.client.get_storage_version(), 1);
+}
+
+#[test]
+fn migrate_rejects_a_newer_storage_version() {
+    let env = Env::default();
+    let f = setup(&env);
+    env.as_contract(&f.contract_id, || {
+        env.storage()
+            .instance()
+            .set(&DataKey::StorageVersion, &3_u32);
+    });
+
+    assert_eq!(
+        f.client.try_migrate(&f.admin),
+        Err(Ok(ContractError::InvalidOperation)),
+    );
+    assert_eq!(f.client.get_storage_version(), 3);
 }
 
 /// Rewrites the admin config as a v1 build stored it: one instance key per

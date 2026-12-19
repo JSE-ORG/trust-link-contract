@@ -43,9 +43,8 @@ export interface ContractCall {
  *
  * Typical progression:
  * `Pending` → `Funded` → `Shipped` → `Completed`.
- * Branches: any funded state can move to `Disputed` (then back out to
- * `Completed` or `Refunded` on resolution); `Pending`/`Funded` can reach
- * `Canceled`; a buyer refund path ends in `Refunded`.
+ * Branches: funded states can enter `Disputed`, request a refund or expire;
+ * `PendingFinalization` is the appeal-window state before settlement.
  */
 export enum EscrowState {
   /** Created but not yet funded. Holds no tokens. */
@@ -58,10 +57,16 @@ export enum EscrowState {
   Completed = "Completed",
   /** A dispute is active; normal release/cancel is frozen pending resolution. */
   Disputed = "Disputed",
+  /** Buyer has requested a refund; awaiting seller approval. */
+  RefundRequested = "RefundRequested",
   /** Funds returned to the buyer — terminal. */
   Refunded = "Refunded",
   /** Cancelled before completion; buyer refunded if it had been funded — terminal. */
   Canceled = "Canceled",
+  /** A resolver decided and the appeal window is open. */
+  PendingFinalization = "PendingFinalization",
+  /** An unfunded escrow passed its expiration and grace period. */
+  Expired = "Expired",
 }
 
 /** Whether a dispute record is still open or has been settled. */
@@ -73,11 +78,49 @@ export enum DisputeStatus {
 }
 
 /** How a resolver settles a dispute — see {@link EscrowClient.resolve_dispute}. */
-export enum ResolutionType {
+export const ResolutionType = {
   /** Pay the escrow out to the payees (seller wins). */
-  Release = "Release",
+  Release: "Release",
   /** Return the escrow to the buyer (buyer wins). */
-  Refund = "Refund",
+  Refund: "Refund",
+} as const;
+export type ResolutionType =
+  | (typeof ResolutionType)[keyof typeof ResolutionType]
+  | { tag: "Split"; values: readonly [number] };
+
+/** Multi-resolver committee and its required voting threshold. */
+export interface MultiResolver {
+  resolvers: AddressLike[];
+  threshold: number;
+}
+
+/** Primary/backup resolver pair with a time-based handover. */
+export interface FallbackResolver {
+  primary: AddressLike;
+  backup: AddressLike;
+  dispute_deadline: bigint;
+}
+
+/** Resolver configuration stored on an escrow. */
+export type ResolverSet =
+  | { tag: "Single"; values: readonly [AddressLike] }
+  | { tag: "Multi"; values: readonly [MultiResolver] }
+  | { tag: "Fallback"; values: readonly [FallbackResolver] };
+
+/** One additional evidence entry submitted to a dispute. */
+export interface EvidenceEntry {
+  submitter: AddressLike;
+  timestamp: bigint;
+  evidence_hash: Bytes32;
+  description: Uint8Array;
+}
+
+/** Immutable audit record written when a contract WASM upgrade executes. */
+export interface UpgradeRecord {
+  wasm_hash: Bytes32;
+  upgraded_at: bigint;
+  upgraded_by: AddressLike;
+  version: number;
 }
 
 /**
@@ -107,11 +150,10 @@ export enum ContractError {
 
 /**
  * Fee configuration returned by {@link EscrowClient.get_fee_config}.
- * `max_fee_bps` is the hard cap enforced on per-escrow fees (in basis points).
  */
 export interface FeeConfig {
-  collector: AddressLike;
-  max_fee_bps: number;
+  protocol_fee_bps: number;
+  arbitration_fee_bps: number;
 }
 
 /**
@@ -123,6 +165,11 @@ export interface Payee {
   bps: number;
 }
 
+/** Capacity-bounded on-chain payee collection. */
+export interface BoundedPayees {
+  inner: Payee[];
+}
+
 /** One token/amount pair in a basket (multi-token) escrow. See `get_basket_tokens`. */
 export interface TokenEntry {
   token: AddressLike;
@@ -132,11 +179,11 @@ export interface TokenEntry {
 /** The full escrow record, as returned by {@link EscrowClient.get_escrow}. */
 export interface EscrowData {
   /** Release recipients with their basis-point shares (sum to 10_000). */
-  payees: Payee[];
+  payees: BoundedPayees;
   /** Fixed buyer, or `null` for an open escrow anyone may fund. */
   buyer: AddressLike | null;
-  /** Address authorized to resolve a dispute on this escrow. */
-  resolver: AddressLike;
+  /** Resolver configuration selected when the escrow was created. */
+  resolvers: ResolverSet;
   /** SEP-41 token contract the escrow is denominated in. */
   token: AddressLike;
   /** Escrow amount in the token's smallest unit. */
@@ -145,12 +192,14 @@ export interface EscrowData {
   fee_bps: number;
   /** Resolver's fee in basis points, charged only on dispute resolution. */
   resolver_fee_bps: number;
+  /** Platform fee rate snapshotted at funding. */
+  platform_fee_bps: number;
+  /** Arbitration fee rate snapshotted at funding. */
+  arbitration_fee_bps: number;
   /** Seconds the seller has to ship, measured from funding. */
   shipping_window: bigint;
-  /** Ledger timestamp of funding, or `0` while still `Pending`. */
-  funded_at: bigint;
-  /** Ledger timestamp after which the buyer can no longer raise a dispute. */
-  dispute_deadline: bigint;
+  /** Funding timestamp and dispute deadline packed into one `u64`. */
+  packed_timestamps: bigint;
   /** Ledger timestamp of {@link EscrowClient.mark_shipped}, or `0`. */
   shipped_at: bigint;
   /** Ledger timestamp delivery was recorded, or `null` if not yet recorded. */
@@ -159,8 +208,12 @@ export interface EscrowData {
   tracking_id: string | null;
   /** Current lifecycle state. */
   state: EscrowState;
-  /** Free-text note attached at creation, or `null`. */
-  notes: string | null;
+  /** Free-text note attached at creation; empty when no note was supplied. */
+  notes: string;
+  /** Expiration timestamp, or `null` when the escrow has no expiration. */
+  expires_at: bigint | null;
+  /** Grace period after expiration, in seconds. */
+  grace_period: bigint;
 }
 
 /** A dispute record, as returned by {@link EscrowClient.get_dispute}. */
@@ -168,13 +221,26 @@ export interface DisputeData {
   escrow_id: bigint;
   /** Machine-readable reason tag passed to `raise_dispute` (e.g. `"damaged"`). */
   reason: ContractSymbol;
-  /** Free-text explanation (≤ 256 chars). */
-  description: string;
+  /** Raw bytes containing the free-text explanation. */
+  description: Uint8Array;
   /** 32-byte SHA-256 commitment to off-chain evidence (may be all-zero). */
   evidence_hash: Bytes32;
   status: DisputeStatus;
   /** Ledger timestamp the dispute was raised. */
   disputed_at: bigint;
+  tracking_id: string | null;
+  /** Packed resolution code: 0 = unresolved, 1 = release, 2 = refund,
+   * and 3 + basis points = split. */
+  resolution: number;
+  resolved_by: AddressLike | null;
+  appeal_count: number;
+  resolved_at: bigint;
+  arbitration_fee: bigint;
+  resolver_fee: bigint;
+  fees_charged: boolean;
+  compensated_resolvers: AddressLike[];
+  resolution_reason: ContractSymbol | null;
+  resolution_memo: Uint8Array;
 }
 
 /** A message attached to an escrow thread. */
