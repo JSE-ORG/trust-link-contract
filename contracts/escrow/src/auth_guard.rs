@@ -52,10 +52,7 @@ pub fn require_resolver(
     caller: &Address,
     now: u64,
 ) -> Result<(), ContractError> {
-    if escrow
-        .resolvers
-        .can_resolve_now(caller, now)
-    {
+    if escrow.resolvers.can_resolve_now(caller, now) {
         Ok(())
     } else {
         Err(ContractError::NotAuthorized)
@@ -77,10 +74,7 @@ pub fn require_payee(escrow: &EscrowData, caller: &Address) -> Result<(), Contra
 /// Authorizes `caller` as the escrow's buyer or any payee.
 ///
 /// Returns `NotAuthorized` if the caller is neither.
-pub fn require_buyer_or_payee(
-    escrow: &EscrowData,
-    caller: &Address,
-) -> Result<(), ContractError> {
+pub fn require_buyer_or_payee(escrow: &EscrowData, caller: &Address) -> Result<(), ContractError> {
     if let Ok(()) = require_buyer(escrow, caller) {
         return Ok(());
     }

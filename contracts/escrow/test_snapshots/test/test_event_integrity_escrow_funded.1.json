@@ -355,6 +355,14 @@
                   },
                   {
                     "key": {
+                      "symbol": "arbitration_fee_bps"
+                    },
+                    "val": {
+                      "u32": 0
+                    }
+                  },
+                  {
+                    "key": {
                       "symbol": "buyer"
                     },
                     "val": {
@@ -441,6 +449,14 @@
                           }
                         }
                       ]
+                    }
+                  },
+                  {
+                    "key": {
+                      "symbol": "platform_fee_bps"
+                    },
+                    "val": {
+                      "u32": 0
                     }
                   },
                   {
@@ -543,6 +559,33 @@
                     "u64": "72057594037927936"
                   }
                 ]
+              }
+            }
+          },
+          "ext": "v0"
+        },
+        "live_until": 120960
+      },
+      {
+        "entry": {
+          "last_modified_ledger_seq": 0,
+          "data": {
+            "contract_data": {
+              "ext": "v0",
+              "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAARQG5",
+              "key": {
+                "vec": [
+                  {
+                    "symbol": "EscrowTransitionIndex"
+                  },
+                  {
+                    "u64": "1"
+                  }
+                ]
+              },
+              "durability": "persistent",
+              "val": {
+                "u32": 2
               }
             }
           },
@@ -1062,7 +1105,7 @@
           "v0": {
             "topics": [
               {
-                "symbol": "PendingExpiry"
+                "symbol": "PendExp"
               },
               {
                 "symbol": "Cleared"
@@ -1083,7 +1126,7 @@
                     "symbol": "schema_version"
                   },
                   "val": {
-                    "u32": 4
+                    "u32": 6
                   }
                 },
                 {
@@ -1114,12 +1157,6 @@
               },
               {
                 "symbol": "Funded"
-              },
-              {
-                "u64": "1"
-              },
-              {
-                "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M"
               }
             ],
             "data": {
@@ -1183,7 +1220,7 @@
                     "symbol": "schema_version"
                   },
                   "val": {
-                    "u32": 4
+                    "u32": 6
                   }
                 },
                 {
@@ -1192,6 +1229,14 @@
                   },
                   "val": {
                     "u64": "0"
+                  }
+                },
+                {
+                  "key": {
+                    "symbol": "transition_index"
+                  },
+                  "val": {
+                    "u32": 1
                   }
                 }
               ]

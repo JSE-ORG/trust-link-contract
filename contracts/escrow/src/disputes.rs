@@ -82,7 +82,10 @@ impl Escrow {
         let mut escrow = load_escrow(&env, escrow_id)?;
 
         crate::auth_guard::require_buyer(&escrow, &caller)?;
-        let buyer = escrow.buyer.clone().ok_or(ContractError::EscrowHasNoBuyer)?;
+        let buyer = escrow
+            .buyer
+            .clone()
+            .ok_or(ContractError::EscrowHasNoBuyer)?;
 
         if escrow.state != EscrowState::Funded && escrow.state != EscrowState::Shipped {
             return Err(terminal_state_error(
@@ -135,7 +138,8 @@ impl Escrow {
             resolution_memo: Bytes::new(&env),
         };
 
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
         save_dispute(&env, escrow_id, &dispute_data);
         crate::internal::clear_delivery_proposal(&env, escrow_id);
         // Counts unique disputed escrows: bumped here exactly once per escrow
@@ -145,6 +149,7 @@ impl Escrow {
         emit_dispute_raised(
             &env,
             escrow_id,
+            transition_index,
             buyer,
             reason,
             description,
@@ -444,7 +449,8 @@ impl Escrow {
             ResolutionType::Refund => EscrowState::Refunded,
         };
         escrow.state = new_state.clone();
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
 
         dispute_data.status = DisputeStatus::Resolved;
         dispute_data.fees_charged = true;
@@ -516,23 +522,6 @@ impl Escrow {
                 platform_fee,
             );
         }
-        if let (ResolutionType::Split(split_bps), Some(buyer)) = (&resolution, &buyer_split) {
-            // payee_net + buyer_net == payout_amount: nothing is stranded.
-            let (payee_net, buyer_net) =
-                crate::helpers::payout::split_net(payout_amount, *split_bps)?;
-            payout(&env, &escrow.token, &recipient, payee_net);
-            payout(&env, &escrow.token, buyer, buyer_net);
-            crate::internal::payout_basket_tokens_split(
-                &env,
-                escrow_id,
-                &recipient,
-                buyer,
-                *split_bps,
-                escrow.fee_bps,
-            )?;
-        } else {
-            payout(&env, &escrow.token, &recipient, payout_amount);
-            payout_basket_tokens(&env, escrow_id, &recipient, Some(escrow.fee_bps))?;
         match (&resolution, &buyer_split) {
             (ResolutionType::Split(split_bps), Some(buyer)) => {
                 // payee_net + buyer_net == payout_amount: nothing is stranded.
@@ -558,6 +547,7 @@ impl Escrow {
         emit_dispute_resolved(
             &env,
             escrow_id,
+            transition_index,
             resolved_by,
             resolution,
             recipient,
@@ -699,10 +689,7 @@ impl Escrow {
         let mut updated_dispute = dispute_data;
         updated_dispute.status = DisputeStatus::Active;
         updated_dispute.clear_resolution();
-        updated_dispute.appeal_count = updated_dispute
-            .appeal_count
-            .checked_add(1)
-            .ok_or(ContractError::MaxAppealsReached)?;
+        updated_dispute.appeal_count = appeal_round;
 
         // Clear votes so a fresh round begins. `ResolverVotes(escrow_id)` holds
         // the whole tally as one entry, so a single `remove` drops every voter
@@ -716,7 +703,8 @@ impl Escrow {
             .remove(&DataKey::ResolverVotes(escrow_id));
 
         // ── EFFECTS (state mutations) — must precede all external calls (CEI) ──
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
         save_dispute(&env, escrow_id, &updated_dispute);
         // Accounting invariant: an appeal re-enters `Disputed` but is NOT a new
         // disputed escrow, so `COUNTER_KIND_DISPUTED` (unique disputed escrows,
@@ -733,7 +721,15 @@ impl Escrow {
             token::Client::new(&env, &escrow.token).transfer(&caller, &fee_collector, &appeal_fee);
         }
 
-        emit_dispute_appealed(&env, escrow_id, caller, appeal_fee, appeal_round, fee_basis);
+        emit_dispute_appealed(
+            &env,
+            escrow_id,
+            transition_index,
+            caller,
+            appeal_fee,
+            appeal_round,
+            fee_basis,
+        );
         Ok(())
     }
 
@@ -823,7 +819,8 @@ impl Escrow {
         dispute_data.arbitration_fee = 0;
         dispute_data.resolver_fee = 0;
         dispute_data.fees_charged = true;
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
         save_dispute(&env, escrow_id, &dispute_data);
         record_escrow_refunded(&env, escrow_id)?;
 
@@ -842,6 +839,7 @@ impl Escrow {
         emit_dispute_resolved(
             &env,
             escrow_id,
+            transition_index,
             timeout_resolver,
             ResolutionType::Refund,
             buyer,
@@ -958,7 +956,8 @@ impl Escrow {
             save_dispute(&env, escrow_id, &dispute);
         }
 
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
 
         payout(&env, &escrow.token, &buyer, escrow.amount);
         payout_basket_tokens(&env, escrow_id, &buyer, None)?;
@@ -973,6 +972,7 @@ impl Escrow {
         emit_escrow_canceled(
             &env,
             escrow_id,
+            transition_index,
             first_payee_addr,
             caller,
             prev_state,

@@ -697,6 +697,19 @@ fn seller_can_submit_rebuttal_evidence() {
     fx.client
         .submit_dispute_evidence(&fx.seller, &fx.id, &hash, &description);
 
+    let event: crate::events::DisputeEvidenceSubmitted = crate::test_state_history::event_payload(
+        &fx.env,
+        &fx.client.address,
+        soroban_sdk::symbol_short!("Dispute"),
+        soroban_sdk::symbol_short!("Evidence"),
+    );
+    assert_eq!(event.schema_version, crate::EVENT_SCHEMA_VERSION);
+    assert_eq!(event.escrow_id, fx.id);
+    assert_eq!(event.submitter, fx.seller);
+    assert_eq!(event.evidence_hash, hash);
+    assert_eq!(event.description, description);
+    assert_eq!(event.timestamp, fx.env.ledger().timestamp());
+
     let log = fx.client.get_dispute_evidence(&fx.id);
     assert_eq!(log.len(), 1);
     let entry = log.get(0).unwrap();
@@ -1196,4 +1209,36 @@ fn test_legacy_dispute_entry_without_reason_fields_still_loads() {
         client.get_dispute(&id).unwrap().get_resolution_reason(),
         Some(Symbol::new(&env, "MUTUAL"))
     );
+}
+
+#[test]
+fn dispute_event_indexes_follow_the_appeal_cycle() {
+    use crate::{test_state_history::transition_index, ResolutionType};
+    use soroban_sdk::symbol_short;
+
+    let fx = disputed_fixture();
+    let index = |action| {
+        transition_index(
+            &fx.env,
+            &fx.client.address,
+            symbol_short!("Dispute"),
+            action,
+        )
+    };
+    assert_eq!(index(symbol_short!("Raised")), 3);
+
+    fx.client
+        .resolve_dispute(&fx.resolver, &fx.id, &ResolutionType::Release);
+    assert_eq!(index(symbol_short!("Pending")), 4);
+    fx.client.appeal_dispute(&fx.buyer, &fx.id);
+    assert_eq!(index(symbol_short!("Appealed")), 5);
+
+    fx.client
+        .resolve_dispute(&fx.resolver, &fx.id, &ResolutionType::Release);
+    assert_eq!(index(symbol_short!("Pending")), 6);
+    fx.env
+        .ledger()
+        .set_timestamp(fx.env.ledger().timestamp() + crate::APPEAL_WINDOW + 1);
+    fx.client.finalize_dispute(&fx.resolver, &fx.id);
+    assert_eq!(index(symbol_short!("Resolved")), 7);
 }

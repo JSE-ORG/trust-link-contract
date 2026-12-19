@@ -266,7 +266,8 @@ fn create_basket_escrow_core(
         grace_period,
     };
 
-    save_escrow(env, escrow_id, &escrow, None);
+    let transition_index =
+        save_escrow(env, escrow_id, &escrow, None).ok_or(ContractError::InvalidStateTransition)?;
     if let Some(expiry) = expires_at {
         save_pending_expiry(env, escrow_id, expiry, grace_period);
     }
@@ -274,7 +275,7 @@ fn create_basket_escrow_core(
 
     storage::append_vendor_escrow_index(env, &seller, escrow_id);
     increment_sharded_counter(env, COUNTER_KIND_CREATED, escrow_id)?;
-    emit_basket_escrow_created(env, escrow_id, seller, token_count);
+    emit_basket_escrow_created(env, escrow_id, transition_index, seller, token_count);
 
     Ok(escrow_id)
 }
@@ -482,7 +483,8 @@ impl Escrow {
         // ── EFFECTS (state mutations) — must precede all external calls (CEI) ──
         let prev_state = escrow.state.clone();
         escrow.state = EscrowState::Expired;
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
         env.storage()
             .persistent()
             .remove(&DataKey::PendingExpiry(escrow_id));
@@ -501,6 +503,7 @@ impl Escrow {
         emit_escrow_expired(
             &env,
             escrow_id,
+            transition_index,
             buyer,
             escrow.amount,
             prev_state,
@@ -531,7 +534,8 @@ impl Escrow {
 
         let prev_state = escrow.state.clone();
         escrow.state = EscrowState::Canceled;
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
         // The schedule only governs a Pending escrow; drop it rather than
         // leave an orphaned entry accruing rent.
         env.storage()
@@ -539,7 +543,7 @@ impl Escrow {
             .remove(&DataKey::PendingExpiry(escrow_id));
         emit_pending_expiry_cleared(&env, escrow_id);
 
-        emit_escrow_auto_canceled(&env, escrow_id);
+        emit_escrow_auto_canceled(&env, escrow_id, transition_index);
         Ok(())
     }
 
@@ -633,7 +637,8 @@ impl Escrow {
         // Index the buyer for lookup (paged, bounded per storage entry).
         storage::append_buyer_escrow_index(&env, &buyer, escrow_id);
 
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
 
         // Issue #811: Clear PendingExpiry now that escrow is funded. This key was set at
         // creation to auto-cancel unfunded escrows after PENDING_EXPIRY_WINDOW (7 days).
@@ -663,6 +668,7 @@ impl Escrow {
         emit_escrow_funded(
             &env,
             escrow_id,
+            transition_index,
             buyer,
             escrow.amount,
             crate::EscrowState::Pending,
@@ -745,7 +751,8 @@ impl Escrow {
             grace_period: 0,
         };
 
-        save_escrow(&env, escrow_id, &escrow, None);
+        let transition_index = save_escrow(&env, escrow_id, &escrow, None)
+            .ok_or(ContractError::InvalidStateTransition)?;
 
         storage::append_vendor_escrow_index(&env, &seller, escrow_id);
 
@@ -761,6 +768,7 @@ impl Escrow {
             emit_escrow_created(
                 &env,
                 escrow_id,
+                transition_index,
                 seller,
                 resolver_addr,
                 escrow.token.clone(),
@@ -995,7 +1003,8 @@ impl Escrow {
             grace_period: 0,
         };
 
-        save_escrow(&env, escrow_id, &escrow, None);
+        let transition_index = save_escrow(&env, escrow_id, &escrow, None)
+            .ok_or(ContractError::InvalidStateTransition)?;
 
         storage::append_vendor_escrow_index(&env, &seller, escrow_id);
 
@@ -1004,6 +1013,7 @@ impl Escrow {
         emit_escrow_created(
             &env,
             escrow_id,
+            transition_index,
             seller,
             primary_resolver,
             escrow.token.clone(),
@@ -1050,7 +1060,6 @@ impl Escrow {
             crate::internal::ensure_not_expired(&env, escrow_id)?;
         }
 
-        if !is_payee && buyer.as_ref() != Some(&caller) {
         if !is_payee && !is_buyer {
             return Err(ContractError::NotAuthorized);
         }
@@ -1092,7 +1101,8 @@ impl Escrow {
             ));
         };
 
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
         // The PendingExpiry schedule only governs a Pending escrow; removing it
         // on cancellation keeps it from being orphaned (see `ensure_not_expired`
         // and `extend_escrow_ttl`).
@@ -1108,6 +1118,7 @@ impl Escrow {
         emit_escrow_canceled(
             &env,
             escrow_id,
+            transition_index,
             first_payee_addr,
             caller,
             prev_state,
@@ -1154,7 +1165,8 @@ impl Escrow {
 
         let prev_state = escrow.state.clone();
         escrow.state = EscrowState::Canceled;
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
         clear_delivery_proposal(&env, escrow_id);
 
         payout(&env, &escrow.token, &buyer, escrow.amount);
@@ -1164,6 +1176,7 @@ impl Escrow {
         emit_escrow_canceled(
             &env,
             escrow_id,
+            transition_index,
             seller_addr,
             buyer,
             prev_state,
@@ -1225,10 +1238,12 @@ impl Escrow {
             .clone()
             .unwrap_or(String::from_str(&env, ""));
 
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
         emit_escrow_shipped(
             &env,
             escrow_id,
+            transition_index,
             first_payee.address,
             tracking,
             prev_state,
@@ -1452,12 +1467,13 @@ impl Escrow {
         }
 
         let snapshot_fee_bps = escrow.fee_bps;
-        let (prev_state, first_payee_addr) =
+        let (prev_state, first_payee_addr, transition_index) =
             settle_escrow_to_payees(&env, &mut escrow, escrow_id, snapshot_fee_bps)?;
 
         emit_escrow_completed(
             &env,
             escrow_id,
+            transition_index,
             first_payee_addr,
             escrow.amount,
             escrow.fee_bps,
@@ -1531,7 +1547,8 @@ impl Escrow {
         let mut updated = escrow;
         updated.state = EscrowState::Completed;
 
-        save_escrow(&env, escrow_id, &updated, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &updated, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
         // A delivery proposal can only exist while the escrow is Shipped, so
         // completing it here must drop the orphaned entry.
         clear_delivery_proposal(&env, escrow_id);
@@ -1555,6 +1572,7 @@ impl Escrow {
         emit_escrow_completed(
             &env,
             escrow_id,
+            transition_index,
             first_payee,
             updated.amount,
             fee_config.protocol_fee_bps,
@@ -1596,12 +1614,13 @@ impl Escrow {
         // `auto_release` settles at the *current* global protocol fee, unlike
         // `confirm_delivery` which uses the rate snapshotted on the escrow.
         let protocol_fee_bps = read_fee_config(&env).protocol_fee_bps;
-        let (prev_state, first_payee_addr) =
+        let (prev_state, first_payee_addr, transition_index) =
             settle_escrow_to_payees(&env, &mut escrow, escrow_id, protocol_fee_bps)?;
 
         emit_auto_released(
             &env,
             escrow_id,
+            transition_index,
             first_payee_addr,
             escrow.amount,
             escrow.fee_bps,
@@ -1795,10 +1814,7 @@ impl Escrow {
             &env,
             seller,
             buyer,
-            ResolverSet::Multi(crate::types::MultiResolver {
-                resolvers,
-                threshold,
-            }),
+            resolver_set,
             entries,
             fee_bps,
             resolver_fee_bps,
@@ -1876,11 +1892,7 @@ impl Escrow {
             &env,
             seller,
             buyer,
-            ResolverSet::Fallback(crate::types::FallbackResolver {
-                primary: primary_resolver,
-                backup: backup_resolver,
-                dispute_deadline,
-            }),
+            resolver_set,
             entries,
             fee_bps,
             resolver_fee_bps,
@@ -2013,7 +2025,8 @@ impl Escrow {
 
         // Index the buyer for lookup (paged, bounded per storage entry).
         storage::append_buyer_escrow_index(&env, &buyer, escrow_id);
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
 
         // Issue #811: Clear PendingExpiry on funding so `ensure_not_expired`
         // does not block operations on Funded escrows once the pending window
@@ -2090,6 +2103,7 @@ impl Escrow {
         emit_escrow_funded(
             &env,
             escrow_id,
+            transition_index,
             buyer.clone(),
             escrow.amount,
             crate::EscrowState::Pending,
@@ -2211,7 +2225,8 @@ impl Escrow {
 
         let prev_state = escrow.state.clone();
         escrow.state = EscrowState::RefundRequested;
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
 
         // Build basket_tokens event data if this is a basket escrow
         let basket_tokens = load_basket_tokens(&env, escrow_id);
@@ -2231,6 +2246,7 @@ impl Escrow {
         emit_refund_requested(
             &env,
             escrow_id,
+            transition_index,
             caller,
             prev_state,
             crate::EscrowState::RefundRequested,
@@ -2276,7 +2292,8 @@ impl Escrow {
 
         let prev_state = escrow.state.clone();
         escrow.state = EscrowState::Refunded;
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
         record_escrow_refunded(&env, escrow_id)?;
 
         // ── INTERACTIONS (external token transfers) ──
@@ -2286,6 +2303,7 @@ impl Escrow {
         emit_refund_approved(
             &env,
             escrow_id,
+            transition_index,
             caller,
             prev_state,
             crate::EscrowState::Refunded,

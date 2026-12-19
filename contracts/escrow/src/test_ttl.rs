@@ -694,10 +694,11 @@ fn disputed_escrow_with_message(env: &Env, client: &crate::EscrowClient) -> u64 
     id
 }
 
-fn escrow_entry_keys(id: u64) -> [DataKey; 5] {
+fn escrow_entry_keys(id: u64) -> [DataKey; 6] {
     [
         DataKey::Escrow(id),
         DataKey::EscrowStateHistory(id),
+        DataKey::EscrowTransitionIndex(id),
         DataKey::Dispute(id),
         DataKey::Message(id, 0),
         DataKey::MessageCount(id),

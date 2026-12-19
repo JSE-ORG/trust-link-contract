@@ -637,7 +637,7 @@ pub(crate) fn get_ttl_extension(env: &Env) -> u32 {
     crate::storage::get_ttl_extension(env)
 }
 
-/// Saves the escrow and records a state-history entry if the state changed.
+/// Saves the escrow and returns the new history index if the state changed.
 /// Callers that already know the pre-mutation state (most do — they hold it
 /// from `load_escrow` before overwriting `escrow.state`) should pass it via
 /// `prev_state` to avoid a redundant persistent read of the same key that
@@ -648,7 +648,7 @@ pub(crate) fn save_escrow(
     id: u64,
     escrow: &EscrowData,
     prev_state: Option<&EscrowState>,
-) {
+) -> Option<u32> {
     let key = DataKey::Escrow(id);
     let ext = get_ttl_extension(env);
     let state_changed = if let Some(prev) = prev_state {
@@ -665,9 +665,7 @@ pub(crate) fn save_escrow(
         .persistent()
         .extend_ttl(&key, ext / TTL_THRESHOLD_DIVISOR, ext);
 
-    if state_changed {
-        append_state_history(env, id, &escrow.state);
-    }
+    state_changed.then(|| append_state_history(env, id, &escrow.state))
 }
 
 /// Decodes a stored escrow, back-filling fee snapshot fields added after the
@@ -748,7 +746,7 @@ fn decode_history(env: &Env, packed: &Vec<u64>) -> Vec<(EscrowState, u64)> {
     result
 }
 
-pub(crate) fn append_state_history(env: &Env, id: u64, state: &EscrowState) {
+pub(crate) fn append_state_history(env: &Env, id: u64, state: &EscrowState) -> u32 {
     let key = DataKey::EscrowStateHistory(id);
     let ext = get_ttl_extension(env);
     let mut history: Vec<u64> = env
@@ -756,6 +754,17 @@ pub(crate) fn append_state_history(env: &Env, id: u64, state: &EscrowState) {
         .persistent()
         .get(&key)
         .unwrap_or_else(|| Vec::new(env));
+
+    // Backfill existing escrows from their saved history. Keep counting
+    // after the bounded history starts evicting its oldest entries.
+    let persistent = env.storage().persistent();
+    let index_key = DataKey::EscrowTransitionIndex(id);
+    let transition_index = persistent.get(&index_key).unwrap_or(history.len());
+    let next_index = transition_index
+        .checked_add(1)
+        .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, ContractError::ArithmeticOverflow));
+    persistent.set(&index_key, &next_index);
+    persistent.extend_ttl(&index_key, ext / TTL_THRESHOLD_DIVISOR, ext);
 
     history.push_back(pack_history_entry(state, env.ledger().timestamp()));
     while history.len() > MAX_STATE_HISTORY_ENTRIES {
@@ -765,6 +774,7 @@ pub(crate) fn append_state_history(env: &Env, id: u64, state: &EscrowState) {
     env.storage()
         .persistent()
         .extend_ttl(&key, ext / TTL_THRESHOLD_DIVISOR, ext);
+    transition_index
 }
 
 pub(crate) fn load_state_history(env: &Env, id: u64) -> Vec<(EscrowState, u64)> {
@@ -777,9 +787,12 @@ pub(crate) fn load_state_history(env: &Env, id: u64) -> Vec<(EscrowState, u64)> 
         .unwrap_or_else(|| Vec::new(env));
 
     if !packed.is_empty() {
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, ext / TTL_THRESHOLD_DIVISOR, ext);
+        let persistent = env.storage().persistent();
+        persistent.extend_ttl(&key, ext / TTL_THRESHOLD_DIVISOR, ext);
+        let index_key = DataKey::EscrowTransitionIndex(id);
+        if persistent.has(&index_key) {
+            persistent.extend_ttl(&index_key, ext / TTL_THRESHOLD_DIVISOR, ext);
+        }
     }
     decode_history(env, &packed)
 }
@@ -931,6 +944,7 @@ pub(crate) fn extend_escrow_ttl(env: &Env, escrow_id: u64) -> Result<(), Contrac
     persistent.extend_ttl(&escrow_key, ext, ext);
     for key in [
         DataKey::EscrowStateHistory(escrow_id),
+        DataKey::EscrowTransitionIndex(escrow_id),
         DataKey::Dispute(escrow_id),
         DataKey::Messages(escrow_id),
         DataKey::PendingExpiry(escrow_id),
@@ -1388,7 +1402,7 @@ pub(crate) fn settle_escrow_to_payees(
     escrow: &mut EscrowData,
     escrow_id: u64,
     fee_bps: u32,
-) -> Result<(EscrowState, Address), ContractError> {
+) -> Result<(EscrowState, Address, u32), ContractError> {
     let first_payee_addr = escrow
         .payees
         .inner
@@ -1399,7 +1413,8 @@ pub(crate) fn settle_escrow_to_payees(
 
     let prev_state = escrow.state.clone();
     escrow.state = EscrowState::Completed;
-    save_escrow(env, escrow_id, escrow, Some(&prev_state));
+    let transition_index = save_escrow(env, escrow_id, escrow, Some(&prev_state))
+        .ok_or(ContractError::InvalidStateTransition)?;
     record_escrow_completed(env, escrow_id)?;
     // A delivery proposal can only exist while the escrow is Shipped, so every
     // completion transition must drop it or the entry is orphaned in storage.
@@ -1429,7 +1444,7 @@ pub(crate) fn settle_escrow_to_payees(
     )?;
     payout_basket_tokens(env, escrow_id, &first_payee_addr, Some(fee_bps))?;
 
-    Ok((prev_state, first_payee_addr))
+    Ok((prev_state, first_payee_addr, transition_index))
 }
 
 /// Check if an escrow has an active `PendingExpiry` scheduled (Issue #811).
@@ -1827,7 +1842,8 @@ pub(crate) fn create_escrow_internal(
         grace_period,
     };
 
-    save_escrow(env, escrow_id, &escrow, None);
+    let transition_index =
+        save_escrow(env, escrow_id, &escrow, None).ok_or(ContractError::InvalidStateTransition)?;
 
     let first_payee_addr = payees
         .inner
@@ -1841,6 +1857,7 @@ pub(crate) fn create_escrow_internal(
     emit_escrow_created(
         env,
         escrow_id,
+        transition_index,
         first_payee_addr,
         resolver,
         escrow.token.clone(),
@@ -1957,7 +1974,8 @@ pub(crate) fn execute_resolution_transition(
     updated_escrow.state = EscrowState::PendingFinalization;
 
     // ── EFFECTS (state mutations) ──
-    save_escrow(env, escrow_id, &updated_escrow, Some(&prev_state));
+    let transition_index = save_escrow(env, escrow_id, &updated_escrow, Some(&prev_state))
+        .ok_or(ContractError::InvalidStateTransition)?;
     save_dispute(env, escrow_id, &dispute_data);
     save_resolver_votes(env, escrow_id, &votes);
 
@@ -1966,6 +1984,7 @@ pub(crate) fn execute_resolution_transition(
     emit_dispute_pending_finalization(
         env,
         escrow_id,
+        transition_index,
         caller,
         final_resolution,
         updated_escrow.amount,

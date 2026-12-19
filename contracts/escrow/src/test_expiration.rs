@@ -3,7 +3,7 @@
 use crate::{ContractError, Escrow, EscrowClient, EscrowState, ResolutionType};
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
-    token, Address, BytesN, Env, Symbol,
+    token, Address, BytesN, Env, IntoVal, Symbol,
 };
 
 fn setup_env() -> (Env, Address, Address, Address, Address, Address, Address) {
@@ -163,7 +163,7 @@ fn test_cannot_ship_with_expired_legacy_pending_schedule() {
     let client = EscrowClient::new(&env, &contract_id);
 
     let id = client.create_escrow(
-        &seller,
+        &seller.into_val(&env),
         &None::<Address>,
         &resolver,
         &token,
@@ -178,13 +178,15 @@ fn test_cannot_ship_with_expired_legacy_pending_schedule() {
     client.fund_escrow(&id, &buyer);
 
     // Simulate a legacy record whose pending schedule remained after funding.
-    env.storage().persistent().set(
-        &crate::types::DataKey::PendingExpiry(id),
-        &crate::types::ExpirySchedule {
-            expires_at: 10,
-            grace_period: 5,
-        },
-    );
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().set(
+            &crate::types::DataKey::PendingExpiry(id),
+            &crate::types::ExpirySchedule {
+                expires_at: 10,
+                grace_period: 5,
+            },
+        );
+    });
     env.ledger().set_timestamp(10);
 
     let res = client.try_mark_shipped(

@@ -356,6 +356,8 @@ export interface ContractUnpausedEvent {
 /** Emitted by `create_escrow`. Topic: "escrow_created" */
 export interface EscrowCreated {
   schema_version: number;
+  /** Zero-based state transition index, present since schema version 6. */
+  transition_index?: number;
   escrow_id: bigint;
   seller: AddressLike;
   resolver: AddressLike;
@@ -371,6 +373,8 @@ export interface EscrowCreated {
 /** Emitted by `fund_escrow`. Topic: "escrow_funded" */
 export interface EscrowFunded {
   schema_version: number;
+  /** Zero-based state transition index, present since schema version 6. */
+  transition_index?: number;
   escrow_id: bigint;
   buyer: AddressLike;
   amount: bigint;
@@ -382,6 +386,8 @@ export interface EscrowFunded {
 /** Emitted by `mark_shipped`. Topic: "escrow_shipped" */
 export interface EscrowShipped {
   schema_version: number;
+  /** Zero-based state transition index, present since schema version 6. */
+  transition_index?: number;
   escrow_id: bigint;
   seller: AddressLike;
   tracking_id: string;
@@ -400,6 +406,8 @@ export interface DeliveryRecorded {
 /** Emitted by `confirm_delivery` and `resolve_dispute` (release). Topic: "escrow_completed" */
 export interface EscrowCompleted {
   schema_version: number;
+  /** Zero-based state transition index, present since schema version 6. */
+  transition_index?: number;
   escrow_id: bigint;
   recipient: AddressLike;
   /**
@@ -417,6 +425,8 @@ export interface EscrowCompleted {
 /** Emitted by `cancel_escrow` and `auto_cancel_pending`. Topic: "escrow_cancelled" */
 export interface EscrowCancelled {
   schema_version: number;
+  /** Zero-based state transition index, present since schema version 6. */
+  transition_index?: number;
   escrow_id: bigint;
   seller: AddressLike;
   /** Address that actually initiated the cancellation (buyer or a payee/seller). */
@@ -429,6 +439,8 @@ export interface EscrowCancelled {
 /** Emitted by `raise_dispute`. Topic: "dispute_raised" */
 export interface DisputeRaised {
   schema_version: number;
+  /** Zero-based state transition index, present since schema version 6. */
+  transition_index?: number;
   escrow_id: bigint;
   buyer: AddressLike;
   reason: ContractSymbol;
@@ -439,9 +451,22 @@ export interface DisputeRaised {
   new_state: EscrowState;
 }
 
+/** Emitted by evidence submission with the on-chain topic pair (Dispute, Evidence). */
+export interface DisputeEvidenceSubmitted {
+  schema_version: number;
+  escrow_id: bigint;
+  submitter: AddressLike;
+  evidence_hash: Bytes32;
+  description: Uint8Array;
+  entry_count: number;
+  timestamp: bigint;
+}
+
 /** Emitted by `resolve_dispute`. Topic: "dispute_resolved" */
 export interface DisputeResolved {
   schema_version: number;
+  /** Zero-based state transition index, present since schema version 6. */
+  transition_index?: number;
   escrow_id: bigint;
   resolver: AddressLike;
   resolution: ResolutionType;
@@ -463,6 +488,8 @@ export interface DisputeResolved {
 /** Emitted by `auto_release`. Topic: "auto_released" */
 export interface AutoReleased {
   schema_version: number;
+  /** Zero-based state transition index, present since schema version 6. */
+  transition_index?: number;
   escrow_id: bigint;
   seller: AddressLike;
   amount: bigint;
@@ -507,6 +534,8 @@ export interface TokenAllowlistUpdated {
 /** Emitted by `create_basket_escrow`. Topic: "basket_escrow_created" */
 export interface BasketEscrowCreated {
   schema_version: number;
+  /** Zero-based state transition index, present since schema version 6. */
+  transition_index?: number;
   escrow_id: bigint;
   seller: AddressLike;
   token_count: number;
@@ -524,6 +553,8 @@ export interface MessagePosted {
 /** Emitted by `request_refund`. Topic: "refund_requested" */
 export interface RefundRequested {
   schema_version: number;
+  /** Zero-based state transition index, present since schema version 6. */
+  transition_index?: number;
   escrow_id: bigint;
   buyer: AddressLike;
   timestamp: bigint;
@@ -534,6 +565,8 @@ export interface RefundRequested {
 /** Emitted by `approve_refund`. Topic: "refund_approved" */
 export interface RefundApproved {
   schema_version: number;
+  /** Zero-based state transition index, present since schema version 6. */
+  transition_index?: number;
   escrow_id: bigint;
   seller: AddressLike;
   timestamp: bigint;
@@ -568,6 +601,8 @@ export interface TreasuryUpdated {
 /** Emitted by `resolve_dispute` before finalization window. Topic: "dispute_pending_finalization" */
 export interface DisputePendingFinalization {
   schema_version: number;
+  /** Zero-based state transition index, present since schema version 6. */
+  transition_index?: number;
   escrow_id: bigint;
   resolver: AddressLike;
   resolution: ResolutionType;
@@ -579,6 +614,8 @@ export interface DisputePendingFinalization {
 /** Emitted by `appeal_dispute`. Topic: "dispute_appealed" */
 export interface DisputeAppealed {
   schema_version: number;
+  /** Zero-based state transition index, present since schema version 6. */
+  transition_index?: number;
   escrow_id: bigint;
   appellant: AddressLike;
   timestamp: bigint;
@@ -665,7 +702,10 @@ export interface ResolverStrictUpdated {
   timestamp: bigint;
 }
 
-/** Union of all event data payloads keyed by their topic string. */
+/**
+ * Event payloads keyed by the binding's event name. The contract publishes
+ * the corresponding on-chain topic pair as listed in EVENTS.md.
+ */
 export type ContractEventPayload =
   | { topic: "fee_updated"; data: FeeUpdated }
   | { topic: "protocol_fee_updated"; data: ProtocolFeeUpdated }
@@ -681,6 +721,7 @@ export type ContractEventPayload =
   | { topic: "escrow_completed"; data: EscrowCompleted }
   | { topic: "escrow_cancelled"; data: EscrowCancelled }
   | { topic: "dispute_raised"; data: DisputeRaised }
+  | { topic: "dispute_evidence_submitted"; data: DisputeEvidenceSubmitted }
   | { topic: "dispute_resolved"; data: DisputeResolved }
   | { topic: "auto_released"; data: AutoReleased }
   | { topic: "fees_withdrawn"; data: FeesWithdrawn }

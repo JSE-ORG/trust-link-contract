@@ -574,10 +574,8 @@ impl Escrow {
     pub fn get_storage_version(env: Env) -> u32 {
         if let Some(version) = env.storage().instance().get(&DataKey::StorageVersion) {
             version
-        } else if env.storage().instance().has(&DataKey::Admin) {
-            1
         } else {
-            0
+            u32::from(env.storage().instance().has(&DataKey::Admin))
         }
     }
 
@@ -926,7 +924,8 @@ impl Escrow {
         // ── EFFECTS (state mutations) — must precede all external calls (CEI) ──
         let prev_state = escrow.state.clone();
         escrow.state = EscrowState::Refunded;
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
         crate::internal::clear_delivery_proposal(&env, escrow_id);
         record_escrow_refunded(&env, escrow_id)?;
 
@@ -935,7 +934,7 @@ impl Escrow {
         payout(&env, &escrow.token, &assigned_buyer, amount);
         payout_basket_tokens(&env, escrow_id, &assigned_buyer, None)?;
 
-        emit_recovery_withdraw(&env, escrow_id, assigned_buyer, amount);
+        emit_recovery_withdraw(&env, escrow_id, transition_index, assigned_buyer, amount);
         Ok(())
     }
 
@@ -1907,7 +1906,8 @@ impl Escrow {
         // ── EFFECTS (state mutations) — must precede all external calls (CEI) ──
         let prev_state = escrow.state.clone();
         escrow.state = EscrowState::Refunded;
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
         crate::internal::clear_delivery_proposal(&env, escrow_id);
 
         // Issue #814 / #1057: when emergency_drain runs on a disputed escrow,
@@ -1925,7 +1925,13 @@ impl Escrow {
         payout(&env, &escrow.token, &buyer, escrow.amount);
         payout_basket_tokens(&env, escrow_id, &buyer, None)?;
 
-        crate::events::emit_emergency_drain(&env, escrow_id, escrow.token.clone(), escrow.amount);
+        crate::events::emit_emergency_drain(
+            &env,
+            escrow_id,
+            transition_index,
+            escrow.token.clone(),
+            escrow.amount,
+        );
         Ok(())
     }
 
