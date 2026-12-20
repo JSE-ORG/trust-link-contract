@@ -1029,3 +1029,86 @@ fn test_seller_recovery_fallback_cancels_unassigned_escrow_while_paused() {
     );
     assert_eq!(token::Client::new(&env, &token_addr).balance(&seller), 750);
 }
+
+// ── Issue #1424: initial treasury bootstrap ─────────────────────────────────
+
+/// `initialize` leaves `GlobalConfig.treasury` unset; the first treasury must
+/// be installable through the normal propose/accept flow instead of failing
+/// with `NotInitialized` forever.
+#[test]
+fn initial_treasury_bootstrap_via_set_treasury_and_accept() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_contract_id, client, _admin, _fee_collector) = setup_contract(&env);
+
+    // No treasury configured yet.
+    assert_eq!(
+        client.try_get_treasury(),
+        Err(Ok(ContractError::NotInitialized))
+    );
+
+    let treasury = Address::generate(&env);
+    client.set_treasury(&treasury);
+    client.accept_treasury(&treasury);
+    assert_eq!(client.get_treasury(), treasury);
+}
+
+/// The timelocked path (`queue_set_treasury` -> `execute_set_treasury` ->
+/// `accept_treasury`) must also bootstrap the first treasury, and a second
+/// rotation must keep working afterwards.
+#[test]
+fn initial_treasury_bootstrap_via_timelock_then_rotate() {
+    use soroban_sdk::testutils::Ledger as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_contract_id, client, admin, _fee_collector) = setup_contract(&env);
+
+    let treasury1 = Address::generate(&env);
+    client.queue_set_treasury(&admin, &treasury1);
+    env.ledger()
+        .with_mut(|li| li.timestamp += crate::admin::ADMIN_TIMELOCK_DELAY_SECONDS);
+    let keeper = Address::generate(&env);
+    client.execute_set_treasury(&keeper, &treasury1);
+    client.accept_treasury(&treasury1);
+    assert_eq!(client.get_treasury(), treasury1);
+
+    // Rotating to a second treasury still works (SameAddress still enforced).
+    let treasury2 = Address::generate(&env);
+    client.set_treasury(&treasury2);
+    client.accept_treasury(&treasury2);
+    assert_eq!(client.get_treasury(), treasury2);
+
+    assert_eq!(
+        client.try_set_treasury(&treasury2),
+        Err(Ok(ContractError::SameAddress))
+    );
+}
+
+/// During initial setup the zero address, the admin, and the fee collector
+/// remain invalid treasury candidates.
+#[test]
+fn initial_treasury_rejects_invalid_candidates() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_contract_id, client, admin, fee_collector) = setup_contract(&env);
+
+    assert_eq!(
+        client.try_set_treasury(&crate::zero_address(&env)),
+        Err(Ok(ContractError::InvalidAddress))
+    );
+    assert_eq!(
+        client.try_set_treasury(&admin),
+        Err(Ok(ContractError::InvalidAddress))
+    );
+    assert_eq!(
+        client.try_set_treasury(&fee_collector),
+        Err(Ok(ContractError::InvalidAddress))
+    );
+
+    // None of the rejected proposals left a pending treasury behind.
+    assert_eq!(
+        client.try_accept_treasury(&Address::generate(&env)),
+        Err(Ok(ContractError::NoPendingTreasury))
+    );
+}

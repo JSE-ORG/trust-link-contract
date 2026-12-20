@@ -152,16 +152,16 @@ fn test_arbitration_fee_deduction_on_resolve_refund() {
     env.ledger().set_timestamp(env.ledger().timestamp() + 86401);
     client.finalize_dispute(&resolver, &id);
 
-    // Calculation (all fees charged on the original funded principal, 1000):
+    // Calculation (issue #1409: buyer refunds carry no protocol/platform fee):
     // 1. amount = 1000
-    // 2. arbitration_fee = 50 (5% of 1000)
-    // 3. protocol_fee = 30 (3% of 1000, *not* of the 950 remainder)
-    // 4. buyer refund = 1000 - 50 - 30 = 920
+    // 2. arbitration_fee = 50 (5% of 1000) — still settles to the collector
+    // 3. protocol_fee = 0 on a Refund resolution
+    // 4. buyer refund = 1000 - 50 = 950
 
-    assert_eq!(balance(&env, &token, &buyer), 920);
+    assert_eq!(balance(&env, &token, &buyer), 950);
     assert_eq!(balance(&env, &token, &fee_collector), 50);
-    assert_eq!(client.get_accumulated_fees(&token), 30);
-    assert_eq!(balance(&env, &token, &contract_id), 30);
+    assert_eq!(client.get_accumulated_fees(&token), 0);
+    assert_eq!(balance(&env, &token, &contract_id), 0);
     assert_eq!(client.get_total_arbitration_fees(&token), 50);
 }
 

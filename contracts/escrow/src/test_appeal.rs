@@ -503,9 +503,12 @@ fn resolve_appeal_reresolve_with_new_resolver_defers_and_pays_final_resolver() {
     assert_eq!(dispute.compensated_resolvers.len(), 0);
     assert_eq!(client.get_escrow(&setup.escrow_id).amount, AMOUNT);
 
-    // Re-resolve with a different resolver.
+    // Re-resolve with a different resolver. Mid-dispute `rotate_resolver` is
+    // forbidden (issue #1411), so the admin uses `sanction_resolver` — the
+    // dedicated emergency replacement path.
     let new_resolver = Address::generate(&setup.env);
-    client.rotate_resolver(&setup.admin, &setup.escrow_id, &new_resolver);
+    client.add_approved_resolver(&setup.admin, &new_resolver);
+    client.sanction_resolver(&setup.admin, &setup.escrow_id, &new_resolver);
     client.resolve_dispute(&new_resolver, &setup.escrow_id, &ResolutionType::Release);
     assert_eq!(token_client.balance(&setup.contract_id), AMOUNT);
     let dispute = client.get_dispute(&setup.escrow_id).unwrap();

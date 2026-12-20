@@ -22,6 +22,11 @@ struct Setup {
     env: Env,
     contract_id: Address,
     resolvers: Vec<Address>,
+    admin: Address,
+    seller: Address,
+    buyer: Address,
+    resolvers: Vec<Address>,
+    token: Address,
     escrow_id: u64,
 }
 
@@ -94,6 +99,11 @@ fn setup_disputed(threshold: u32, resolver_count: u32) -> Setup {
         env,
         contract_id,
         resolvers,
+        admin,
+        seller,
+        buyer,
+        resolvers,
+        token,
         escrow_id,
     }
 }

@@ -4,7 +4,7 @@
 
 use crate::types::BoundedPayees;
 use crate::*;
-use soroban_sdk::{token, Address, Bytes, Env, String, Symbol, Vec};
+use soroban_sdk::{token, Address, Env, String, Symbol, TryFromVal, Vec};
 
 /// Maps an escrow's terminal state to the most specific rejection error, or
 /// returns `fallback` for states that have no dedicated code.
@@ -199,34 +199,46 @@ fn count_votes_for(
     Ok(count)
 }
 
-/// Simple-majority fallback used once a multi-resolver vote has been
-/// deadlocked past `DISPUTE_DEADLOCK_WINDOW`. Returns whichever side holds
-/// strictly more votes; a perfect tie (including a vote set with no clear
-/// winner) resolves to `Refund`, which is the conservative default because it
-/// returns the escrowed principal to the buyer rather than paying it out.
-pub(crate) fn tally_votes_majority(votes: &Vec<ResolverVote>) -> ResolutionType {
-    // The leader is the resolution with the strictly highest number of
-    // identical votes (`Split(a)` and `Split(b)` are distinct options). Any
-    // tie for the lead falls back to `Refund`.
-    let mut leader = ResolutionType::Refund;
-    let mut leader_count = 0u32;
-    let mut tied = false;
-
+/// Weighted deadlock fallback used once a multi-resolver vote can no longer
+/// reach its threshold — either because `DISPUTE_DEADLOCK_WINDOW` elapsed with
+/// a split vote, or because every committee member has voted and no exact
+/// resolution can reach the threshold (issue #1419).
+///
+/// Every cast vote maps to a seller-side basis-point weight:
+/// `Release → 10_000`, `Refund → 0`, `Split(bps) → bps`. The fallback
+/// resolution is `Split(floor(sum / vote_count))` — the average seller share
+/// across *all* votes, so `Split` votes contribute proportionally instead of
+/// collapsing into an arbitrary Release/Refund bucket. The result is clamped
+/// to the meaningful range: an average of `0` resolves to `Refund`, an average
+/// of `>= 10_000` resolves to `Release`, and anything in between yields
+/// `Split(avg)` with `avg` strictly inside `1..=9_999`.
+pub(crate) fn tally_votes_deadlock(votes: &Vec<ResolverVote>) -> ResolutionType {
+    let mut weight_sum: u64 = 0;
+    let mut vote_count: u64 = 0;
     for vote in votes.iter() {
-        let count = count_votes_for(votes, &vote.resolution).unwrap_or(u32::MAX);
-        if count > leader_count {
-            leader = vote.resolution.clone();
-            leader_count = count;
-            tied = false;
-        } else if count == leader_count && vote.resolution != leader {
-            tied = true;
-        }
+        let weight: u64 = match &vote.resolution {
+            ResolutionType::Release => u64::from(BASIS_POINTS),
+            ResolutionType::Refund => 0,
+            // `Split(bps)` is validated to `bps <= BASIS_POINTS` at vote time;
+            // the min is defence in depth against a corrupted vote record.
+            ResolutionType::Split(bps) => u64::from(*bps).min(u64::from(BASIS_POINTS)),
+        };
+        weight_sum = weight_sum.saturating_add(weight);
+        vote_count = vote_count.saturating_add(1);
     }
 
-    if tied {
+    if vote_count == 0 {
+        return ResolutionType::Refund;
+    }
+
+    let average = weight_sum / vote_count;
+    if average >= u64::from(BASIS_POINTS) {
+        ResolutionType::Release
+    } else if average == 0 {
         ResolutionType::Refund
     } else {
-        leader
+        // `average` is in `1..=9_999` here, inside the strict Split bounds.
+        ResolutionType::Split(u32::try_from(average).unwrap_or(u32::MAX))
     }
 }
 #[allow(dead_code)]
@@ -646,10 +658,17 @@ pub(crate) fn validate_fee_collector_change(
 /// receives platform fees and therefore must not be changed by a typo or an
 /// accidental admin input. The active treasury is kept unchanged until the new
 /// address explicitly calls `accept_treasury`.
+///
+/// Returns `Ok(None)` when no treasury has been configured yet — `initialize`
+/// leaves `GlobalConfig.treasury` unset, so the *initial* treasury bootstrap
+/// must be allowed through this same validation path (issue #1424). In that
+/// case only the zero-address, admin, and fee-collector role-conflict checks
+/// apply; the `SameAddress` no-op check is skipped because there is no
+/// current treasury to compare against.
 pub(crate) fn validate_treasury_change(
     env: &Env,
     new_treasury: &Address,
-) -> Result<Address, ContractError> {
+) -> Result<Option<Address>, ContractError> {
     if *new_treasury == crate::zero_address(env) {
         return Err(ContractError::InvalidAddress);
     }
@@ -659,15 +678,22 @@ pub(crate) fn validate_treasury_change(
         return Err(ContractError::InvalidAddress);
     }
 
-    let old_treasury: Address = crate::storage::read_global_config(env)
-        .treasury
-        .ok_or(ContractError::NotInitialized)?;
-
-    if *new_treasury == old_treasury {
-        return Err(ContractError::SameAddress);
+    let config = crate::storage::read_global_config(env);
+    if config
+        .fee_collector
+        .as_ref()
+        .is_some_and(|collector| collector == new_treasury)
+    {
+        return Err(ContractError::InvalidAddress);
     }
 
-    Ok(old_treasury)
+    if let Some(old_treasury) = &config.treasury {
+        if new_treasury == old_treasury {
+            return Err(ContractError::SameAddress);
+        }
+    }
+
+    Ok(config.treasury)
 }
 
 /// Updates the arbitration fee. Validates that arbitration fee + current
@@ -748,7 +774,10 @@ pub(crate) fn save_escrow(
 /// Decodes a stored escrow, back-filling fee snapshot fields added after the
 /// entry was written. Legacy funded escrows default to the current global
 /// rates so behavior matches pre-snapshot deployments until they are rewritten.
-fn decode_escrow(env: &Env, mut raw: soroban_sdk::Map<Symbol, soroban_sdk::Val>) -> EscrowData {
+fn decode_escrow(
+    env: &Env,
+    mut raw: soroban_sdk::Map<Symbol, soroban_sdk::Val>,
+) -> Result<EscrowData, ContractError> {
     use soroban_sdk::{IntoVal, TryFromVal};
 
     let config = crate::storage::read_global_config(env);
@@ -775,18 +804,24 @@ fn decode_escrow(env: &Env, mut raw: soroban_sdk::Map<Symbol, soroban_sdk::Val>)
         raw.set(arbitration_key, default_arbitration.into_val(env));
     }
     let val: soroban_sdk::Val = raw.into_val(env);
-    EscrowData::try_from_val(env, &val)
-        .unwrap_or_else(|_| soroban_sdk::panic_with_error!(env, ContractError::EscrowNotFound))
+    // A present-but-undecodable payload is corruption, not a missing record:
+    // surface `StorageDecodeError` instead of `EscrowNotFound` (issue #1410).
+    EscrowData::try_from_val(env, &val).map_err(|_| ContractError::StorageDecodeError)
 }
 
 pub(crate) fn load_escrow(env: &Env, id: u64) -> Result<EscrowData, ContractError> {
     let key = DataKey::Escrow(id);
-    let raw: soroban_sdk::Map<Symbol, soroban_sdk::Val> = env
+    // Read as an untyped `Val` first: a typed `Map` read would silently
+    // return `None` for a present-but-wrong-shaped payload and masquerade as
+    // `EscrowNotFound` (issue #1410).
+    let raw_val: soroban_sdk::Val = env
         .storage()
         .persistent()
         .get(&key)
         .ok_or(ContractError::EscrowNotFound)?;
-    let escrow = decode_escrow(env, raw);
+    let raw = soroban_sdk::Map::<Symbol, soroban_sdk::Val>::try_from_val(env, &raw_val)
+        .map_err(|_| ContractError::StorageDecodeError)?;
+    let escrow = decode_escrow(env, raw)?;
     let ext = get_ttl_extension(env);
     env.storage()
         .persistent()
@@ -904,11 +939,25 @@ pub(crate) fn save_dispute(env: &Env, id: u64, dispute: &DisputeData) {
 /// Decodes a stored dispute, back-filling fields added after the entry was
 /// written. A `#[contracttype]` struct is stored as a map keyed by field name
 /// and fails to decode when a key is missing, so any absent
-/// `resolution_reason` (defaults to `None`) or `resolution_memo` (defaults to
-/// empty) is inserted before converting. Current-format entries are untouched.
-fn decode_dispute(env: &Env, mut raw: soroban_sdk::Map<Symbol, soroban_sdk::Val>) -> DisputeData {
+/// `compensated_resolvers` (defaults to an empty `Vec`),
+/// `resolution_reason` (defaults to `None`), or `resolution_memo` (defaults to
+/// empty) is inserted before converting — covering every dispute layout
+/// written before those fields existed, including pre-`compensated_resolvers`
+/// records, so in-flight disputes survive upgrades (issue #1410).
+/// Current-format entries are untouched.
+fn decode_dispute(
+    env: &Env,
+    mut raw: soroban_sdk::Map<Symbol, soroban_sdk::Val>,
+) -> Result<DisputeData, ContractError> {
     use soroban_sdk::{IntoVal, TryFromVal};
 
+    let compensated_key = Symbol::new(env, "compensated_resolvers");
+    if !raw.contains_key(compensated_key.clone()) {
+        raw.set(
+            compensated_key,
+            soroban_sdk::Vec::<Address>::new(env).into_val(env),
+        );
+    }
     let reason_key = Symbol::new(env, "resolution_reason");
     if !raw.contains_key(reason_key.clone()) {
         let none: Option<Symbol> = None;
@@ -919,20 +968,27 @@ fn decode_dispute(env: &Env, mut raw: soroban_sdk::Map<Symbol, soroban_sdk::Val>
         raw.set(memo_key, soroban_sdk::Bytes::new(env).into_val(env));
     }
     let val: soroban_sdk::Val = raw.into_val(env);
-    DisputeData::try_from_val(env, &val)
-        .unwrap_or_else(|_| soroban_sdk::panic_with_error!(env, ContractError::DisputeNotFound))
+    // A present-but-undecodable payload is corruption, not a missing record:
+    // surface `StorageDecodeError` instead of `DisputeNotFound` (issue #1410).
+    DisputeData::try_from_val(env, &val).map_err(|_| ContractError::StorageDecodeError)
 }
 
 pub(crate) fn load_dispute(env: &Env, id: u64) -> Result<DisputeData, ContractError> {
     let key = DataKey::Dispute(id);
-    // Read as a raw field map so entries serialized before `resolution_reason`
-    // / `resolution_memo` existed still decode (see `decode_dispute`).
-    let raw: soroban_sdk::Map<Symbol, soroban_sdk::Val> = env
+    // Read as an untyped `Val` first so a present-but-wrong-shaped payload
+    // surfaces `StorageDecodeError` rather than `DisputeNotFound` — `None`
+    // storage lookups alone produce `DisputeNotFound` (issue #1410). The raw
+    // field map read also lets entries serialized before
+    // `compensated_resolvers` / `resolution_reason` / `resolution_memo`
+    // existed still decode (see `decode_dispute`).
+    let raw_val: soroban_sdk::Val = env
         .storage()
         .persistent()
         .get(&key)
         .ok_or(ContractError::DisputeNotFound)?;
-    let dispute = decode_dispute(env, raw);
+    let raw = soroban_sdk::Map::<Symbol, soroban_sdk::Val>::try_from_val(env, &raw_val)
+        .map_err(|_| ContractError::StorageDecodeError)?;
+    let dispute = decode_dispute(env, raw)?;
     let ext = get_ttl_extension(env);
     env.storage()
         .persistent()
@@ -1032,10 +1088,25 @@ pub(crate) fn extend_escrow_ttl(env: &Env, escrow_id: u64) -> Result<(), Contrac
         DataKey::PendingExpiry(escrow_id),
         DataKey::ResolverVotes(escrow_id),
         DataKey::BasketTokens(escrow_id),
+        DataKey::BasketTokensV2(escrow_id),
         DataKey::DeliveryProposal(escrow_id),
+        DataKey::EvidenceLog(escrow_id),
+        DataKey::EvidenceCount(escrow_id),
     ] {
         if persistent.has(&key) {
             persistent.extend_ttl(&key, ext, ext);
+        }
+    }
+
+    // Evidence submitted in appeal rounds `>= 1` lives under one
+    // `EvidenceLogRound` key per round; extend each round that exists (issue
+    // #1417). `appeal_count` bounds the loop (`<= MAX_MAX_APPEALS`).
+    if let Ok(dispute) = load_dispute(env, escrow_id) {
+        for round in 1..=dispute.appeal_count {
+            let key = DataKey::EvidenceLogRound(escrow_id, round);
+            if persistent.has(&key) {
+                persistent.extend_ttl(&key, ext, ext);
+            }
         }
     }
 
@@ -1193,6 +1264,28 @@ pub(crate) fn distribute_to_payees(
     Ok(())
 }
 
+/// Restores provisional dispute fees back onto the escrow principal.
+///
+/// The fees were deducted and paid out when a resolution moved the escrow to
+/// PendingFinalization. Call this only when leaving that state by appeal,
+/// sanction, or cancellation, before returning or re-adjudicating the escrow.
+pub(crate) fn restore_provisional_dispute_fees(
+    escrow: &mut EscrowData,
+    dispute: &mut DisputeData,
+) -> Result<i128, ContractError> {
+    escrow.amount = escrow
+        .amount
+        .checked_add(dispute.arbitration_fee)
+        .ok_or(ContractError::ArithmeticError)?;
+    escrow.amount = escrow
+        .amount
+        .checked_add(dispute.resolver_fee)
+        .ok_or(ContractError::ArithmeticError)?;
+
+    let restored = escrow.amount;
+    Ok(restored)
+}
+
 /// Returns `true` when a stored basket entry must be moved value-for-value:
 /// it is not the escrow's primary token and it carries a positive amount.
 ///
@@ -1289,6 +1382,13 @@ pub(crate) fn payout_basket_tokens(
             net_amount,
             fee,
         );
+        crate::events::emit_basket_token_settled(
+            env,
+            escrow_id,
+            entry.token,
+            recipient.clone(),
+            net_amount,
+        );
     }
     Ok(())
 }
@@ -1318,7 +1418,7 @@ pub(crate) fn payout_basket_tokens_split(
         if !is_transferable_basket_entry(&entry, primary_token) {
             continue;
         }
-        crate::helpers::payout::transfer_basket_split_with_fees(
+        let (payee_net, buyer_net) = crate::helpers::payout::transfer_basket_split_with_fees(
             env,
             &entry.token,
             payee,
@@ -1330,6 +1430,15 @@ pub(crate) fn payout_basket_tokens_split(
             &fee_collector,
             config.treasury.as_ref(),
         )?;
+        for (recipient, amount) in [(payee, payee_net), (buyer, buyer_net)] {
+            crate::events::emit_basket_token_settled(
+                env,
+                escrow_id,
+                entry.token.clone(),
+                recipient.clone(),
+                amount,
+            );
+        }
     }
     Ok(())
 }
@@ -1390,6 +1499,64 @@ pub(crate) fn distribute_basket_tokens(
                 treasury_addr,
                 platform_fee,
             );
+        }
+    }
+    Ok(())
+}
+
+/// Distributes all secondary basket tokens across the escrow's payees.
+pub(crate) fn distribute_basket_tokens(
+    env: &Env,
+    escrow_id: u64,
+    payees: &BoundedPayees,
+) -> Result<(), ContractError> {
+    let escrow = load_escrow(env, escrow_id)?;
+    let basket_tokens = load_basket_tokens(env, escrow_id);
+    for i in 0..basket_tokens.len() {
+        let entry = basket_tokens
+            .get(i)
+            .ok_or(ContractError::BasketIndexOutOfBounds)?;
+        if is_transferable_basket_entry(&entry, &escrow.token) {
+            distribute_to_payees(env, &entry.token, payees, entry.amount)?;
+        }
+    }
+    Ok(())
+}
+
+/// Splits secondary basket tokens: the seller share goes proportionally to
+/// payees and the buyer remainder goes directly to the buyer.
+pub(crate) fn distribute_split_basket_tokens(
+    env: &Env,
+    escrow_id: u64,
+    payees: &BoundedPayees,
+    buyer: &Address,
+    seller_bps: u32,
+) -> Result<(), ContractError> {
+    if seller_bps > BASIS_POINTS {
+        return Err(ContractError::InvalidAmount);
+    }
+    let escrow = load_escrow(env, escrow_id)?;
+    let basket_tokens = load_basket_tokens(env, escrow_id);
+    for i in 0..basket_tokens.len() {
+        let entry = basket_tokens
+            .get(i)
+            .ok_or(ContractError::BasketIndexOutOfBounds)?;
+        if !is_transferable_basket_entry(&entry, &escrow.token) {
+            continue;
+        }
+        let seller_amount = entry
+            .amount
+            .checked_mul(i128::from(seller_bps))
+            .ok_or(ContractError::ArithmeticError)?
+            .checked_div(i128::from(BASIS_POINTS))
+            .ok_or(ContractError::ArithmeticError)?;
+        let buyer_amount = entry
+            .amount
+            .checked_sub(seller_amount)
+            .ok_or(ContractError::ArithmeticError)?;
+        distribute_to_payees(env, &entry.token, payees, seller_amount)?;
+        if buyer_amount > 0 {
+            payout(env, &entry.token, buyer, buyer_amount);
         }
     }
     Ok(())
@@ -1760,12 +1927,12 @@ pub(crate) fn validate_appeal_fee_bps(fee_bps: u32) -> Result<(), ContractError>
     Ok(())
 }
 
-/// Computes the out-of-pocket appeal fee for appeal round `appeal_round`
-/// (1-based — the caller computes it once as `appeal_count + 1`, issue
-/// #1415): round `n` charges `n * appeal_fee_bps`, capped at
-/// `BASIS_POINTS` (issue #1205), applied to the original funded principal —
-/// `escrow_amount` plus the provisional arbitration and resolver fees
-/// recorded on the dispute (issue #1202).
+/// Computes the out-of-pocket appeal fee for the *next* appeal round of an
+/// escrow awaiting finalization: round `n = appeal_count + 1` (1-based)
+/// charges `n * appeal_fee_bps`, capped at `BASIS_POINTS` (issue #1205),
+/// applied to the original funded principal — `escrow_amount` plus the
+/// provisional arbitration and resolver fees recorded on the dispute
+/// (issue #1202).
 ///
 /// Returns `(fee, fee_basis, escalated_bps)`. When the appeal fee is disabled
 /// (`appeal_fee_bps == 0`) the basis reconstruction is skipped and the result
@@ -1779,6 +1946,11 @@ pub(crate) fn compute_appeal_fee(
     resolver_fee: i128,
     appeal_round: u32,
 ) -> Result<(i128, i128, u32), ContractError> {
+    appeal_count: u32,
+) -> Result<(i128, i128, u32), ContractError> {
+    let appeal_round = appeal_count
+        .checked_add(1)
+        .ok_or(ContractError::MaxAppealsReached)?;
     let multiplier = appeal_round.min(crate::MAX_APPEAL_FEE_MULTIPLIER);
     let appeal_fee_bps = read_appeal_fee_bps(env)
         .checked_mul(multiplier)

@@ -705,6 +705,7 @@ mod dispute_lifecycle_pause {
     struct Ctx {
         env: Env,
         client: EscrowClient<'static>,
+        contract_id: Address,
         admin: Address,
         seller: Address,
         buyer: Address,
@@ -719,6 +720,7 @@ mod dispute_lifecycle_pause {
         Ctx {
             env,
             client,
+            contract_id,
             admin,
             seller,
             buyer,

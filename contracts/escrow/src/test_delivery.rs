@@ -206,7 +206,12 @@ fn test_confirm_delivery_after_mark_shipped() {
         &env,
         &contract_id,
         "Escrow",
-        |event| { event.escrow_id == id && event.recipient == seller }
+        |event| event.escrow_id == id
+            && event.recipient == seller
+            && event.release_type == soroban_sdk::symbol_short!("Manual")
+            && event.net_amount == 1000
+            && event.protocol_fee == 0
+            && event.platform_fee == 0,
     ));
 
     let escrow = client.get_escrow(&id);

@@ -5,7 +5,7 @@ use crate::{
     ResolutionType, MAX_GRACE_PERIOD,
 };
 use soroban_sdk::{
-    testutils::{Address as _, Ledger as _},
+    testutils::{Address as _, Ledger as _, MockAuth, MockAuthInvoke},
     token, Address, Bytes, BytesN, Env, IntoVal, String, Symbol, Vec,
 };
 
@@ -84,12 +84,34 @@ fn create_and_fund(
 }
 
 // ===========================================================================
-// Issue #995: admin_cancel_pending_finalization tests
+// Issue #1418: cancel_pending_finalization (co-signed) / admin_cancel_finalization
 // ===========================================================================
 
+/// Drives an escrow into `PendingFinalization` and returns its id.
+fn pending_finalization_fixture(
+    env: &Env,
+    client: &EscrowClient,
+    seller: &Address,
+    buyer: &Address,
+    resolver: &Address,
+    token: &Address,
+) -> u64 {
+    let id = create_and_fund(env, client, seller, buyer, resolver, token, 1_000);
+    let reason = Symbol::new(env, "ITEM_NOT_RECEIVED");
+    let desc = soroban_sdk::Bytes::from_slice(env, b"item not received");
+    let evidence = BytesN::from_array(env, &[1u8; 32]);
+    client.raise_dispute(buyer, &id, &reason, &desc, &evidence);
+    client.resolve_dispute(resolver, &id, &ResolutionType::Release);
+    assert_eq!(
+        client.get_escrow(&id).state,
+        EscrowState::PendingFinalization
+    );
+    id
+}
+
 #[test]
-fn test_admin_cancel_pending_finalization_succeeds() {
-    let (env, admin, seller, buyer, resolver, token, _, client) = setup();
+fn test_cancel_pending_finalization_co_signed_succeeds() {
+    let (env, _admin, seller, buyer, resolver, token, _, client) = setup();
     let amount = 1_000_i128;
     let id = create_and_fund(&env, &client, &seller, &buyer, &resolver, &token, amount);
 
@@ -106,35 +128,58 @@ fn test_admin_cancel_pending_finalization_succeeds() {
     let token_client = token::TokenClient::new(&env, &token);
     assert_eq!(token_client.balance(&buyer), 0);
 
-    // Admin cancels pending finalization
-    client.cancel_pending_finalization(&admin, &id);
+    // Buyer + seller co-sign the cancellation (dual auth in one call).
+    client.cancel_pending_finalization(&buyer, &id);
 
-    // Verify escrow state is Refunded
+    // Verify escrow state is Canceled
     let escrow_after = client.get_escrow(&id);
-    assert_eq!(escrow_after.state, EscrowState::Refunded);
+    assert_eq!(escrow_after.state, EscrowState::Canceled);
 
-    // Verify buyer received their funds back
+    // Verify buyer received their funds back in full
     assert_eq!(token_client.balance(&buyer), amount);
 
-    // Verify dispute is updated to Resolved
+    // Verify dispute is updated to Resolved with its resolution cleared
     let dispute = client.get_dispute(&id).unwrap();
     assert_eq!(dispute.status, DisputeStatus::Resolved);
+    assert_eq!(dispute.resolution, 0);
 }
 
 #[test]
-fn test_cancel_pending_finalization_rejects_non_admin() {
-    let (env, _, seller, buyer, resolver, token, _, client) = setup();
-    let id = create_and_fund(&env, &client, &seller, &buyer, &resolver, &token, 1_000);
+fn test_cancel_pending_finalization_requires_both_signatures() {
+    let (env, _admin, seller, buyer, resolver, token, _, client) = setup();
+    let id = pending_finalization_fixture(&env, &client, &seller, &buyer, &resolver, &token);
 
-    let reason = Symbol::new(&env, "ITEM_NOT_RECEIVED");
-    let desc = soroban_sdk::Bytes::from_slice(&env, b"item not received");
-    let evidence = BytesN::from_array(&env, &[1u8; 32]);
-    client.raise_dispute(&buyer, &id, &reason, &desc, &evidence);
-    client.resolve_dispute(&resolver, &id, &ResolutionType::Refund);
+    // Only the buyer signs: the seller's co-signature is still required.
+    env.mock_auths(&[MockAuth {
+        address: &buyer,
+        invoke: &MockAuthInvoke {
+            contract: &client.address,
+            fn_name: "cancel_pending_finalization",
+            args: (buyer.clone(), id).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    assert!(client.try_cancel_pending_finalization(&buyer, &id).is_err());
+    assert_eq!(
+        client.get_escrow(&id).state,
+        EscrowState::PendingFinalization
+    );
+    assert_eq!(token::TokenClient::new(&env, &token).balance(&buyer), 0);
+}
+
+#[test]
+fn test_admin_cancel_finalization_rejects_non_admin() {
+    let (env, _, seller, buyer, resolver, token, _, client) = setup();
+    let id = pending_finalization_fixture(&env, &client, &seller, &buyer, &resolver, &token);
 
     let intruder = Address::generate(&env);
-    let result = client.try_cancel_pending_finalization(&intruder, &id);
+    let result = client.try_admin_cancel_finalization(&intruder, &id);
     assert_eq!(result, Err(Ok(ContractError::NotAuthorized)));
+    assert_eq!(
+        client.get_escrow(&id).state,
+        EscrowState::PendingFinalization
+    );
 }
 
 #[test]
@@ -159,16 +204,49 @@ fn test_cancel_pending_finalization_rejects_invalid_state() {
 #[test]
 fn test_admin_cancel_finalization_alias_works() {
     let (env, admin, seller, buyer, resolver, token, _, client) = setup();
-    let id = create_and_fund(&env, &client, &seller, &buyer, &resolver, &token, 1_000);
-
-    let reason = Symbol::new(&env, "ITEM_NOT_RECEIVED");
-    let desc = soroban_sdk::Bytes::from_slice(&env, b"item not received");
-    let evidence = BytesN::from_array(&env, &[1u8; 32]);
-    client.raise_dispute(&buyer, &id, &reason, &desc, &evidence);
-    client.resolve_dispute(&resolver, &id, &ResolutionType::Refund);
+    let id = pending_finalization_fixture(&env, &client, &seller, &buyer, &resolver, &token);
 
     client.admin_cancel_finalization(&admin, &id);
-    assert_eq!(client.get_escrow(&id).state, EscrowState::Refunded);
+    assert_eq!(client.get_escrow(&id).state, EscrowState::Canceled);
+    // Full refund to the buyer, dispute marked resolved.
+    assert_eq!(token::TokenClient::new(&env, &token).balance(&buyer), 1_000);
+    assert_eq!(
+        client.get_dispute(&id).unwrap().status,
+        DisputeStatus::Resolved
+    );
+}
+
+#[test]
+fn test_cancel_pending_finalization_blocked_by_global_pause_admin_escape_hatch_works() {
+    let (env, admin, seller, buyer, resolver, token, _, client) = setup();
+    let id = pending_finalization_fixture(&env, &client, &seller, &buyer, &resolver, &token);
+
+    // A global pause halts the user-facing co-signed path...
+    client.pause_contract(&admin);
+    let result = client.try_cancel_pending_finalization(&buyer, &id);
+    assert_eq!(result, Err(Ok(ContractError::ContractPaused)));
+    assert_eq!(
+        client.get_escrow(&id).state,
+        EscrowState::PendingFinalization
+    );
+
+    // ...but the admin escape hatch deliberately ignores the global pause.
+    client.admin_cancel_finalization(&admin, &id);
+    assert_eq!(client.get_escrow(&id).state, EscrowState::Canceled);
+}
+
+#[test]
+fn test_admin_cancel_finalization_blocked_by_per_action_pause() {
+    let (env, admin, seller, buyer, resolver, token, _, client) = setup();
+    let id = pending_finalization_fixture(&env, &client, &seller, &buyer, &resolver, &token);
+
+    client.pause_action(&admin, &Symbol::new(&env, "admin_cancel_finalization"));
+    let result = client.try_admin_cancel_finalization(&admin, &id);
+    assert_eq!(result, Err(Ok(ContractError::ContractPaused)));
+    assert_eq!(
+        client.get_escrow(&id).state,
+        EscrowState::PendingFinalization
+    );
 }
 
 // ===========================================================================

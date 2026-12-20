@@ -284,8 +284,10 @@ fn test_raise_and_resolve_dispute_refund_buyer() {
 
     let escrow = client.get_escrow(&id);
     assert_eq!(escrow.state, EscrowState::Refunded);
-    assert_eq!(get_balance(&env, &token, &buyer), 980);
-    assert_eq!(get_balance(&env, &token, &contract_id), 20);
+    // Buyer refunds are settlement-fee-free (issue #1409): the full
+    // principal returns with no protocol/platform fee booked.
+    assert_eq!(get_balance(&env, &token, &buyer), 1000);
+    assert_eq!(get_balance(&env, &token, &contract_id), 0);
     assert_eq!(get_balance(&env, &token, &fee_collector), 0);
 }
 

@@ -11,8 +11,7 @@
 )]
 use crate::internal::{
     add_or_update_vote, ensure_action_not_paused, execute_resolution_transition, get_ttl_extension,
-    load_escrow, quorum_rationale, save_resolver_votes, tally_votes, terminal_state_error,
-    validate_resolution,
+    load_escrow, save_resolver_votes, tally_votes, terminal_state_error, validate_resolution,
 };
 use soroban_sdk::{contract, contracttype, Address, Env, Symbol, Val, Vec};
 

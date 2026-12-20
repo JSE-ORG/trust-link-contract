@@ -17,7 +17,8 @@ use crate::{
     TimelockOperation, TimelockProposal, *,
 };
 use soroban_sdk::{
-    contractimpl, xdr::ToXdr, Address, BytesN, Env, IntoVal, Symbol, TryFromVal, Val, Vec,
+    contractimpl, xdr::ToXdr, Address, BytesN, ContractExecutable, Env, IntoVal, Symbol,
+    TryFromVal, Val, Vec,
 };
 
 pub const ADMIN_TIMELOCK_DELAY_SECONDS: u64 = 24 * 60 * 60;
@@ -688,7 +689,8 @@ impl Escrow {
         let admin = require_admin(&env)?;
         admin.require_auth();
 
-        let old_treasury = validate_treasury_change(&env, &new_treasury)?;
+        let old_treasury = validate_treasury_change(&env, &new_treasury)?
+            .unwrap_or_else(|| crate::zero_address(&env));
 
         env.storage()
             .instance()
@@ -1171,6 +1173,9 @@ impl Escrow {
                 .persistent()
                 .get(&DataKey::UpgradeHistory)
                 .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
+            let next_version = u32::try_from(history.len())
+                .unwrap_or(u32::MAX)
+                .saturating_add(1);
             let next_version = history.len().saturating_add(1);
             history.push_back(crate::types::UpgradeRecord {
                 wasm_hash: new_wasm_hash.clone(),
@@ -1179,6 +1184,8 @@ impl Escrow {
                 version: next_version,
             });
             let ext = storage::get_ttl_extension(&env);
+            env.storage().persistent().set(&DataKey::UpgradeHistory, &history);
+            env.storage().persistent().extend_ttl(&DataKey::UpgradeHistory, ext / 2, ext);
             env.storage()
                 .persistent()
                 .set(&DataKey::UpgradeHistory, &history);
@@ -1189,7 +1196,8 @@ impl Escrow {
         };
 
         env.deployer()
-            .update_current_contract_wasm(new_wasm_hash.clone());
+            .update_current_contract(soroban_sdk::ContractExecutable::Wasm(new_wasm_hash.clone()));
+            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash.clone()));
         emit_contract_upgraded(&env, admin, new_wasm_hash);
         let _ = version; // version is embedded in the history record
         Ok(())
@@ -1292,7 +1300,8 @@ impl Escrow {
         params.push_back(treasury.into_val(&env));
         let _proposal = execute_timelock_op(&env, &caller, TimelockOperation::SetTreasury, params)?;
 
-        let old_treasury = validate_treasury_change(&env, &treasury)?;
+        let old_treasury =
+            validate_treasury_change(&env, &treasury)?.unwrap_or_else(|| crate::zero_address(&env));
         env.storage()
             .instance()
             .set(&DataKey::PendingTreasury, &treasury);
@@ -2356,7 +2365,9 @@ impl Escrow {
         if caller != admin {
             return Err(ContractError::NotAuthorized);
         }
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
+        env.deployer()
+            .update_current_contract(soroban_sdk::ContractExecutable::Wasm(new_wasm_hash));
+            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
         Ok(())
     }
 
@@ -2394,6 +2405,18 @@ impl Escrow {
         Ok(())
     }
 
+    /// Sets the platform fee (in basis points) skimmed from escrow
+    /// settlements and paid to the configured treasury. Only callable by
+    /// admin. Reverts with `PlatformFeeExceedsMax` if `fee` exceeds
+    /// `MAX_PLATFORM_FEE_BPS`, or with the combined-fee cap if the total
+    /// would exceed `MAX_TOTAL_FEE_BPS`.
+    ///
+    /// Fallback behavior (issue #1424): the fee may be configured before a
+    /// treasury exists — `initialize` leaves `GlobalConfig.treasury` unset
+    /// until the first `set_treasury`/`accept_treasury` round-trip. While no
+    /// treasury is configured, settlement paths compute a zero platform fee
+    /// and skip the treasury transfer entirely, so payouts never fail; the
+    /// configured `fee` simply takes effect once a treasury is installed.
     pub fn set_platform_fee(env: Env, caller: Address, fee: u32) -> Result<(), ContractError> {
         ensure_admin_action_not_paused(&env, "set_platform_fee")?;
         let admin = require_admin(&env)?;

@@ -1478,9 +1478,10 @@ impl Escrow {
             escrow.amount,
             escrow.fee_bps,
             0,
+            soroban_sdk::symbol_short!("Manual"),
             prev_state,
             crate::EscrowState::Completed,
-        );
+        )?;
         Ok(())
     }
 
@@ -1577,9 +1578,10 @@ impl Escrow {
             updated.amount,
             fee_config.protocol_fee_bps,
             co_signed_payees,
+            soroban_sdk::symbol_short!("CoSigned"),
             prev_state,
             crate::EscrowState::Completed,
-        );
+        )?;
         Ok(())
     }
 
@@ -1621,12 +1623,24 @@ impl Escrow {
             &env,
             escrow_id,
             transition_index,
-            first_payee_addr,
+            first_payee_addr.clone(),
             escrow.amount,
-            escrow.fee_bps,
-            prev_state,
+            protocol_fee_bps,
+            prev_state.clone(),
             crate::EscrowState::Completed,
         );
+        emit_escrow_completed(
+            &env,
+            escrow_id,
+            transition_index,
+            first_payee_addr,
+            escrow.amount,
+            protocol_fee_bps,
+            0,
+            soroban_sdk::symbol_short!("Auto"),
+            prev_state,
+            crate::EscrowState::Completed,
+        )?;
         Ok(())
     }
 
@@ -2115,6 +2129,19 @@ impl Escrow {
 
     /// Rotates the resolver for an escrow. Callable by any payee or admin.
     /// New resolver must differ from current resolver, all payees, and buyer.
+    ///
+    /// State and consent rules (issue #1411):
+    /// * `Disputed` and `PendingFinalization` are forbidden for *every*
+    ///   caller — mid-dispute replacement is the admin-only
+    ///   `sanction_resolver` path, so a payee cannot shop for a friendlier
+    ///   arbitrator after votes are cast.
+    /// * `Pending` escrows may be rotated by any payee (or admin) alone, but
+    ///   only while the pending-expiry deadline has not elapsed.
+    /// * `Funded`, `Shipped`, and `RefundRequested` escrows additionally
+    ///   require co-authorization from the primary seller *and* the buyer
+    ///   for payee-initiated rotation; the admin may still rotate alone.
+    /// * The new resolver passes `validate_resolvers` (role separation) and
+    ///   `ensure_resolver_approved` (strict resolver registry).
     pub fn rotate_resolver(
         env: Env,
         caller: Address,
@@ -2126,6 +2153,17 @@ impl Escrow {
 
         let mut escrow = load_escrow(&env, escrow_id)?;
         let admin = require_admin(&env)?;
+
+        // Mid-dispute rotation is forbidden for every caller (issue #1411):
+        // admin emergencies go through `sanction_resolver`, and letting the
+        // resolver change mid-vote would let a payee shop for a friendlier
+        // arbitrator after votes are cast.
+        if matches!(
+            escrow.state,
+            EscrowState::Disputed | EscrowState::PendingFinalization
+        ) {
+            return Err(ContractError::InvalidState);
+        }
 
         let is_payee = {
             let mut found = false;
@@ -2161,6 +2199,44 @@ impl Escrow {
             ));
         }
 
+        // A Pending escrow carries a PendingExpiry deadline; rotation must not
+        // resurrect one whose window already elapsed (issue #1411).
+        if escrow.state == EscrowState::Pending {
+            crate::internal::ensure_not_expired(&env, escrow_id)?;
+        }
+
+        // Once funds are custodied, a payee-initiated rotation needs the
+        // primary seller and the buyer to co-sign — the same consensus
+        // `mutual_cancel` requires for returning custodied funds (issue
+        // #1411). The admin remains exempt as the governance override.
+        if caller != admin
+            && matches!(
+                escrow.state,
+                EscrowState::Funded | EscrowState::Shipped | EscrowState::RefundRequested
+            )
+        {
+            let seller_addr = escrow
+                .payees
+                .inner
+                .get(0)
+                .ok_or(ContractError::IndexOutOfBounds)?
+                .address
+                .clone();
+            // Skip re-authorizing `caller`: `auth!(caller)` above already
+            // covered it, and requiring the same address twice for one
+            // invocation is rejected by the auth tracker.
+            if seller_addr != caller {
+                auth!(seller_addr);
+            }
+            let buyer = escrow
+                .buyer
+                .clone()
+                .ok_or(ContractError::EscrowHasNoBuyer)?;
+            if buyer != caller {
+                auth!(buyer);
+            }
+        }
+
         // Only support rotation for single-resolver escrows (backward compat)
         if let ResolverSet::Single(current_resolver) = &escrow.resolvers {
             if new_resolver == *current_resolver {
@@ -2182,6 +2258,17 @@ impl Escrow {
                 return Err(ContractError::InvalidAddress);
             }
 
+            // Registry and role-separation checks shared with escrow
+            // creation (issue #1411): strict mode rejects unapproved
+            // resolvers, and `validate_resolvers` guards against role
+            // conflicts for resolver sets generally.
+            validate_resolvers(
+                &ResolverSet::Single(new_resolver.clone()),
+                &escrow.payees,
+                escrow.buyer.as_ref(),
+            )?;
+            ensure_resolver_approved(&env, &new_resolver)?;
+
             let old_resolver = current_resolver.clone();
             escrow.resolvers = ResolverSet::Single(new_resolver.clone());
             // escrow.state is untouched by rotation, so the pre-mutation
@@ -2195,6 +2282,92 @@ impl Escrow {
             // A separate function could be added for managing multi-resolver sets
             Err(ContractError::InvalidState)
         }
+    }
+
+    /// Replaces a compromised resolver and, when pending finalization, resets
+    /// the dispute to Disputed and restores provisional arbitration/resolver fees.
+    pub fn sanction_resolver(
+        env: Env,
+        caller: Address,
+        escrow_id: u64,
+        replacement: Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        require_admin_caller(&env, &caller)?;
+        let mut escrow = load_escrow(&env, escrow_id)?;
+
+        if let Some(ref buyer) = escrow.buyer {
+            if replacement == *buyer {
+                return Err(ContractError::ConflictingRoles);
+            }
+        }
+        for i in 0..escrow.payees.inner.len() {
+            let payee = escrow
+                .payees
+                .inner
+                .get(i)
+                .ok_or(ContractError::IndexOutOfBounds)?;
+            if replacement == payee.address {
+                return Err(ContractError::ConflictingRoles);
+            }
+        }
+
+        match &escrow.resolvers {
+            ResolverSet::Single(current) => {
+                if replacement == *current {
+                    return Err(ContractError::SameAddress);
+                }
+            }
+            ResolverSet::Multi(set) => {
+                for i in 0..set.resolvers.len() {
+                    let resolver = set
+                        .resolvers
+                        .get(i)
+                        .ok_or(ContractError::IndexOutOfBounds)?;
+                    if replacement == resolver {
+                        return Err(ContractError::SameAddress);
+                    }
+                }
+            }
+            ResolverSet::Fallback(set) => {
+                if replacement == set.primary || replacement == set.backup {
+                    return Err(ContractError::SameAddress);
+                }
+            }
+        }
+
+        let old_resolver = match &escrow.resolvers {
+            ResolverSet::Single(current) => current.clone(),
+            ResolverSet::Multi(set) => set
+                .resolvers
+                .get(0)
+                .ok_or(ContractError::IndexOutOfBounds)?,
+            ResolverSet::Fallback(set) => set.primary.clone(),
+        };
+        escrow.resolvers = ResolverSet::Single(replacement.clone());
+
+        if escrow.state == EscrowState::PendingFinalization {
+            let prev_state = escrow.state.clone();
+            let mut dispute = load_dispute(&env, escrow_id)?;
+            restore_provisional_dispute_fees(&mut escrow, &mut dispute)?;
+            dispute.arbitration_fee = 0;
+            dispute.resolver_fee = 0;
+            dispute.fees_charged = false;
+            escrow.state = EscrowState::Disputed;
+            dispute.status = DisputeStatus::Active;
+            dispute.clear_resolution();
+            dispute.resolved_at = 0;
+            save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+            save_dispute(&env, escrow_id, &dispute);
+            env.storage()
+                .persistent()
+                .remove(&DataKey::ResolverVotes(escrow_id));
+        } else {
+            save_escrow(&env, escrow_id, &escrow, None);
+        }
+
+        emit_resolver_rotated(&env, escrow_id, old_resolver, replacement);
+        Ok(())
     }
 
     /// Buyer requests a refund on a `Funded` escrow, transitioning it to
