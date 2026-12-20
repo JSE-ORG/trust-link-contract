@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::test_helpers::{create_mock_token, MockToken};
     use crate::{Escrow, EscrowClient, Payee, PlatformFeeCollected, ResolutionType};
     use soroban_sdk::{
         testutils::{Address as _, Events as _, Ledger},
@@ -15,10 +16,7 @@ mod tests {
         let fee_collector = Address::generate(env);
 
         let token_admin = Address::generate(env);
-        let token_id = env
-            .register_stellar_asset_contract_v2(token_admin.clone())
-            .address();
-        let _token_client = soroban_sdk::token::StellarAssetClient::new(env, &token_id);
+        let _token = create_mock_token(env, &token_admin);
 
         let contract_id = env.register(Escrow, ());
         let client = EscrowClient::new(env, &contract_id);
@@ -83,10 +81,11 @@ mod tests {
         let fee_collector = Address::generate(&env);
 
         let token_admin = Address::generate(&env);
-        let token_id = env
-            .register_stellar_asset_contract_v2(token_admin.clone())
-            .address();
-        let token_client = soroban_sdk::token::StellarAssetClient::new(&env, &token_id);
+        let MockToken {
+            address: token_id,
+            admin: token_client,
+            ..
+        } = create_mock_token(&env, &token_admin);
         token_client.mint(&buyer, &1_000_000_000_i128);
 
         let contract_id = env.register(Escrow, ());
@@ -156,10 +155,11 @@ mod tests {
         let fee_collector = Address::generate(&env);
 
         let token_admin = Address::generate(&env);
-        let token_id = env
-            .register_stellar_asset_contract_v2(token_admin.clone())
-            .address();
-        let token_client = soroban_sdk::token::StellarAssetClient::new(&env, &token_id);
+        let MockToken {
+            address: token_id,
+            admin: token_client,
+            ..
+        } = create_mock_token(&env, &token_admin);
         token_client.mint(&buyer, &1_000_000_000_i128);
 
         let contract_id = env.register(Escrow, ());
@@ -231,10 +231,11 @@ mod tests {
         let fee_collector = Address::generate(&env);
 
         let token_admin = Address::generate(&env);
-        let token_id = env
-            .register_stellar_asset_contract_v2(token_admin.clone())
-            .address();
-        let token_client = soroban_sdk::token::StellarAssetClient::new(&env, &token_id);
+        let MockToken {
+            address: token_id,
+            admin: token_client,
+            ..
+        } = create_mock_token(&env, &token_admin);
         token_client.mint(&buyer, &1_000_000_000_i128);
 
         let contract_id = env.register(Escrow, ());
@@ -302,10 +303,11 @@ mod tests {
         let treasury = Address::generate(&env);
 
         let token_admin = Address::generate(&env);
-        let token_id = env
-            .register_stellar_asset_contract_v2(token_admin.clone())
-            .address();
-        let token_client = soroban_sdk::token::StellarAssetClient::new(&env, &token_id);
+        let MockToken {
+            address: token_id,
+            admin: token_client,
+            ..
+        } = create_mock_token(&env, &token_admin);
         token_client.mint(&buyer, &1_000_000_000_i128);
 
         let contract_id = env.register(Escrow, ());
@@ -372,10 +374,11 @@ mod tests {
         let treasury = Address::generate(&env);
 
         let token_admin = Address::generate(&env);
-        let token_id = env
-            .register_stellar_asset_contract_v2(token_admin.clone())
-            .address();
-        let token_client = soroban_sdk::token::StellarAssetClient::new(&env, &token_id);
+        let MockToken {
+            address: token_id,
+            admin: token_client,
+            ..
+        } = create_mock_token(&env, &token_admin);
         token_client.mint(&buyer, &1_000_000_000_i128);
 
         let contract_id = env.register(Escrow, ());
@@ -444,15 +447,17 @@ mod tests {
         let treasury = Address::generate(&env);
 
         let primary_admin = Address::generate(&env);
-        let primary_id = env
-            .register_stellar_asset_contract_v2(primary_admin.clone())
-            .address();
+        let MockToken {
+            address: primary_id,
+            admin: primary_token,
+            ..
+        } = create_mock_token(&env, &primary_admin);
         let secondary_admin = Address::generate(&env);
-        let secondary_id = env
-            .register_stellar_asset_contract_v2(secondary_admin.clone())
-            .address();
-        let primary_token = soroban_sdk::token::StellarAssetClient::new(&env, &primary_id);
-        let secondary_token = soroban_sdk::token::StellarAssetClient::new(&env, &secondary_id);
+        let MockToken {
+            address: secondary_id,
+            admin: secondary_token,
+            ..
+        } = create_mock_token(&env, &secondary_admin);
 
         let contract_id = env.register(Escrow, ());
         let client = EscrowClient::new(&env, &contract_id);

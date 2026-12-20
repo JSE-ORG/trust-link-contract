@@ -103,6 +103,36 @@ impl Escrow {
         Ok(balances)
     }
 
+    /// Returns the appeal fee, in token units, that the *next*
+    /// `appeal_dispute` call on `escrow_id` would charge the appellant.
+    ///
+    /// Read-only preview for wallets and resolver portals: the fee escalates
+    /// with the appeal round (`round = appeal_count + 1` charges
+    /// `round * appeal_fee_bps`, capped at `BASIS_POINTS`) and is computed on
+    /// the reconstructed funded principal, exactly as `appeal_dispute` will
+    /// charge it — both paths share `compute_appeal_fee`, so the preview can
+    /// never diverge from the enforced amount. The base rate is also
+    /// queryable via `get_appeal_fee`.
+    ///
+    /// Reverts with `EscrowNotFound` / `DisputeNotFound` for unknown ids,
+    /// `MaxAppealsReached` when no appeals remain, or the same arithmetic
+    /// errors `appeal_dispute` can hit. Callable by anyone; mutates nothing.
+    pub fn calculate_appeal_fee(env: Env, escrow_id: u64) -> Result<i128, ContractError> {
+        let escrow = load_escrow(&env, escrow_id)?;
+        let dispute = load_dispute(&env, escrow_id)?;
+        if dispute.appeal_count >= crate::read_max_appeals(&env) {
+            return Err(ContractError::MaxAppealsReached);
+        }
+        let (fee, _, _) = compute_appeal_fee(
+            &env,
+            escrow.amount,
+            dispute.arbitration_fee,
+            dispute.resolver_fee,
+            dispute.appeal_count,
+        )?;
+        Ok(fee)
+    }
+
     /// Returns the full escrow record for `escrow_id`. Reverts with
     /// `EscrowNotFound` if it does not exist.
     pub fn get_escrow(env: Env, escrow_id: u64) -> Result<EscrowData, ContractError> {

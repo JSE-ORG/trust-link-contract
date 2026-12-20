@@ -285,7 +285,7 @@ pub(crate) fn transfer_basket_split_with_fees(
     platform_fee_bps: u32,
     _fee_collector: &Address,
     treasury: Option<&Address>,
-) -> Result<(), ContractError> {
+) -> Result<(i128, i128), ContractError> {
     let protocol_fee = calculate_fee(amount, fee_bps)?;
     let platform_fee = match treasury {
         Some(_) => calculate_fee(amount, platform_fee_bps)?,
@@ -312,7 +312,7 @@ pub(crate) fn transfer_basket_split_with_fees(
     if let Some(treasury_addr) = treasury {
         payout(env, token_addr, treasury_addr, platform_fee);
     }
-    Ok(())
+    Ok((payee_net, buyer_net))
 }
 
 #[contracttype]
@@ -331,6 +331,9 @@ pub struct TransferInstruction {
 /// the already-reduced `escrow.amount`. This function mirrors that basis so
 /// that simulation outputs match on-chain settlement exactly:
 ///
+///   fee_basis = escrow.amount + arbitration_fee + resolver_fee
+///   protocol_fee = fee_basis * escrow.fee_bps / 10_000
+///   net = escrow.amount - platform_fee - protocol_fee
 ///   `fee_basis = escrow.amount + arbitration_fee + resolver_fee`
 ///   `protocol_fee = fee_basis * escrow.fee_bps / 10_000`
 ///   `net = escrow.amount - platform_fee - protocol_fee`
@@ -359,6 +362,10 @@ pub fn calculate_dispute_allocations(
 
     let (protocol_fee, _) = calculate_protocol_fee(fee_basis, escrow.fee_bps)?;
 
+    let net_amount = escrow
+        .amount
+        .checked_sub(protocol_fee)
+        .ok_or(ContractError::AmountCalculationOverflow)?;
     if protocol_fee > escrow.amount {
         return Err(ContractError::InsufficientBalance);
     }
@@ -372,6 +379,18 @@ pub fn calculate_dispute_allocations(
         return Err(ContractError::InsufficientBalance);
     }
 
+    let recipient = match resolution {
+        ResolutionType::Release => escrow
+            .payees
+            .get(0)
+            .ok_or(ContractError::PayeeIndexOutOfBounds)?
+            .address
+            .clone(),
+        ResolutionType::Refund => escrow
+            .buyer
+            .clone()
+            .ok_or(ContractError::EscrowHasNoBuyer)?,
+    };
     let payee = escrow
         .payees
         .get(0)

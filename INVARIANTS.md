@@ -26,6 +26,12 @@ contract_balance = sum(escrow.amount for all non-terminal escrows)
 per-path argument, including accrued protocol fees and basket tokens, is in
 [Payout Conservation Proofs](#payout-conservation-proofs) below.
 
+**PendingFinalization cancellation**: Before `cancel_pending_finalization`,
+provisional arbitration and resolver fees are deducted from `escrow.amount`.
+Cancellation must restore both fees with checked addition, clear the dispute
+resolution and fee fields, refund the full primary and basket amounts to the
+buyer, and leave zero stranded contract balance for that escrow.
+
 ---
 
 ### I2: Escrow ID Uniqueness

@@ -17,7 +17,8 @@ use crate::{
     TimelockOperation, TimelockProposal, *,
 };
 use soroban_sdk::{
-    contractimpl, xdr::ToXdr, Address, BytesN, Env, IntoVal, Symbol, TryFromVal, Val, Vec,
+    contractimpl, xdr::ToXdr, Address, BytesN, ContractExecutable, Env, IntoVal, Symbol,
+    TryFromVal, Val, Vec,
 };
 
 pub const ADMIN_TIMELOCK_DELAY_SECONDS: u64 = 24 * 60 * 60;
@@ -1171,6 +1172,9 @@ impl Escrow {
                 .persistent()
                 .get(&DataKey::UpgradeHistory)
                 .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
+            let next_version = u32::try_from(history.len())
+                .unwrap_or(u32::MAX)
+                .saturating_add(1);
             let next_version = history.len().saturating_add(1);
             history.push_back(crate::types::UpgradeRecord {
                 wasm_hash: new_wasm_hash.clone(),
@@ -1179,6 +1183,8 @@ impl Escrow {
                 version: next_version,
             });
             let ext = storage::get_ttl_extension(&env);
+            env.storage().persistent().set(&DataKey::UpgradeHistory, &history);
+            env.storage().persistent().extend_ttl(&DataKey::UpgradeHistory, ext / 2, ext);
             env.storage()
                 .persistent()
                 .set(&DataKey::UpgradeHistory, &history);
@@ -1189,7 +1195,8 @@ impl Escrow {
         };
 
         env.deployer()
-            .update_current_contract_wasm(new_wasm_hash.clone());
+            .update_current_contract(soroban_sdk::ContractExecutable::Wasm(new_wasm_hash.clone()));
+            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash.clone()));
         emit_contract_upgraded(&env, admin, new_wasm_hash);
         let _ = version; // version is embedded in the history record
         Ok(())
@@ -2262,6 +2269,10 @@ impl Escrow {
     ) -> Result<(), ContractError> {
         caller.require_auth();
         require_admin_caller(&env, &caller)?;
+        // Admin recovery path: gated per-action but deliberately NOT by the
+        // global pause, so governance can rotate out a malicious or
+        // unresponsive resolver while user flows stay frozen.
+        ensure_admin_action_not_paused(&env, "sanction_resolver")?;
 
         let mut escrow = load_escrow(&env, escrow_id)?;
 
@@ -2352,7 +2363,9 @@ impl Escrow {
         if caller != admin {
             return Err(ContractError::NotAuthorized);
         }
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
+        env.deployer()
+            .update_current_contract(soroban_sdk::ContractExecutable::Wasm(new_wasm_hash));
+            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
         Ok(())
     }
 

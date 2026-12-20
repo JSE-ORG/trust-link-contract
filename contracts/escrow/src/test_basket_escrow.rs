@@ -15,31 +15,19 @@
 extern crate std;
 
 use crate::malicious_token::{Attack, MaliciousToken, MaliciousTokenClient};
+use crate::test_helpers::{create_mock_token, MockToken};
 use crate::{
     ContractError, Escrow, EscrowClient, EscrowState, Payee, MAX_BASKET_SIZE, MAX_SHIPPING_WINDOW,
 };
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
-    token, Address, Env, IntoVal, Vec,
+    Address, Env, IntoVal, Vec,
 };
 
 const SHIPPING_WINDOW: u64 = 3_600;
 
-struct Tk {
-    address: Address,
-    admin: token::StellarAssetClient<'static>,
-    token: token::TokenClient<'static>,
-}
-
-fn make_token(env: &Env) -> Tk {
-    let issuer = Address::generate(env);
-    let sac = env.register_stellar_asset_contract_v2(issuer);
-    let address = sac.address();
-    Tk {
-        admin: token::StellarAssetClient::new(env, &address),
-        token: token::TokenClient::new(env, &address),
-        address,
-    }
+fn make_token(env: &Env) -> MockToken {
+    create_mock_token(env, &Address::generate(env))
 }
 
 struct Fx {
@@ -1908,6 +1896,32 @@ fn confirm_delivery_collects_protocol_and_platform_fees_on_basket_tokens() {
         &soroban_sdk::String::from_str(&fx.env, "TRACK-1219"),
     );
     client.confirm_delivery(&fx.buyer, &escrow_id, &true);
+
+    for (token, gross) in [(&b, b_amount), (&c, c_amount)] {
+        assert!(crate::test::has_event_with_topics::<
+            crate::BasketTokensSettled,
+            _,
+        >(
+            &fx.env,
+            &fx.contract_id,
+            &["Basket", "Settled"],
+            |event| event.schema_version == crate::EVENT_SCHEMA_VERSION
+                && event.escrow_id == escrow_id
+                && event.token == token.address
+                && event.recipient == fx.seller
+                && event.amount == gross - fee(gross, 100) - fee(gross, 200)
+                && event.timestamp == fx.env.ledger().timestamp(),
+        ));
+    }
+    assert!(!crate::test::has_event_with_topics::<
+        crate::BasketTokensSettled,
+        _,
+    >(
+        &fx.env,
+        &fx.contract_id,
+        &["Basket", "Settled"],
+        |event| event.token == a.address,
+    ));
 
     // Primary token keeps its existing treatment: only the protocol fee is
     // taken (no platform fee is charged on the primary on this path).
