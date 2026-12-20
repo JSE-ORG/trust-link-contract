@@ -1278,9 +1278,6 @@
               },
               {
                 "symbol": "Completed"
-              },
-              {
-                "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4"
               }
             ],
             "data": {
@@ -1291,6 +1288,14 @@
                   },
                   "val": {
                     "i128": "1000"
+                  }
+                },
+                {
+                  "key": {
+                    "symbol": "co_signed_payees"
+                  },
+                  "val": {
+                    "u32": 0
                   }
                 },
                 {
@@ -1346,7 +1351,7 @@
                     "symbol": "schema_version"
                   },
                   "val": {
-                    "u32": 4
+                    "u32": 6
                   }
                 },
                 {
@@ -1355,6 +1360,14 @@
                   },
                   "val": {
                     "u64": "172801"
+                  }
+                },
+                {
+                  "key": {
+                    "symbol": "transition_index"
+                  },
+                  "val": {
+                    "u32": 3
                   }
                 }
               ]

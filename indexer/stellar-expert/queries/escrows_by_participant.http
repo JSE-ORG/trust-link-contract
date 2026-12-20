@@ -3,7 +3,8 @@
 ### Compatible with VS Code REST Client extension and HTTPie.
 ### Replace the variables below with real values before running.
 ###
-### curl equivalents are shown in comments above each request.
+### Filter by participant in the decoded payload. This works for both current
+### and historical events regardless of the number of topics.
 ###
 ### Reference: https://stellar.expert/openapi.html#tag/Contract-Events
 
@@ -18,23 +19,12 @@
 
 ### ─────────────────────────────────────────────────────────────────────────
 ### 1. Escrows where participant is SELLER
-###    topic[0] = Symbol("Escrow"),  topic[1] = Symbol("Created"),
-###    topic[2] = seller address
-###
-### curl:
-###   curl -s "https://api.stellar.expert/explorer/testnet/contract-events
-###     ?contract=$CONTRACT_ID
-###     &topic0=0000000f00000006457363726f77
-###     &topic1=0000000f000000074372656174656400
-###     &topic2=$(stellar xdr encode --type ScVal --input json \
-###               '{"type":"address","value":{"type":"account","account_id":"'$PARTICIPANT'"}}')
-###     &order=asc&limit=100" | jq '.
+###    topic[0] = Symbol("Escrow"),  topic[1] = Symbol("Created")
 ### ─────────────────────────────────────────────────────────────────────────
 GET {{base}}/contract-events
   ?contract={{contract_id}}
   &topic0=0000000f00000006457363726f77
   &topic1=0000000f000000074372656174656400
-  &topic2={{participant_xdr}}
   &order=asc
   &limit={{page_size}}
 Accept: application/json
@@ -43,14 +33,12 @@ Accept: application/json
 
 ### ─────────────────────────────────────────────────────────────────────────
 ### 2. Escrows where participant is BUYER
-###    topic[0] = Symbol("Escrow"),  topic[1] = Symbol("Funded"),
-###    topic[2] = buyer address
+###    topic[0] = Symbol("Escrow"),  topic[1] = Symbol("Funded")
 ### ─────────────────────────────────────────────────────────────────────────
 GET {{base}}/contract-events
   ?contract={{contract_id}}
   &topic0=0000000f00000006457363726f77
-  &topic1=0000000f00000006 46756e646564
-  &topic2={{participant_xdr}}
+  &topic1=0000000f0000000646756e6465640000
   &order=asc
   &limit={{page_size}}
 Accept: application/json
@@ -59,14 +47,12 @@ Accept: application/json
 
 ### ─────────────────────────────────────────────────────────────────────────
 ### 3. Escrows where participant is RESOLVER (Dispute:Resolved)
-###    topic[0] = Symbol("Dispute"),  topic[1] = Symbol("Resolved"),
-###    topic[2] = resolver address
+###    topic[0] = Symbol("Dispute"),  topic[1] = Symbol("Resolved")
 ### ─────────────────────────────────────────────────────────────────────────
 GET {{base}}/contract-events
   ?contract={{contract_id}}
   &topic0=0000000f000000074469737075746500
   &topic1=0000000f000000085265736f6c766564
-  &topic2={{participant_xdr}}
   &order=asc
   &limit={{page_size}}
 Accept: application/json
@@ -80,7 +66,6 @@ GET {{base}}/contract-events
   ?contract={{contract_id}}
   &topic0=0000000f000000074469737075746500
   &topic1=0000000f000000065261697365640000
-  &topic2={{participant_xdr}}
   &order=asc
   &limit={{page_size}}
 Accept: application/json
@@ -130,21 +115,19 @@ Accept: application/json
 ###       throw new Error(`Unsupported schema_version ${payload.schema_version}`)
 ###     }
 ###
+###     const actorField = {
+###       "Escrow:Created": "seller",
+###       "Escrow:Funded": "buyer",
+###       "Dispute:Raised": "buyer",
+###       "Dispute:Resolved": "resolver",
+###     }[`${topics[0]}:${topics[1]}`]
+###     if (!actorField || payload[actorField] !== participant) continue
+###
 ###     console.log({
 ###       event_type:  `${topics[0]}:${topics[1]}`,
-###       participant: topics[2],   // seller / buyer / resolver
+###       participant: payload[actorField],
 ###       escrow_id:   payload.escrow_id,
 ###       state:       payload.new_state,
 ###     })
 ###   }
-### ─────────────────────────────────────────────────────────────────────────
-
-### ─────────────────────────────────────────────────────────────────────────
-### HELPER: generate participant XDR hex with the Stellar CLI
-###
-###   stellar xdr encode --type ScVal --input json \
-###     '{"type":"address","value":{"type":"account","account_id":"G..."}}'
-###
-### Pipe through xxd or hexdump to get the hex string for topic2= above:
-###   stellar xdr encode --type ScVal --input json '...' | base64 -d | xxd -p -c 1000
 ### ─────────────────────────────────────────────────────────────────────────

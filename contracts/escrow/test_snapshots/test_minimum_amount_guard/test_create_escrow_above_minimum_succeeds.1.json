@@ -872,12 +872,6 @@
               },
               {
                 "symbol": "Created"
-              },
-              {
-                "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4"
-              },
-              {
-                "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAITA4"
               }
             ],
             "data": {
@@ -945,7 +939,7 @@
                     "symbol": "schema_version"
                   },
                   "val": {
-                    "u32": 4
+                    "u32": 6
                   }
                 },
                 {
@@ -978,6 +972,14 @@
                   },
                   "val": {
                     "address": "CDS3FDGQ4JA2V3F26Y4BMWWJEC5TT26RJBN7KIQKUMVO2MAOCMDTSZ7A"
+                  }
+                },
+                {
+                  "key": {
+                    "symbol": "transition_index"
+                  },
+                  "val": {
+                    "u32": 0
                   }
                 }
               ]

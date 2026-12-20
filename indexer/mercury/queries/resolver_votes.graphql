@@ -1,6 +1,22 @@
 query AllResolverVotes($contractId: String!) {
   resolver_votes: eventsByContractId(
     contractId: $contractId
+    topic1: "AAAADwAAAAhSZXNvbHZlcg==" # Symbol("Resolver")
+    topic2: "AAAADwAAAAVWb3RlZAAAAA==" # Symbol("Voted")
+    first: 100
+  ) {
+    nodes {
+      ledger
+      txHash
+      data
+    }
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+  }
+  historical_resolver_votes: eventsByContractId(
+    contractId: $contractId
     topic1: "AAAADwAAABZyZXNvbHZlcl92b3RlX3JlY29yZGVk" # Symbol("resolver_vote_recorded")
     first: 100
   ) {

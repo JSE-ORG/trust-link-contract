@@ -355,6 +355,15 @@ pub(crate) fn validate_shipping_window(shipping_window: u64) -> Result<(), Contr
     Ok(())
 }
 
+/// Rejects grace periods above `MAX_GRACE_PERIOD`, which would keep a funded
+/// escrow's pending schedule alive (and its funds locked) for an unbounded time.
+pub(crate) fn validate_grace_period(grace_period: u64) -> Result<(), ContractError> {
+    if grace_period > crate::MAX_GRACE_PERIOD {
+        return Err(ContractError::GracePeriodTooLong);
+    }
+    Ok(())
+}
+
 /// Validates resolver set to ensure no conflicts with seller/buyer, and for a
 /// `Fallback` set that the backup's `dispute_deadline` lies between
 /// `MIN_FALLBACK_DEADLINE_OFFSET` and `MAX_FALLBACK_DEADLINE_OFFSET` past the
@@ -628,7 +637,7 @@ pub(crate) fn get_ttl_extension(env: &Env) -> u32 {
     crate::storage::get_ttl_extension(env)
 }
 
-/// Saves the escrow and records a state-history entry if the state changed.
+/// Saves the escrow and returns the new history index if the state changed.
 /// Callers that already know the pre-mutation state (most do — they hold it
 /// from `load_escrow` before overwriting `escrow.state`) should pass it via
 /// `prev_state` to avoid a redundant persistent read of the same key that
@@ -639,7 +648,7 @@ pub(crate) fn save_escrow(
     id: u64,
     escrow: &EscrowData,
     prev_state: Option<&EscrowState>,
-) {
+) -> Option<u32> {
     let key = DataKey::Escrow(id);
     let ext = get_ttl_extension(env);
     let state_changed = if let Some(prev) = prev_state {
@@ -656,9 +665,7 @@ pub(crate) fn save_escrow(
         .persistent()
         .extend_ttl(&key, ext / TTL_THRESHOLD_DIVISOR, ext);
 
-    if state_changed {
-        append_state_history(env, id, &escrow.state);
-    }
+    state_changed.then(|| append_state_history(env, id, &escrow.state))
 }
 
 /// Decodes a stored escrow, back-filling fee snapshot fields added after the
@@ -717,6 +724,9 @@ pub(crate) fn load_escrow(env: &Env, id: u64) -> Result<EscrowData, ContractErro
 /// a `(EscrowState, u64)` tuple.
 const HISTORY_TIMESTAMP_BITS: u32 = 56;
 const HISTORY_TIMESTAMP_MASK: u64 = (1u64 << HISTORY_TIMESTAMP_BITS) - 1;
+// The history starts with this marker only after pruning begins. Its low
+// bits contain the next transition index, while valid entries use state codes.
+const HISTORY_INDEX_MARKER: u64 = 0xff << HISTORY_TIMESTAMP_BITS;
 
 fn pack_history_entry(state: &EscrowState, timestamp: u64) -> u64 {
     (u64::from(state.to_history_code()) << HISTORY_TIMESTAMP_BITS)
@@ -733,13 +743,16 @@ fn unpack_history_entry(packed: u64) -> (EscrowState, u64) {
 
 fn decode_history(env: &Env, packed: &Vec<u64>) -> Vec<(EscrowState, u64)> {
     let mut result = Vec::new(env);
-    for entry in packed.iter() {
+    for entry in packed
+        .iter()
+        .filter(|entry| entry & HISTORY_INDEX_MARKER != HISTORY_INDEX_MARKER)
+    {
         result.push_back(unpack_history_entry(entry));
     }
     result
 }
 
-pub(crate) fn append_state_history(env: &Env, id: u64, state: &EscrowState) {
+pub(crate) fn append_state_history(env: &Env, id: u64, state: &EscrowState) -> u32 {
     let key = DataKey::EscrowStateHistory(id);
     let ext = get_ttl_extension(env);
     let mut history: Vec<u64> = env
@@ -748,14 +761,29 @@ pub(crate) fn append_state_history(env: &Env, id: u64, state: &EscrowState) {
         .get(&key)
         .unwrap_or_else(|| Vec::new(env));
 
+    let mut transition_index = history.len();
+    if transition_index > MAX_STATE_HISTORY_ENTRIES {
+        let marker = history
+            .pop_front()
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, ContractError::InvalidState));
+        transition_index = u32::try_from(marker & HISTORY_TIMESTAMP_MASK).unwrap_or_else(|_| {
+            soroban_sdk::panic_with_error!(env, ContractError::ArithmeticOverflow)
+        });
+    }
+
     history.push_back(pack_history_entry(state, env.ledger().timestamp()));
-    while history.len() > MAX_STATE_HISTORY_ENTRIES {
+    if history.len() > MAX_STATE_HISTORY_ENTRIES {
         history.pop_front();
+        let next_index = transition_index.checked_add(1).unwrap_or_else(|| {
+            soroban_sdk::panic_with_error!(env, ContractError::ArithmeticOverflow)
+        });
+        history.push_front(HISTORY_INDEX_MARKER | u64::from(next_index));
     }
     env.storage().persistent().set(&key, &history);
     env.storage()
         .persistent()
         .extend_ttl(&key, ext / TTL_THRESHOLD_DIVISOR, ext);
+    transition_index
 }
 
 pub(crate) fn load_state_history(env: &Env, id: u64) -> Vec<(EscrowState, u64)> {
@@ -1159,8 +1187,8 @@ pub(crate) fn payout_basket_tokens(
         if !is_transferable_basket_entry(&entry, primary_token) {
             continue;
         }
-        let (net_amount, fee) = match &fee_context {
-            Some((fee_bps, platform_fee_bps, fee_collector, treasury)) => {
+        let (net_amount, fee) =
+            if let Some((fee_bps, platform_fee_bps, fee_collector, treasury)) = &fee_context {
                 crate::helpers::payout::transfer_basket_with_fees(
                     env,
                     escrow_id,
@@ -1172,12 +1200,10 @@ pub(crate) fn payout_basket_tokens(
                     fee_collector,
                     treasury.as_ref(),
                 )?
-            }
-            None => {
+            } else {
                 crate::helpers::payout::payout(env, &entry.token, recipient, entry.amount);
                 (entry.amount, 0)
-            }
-        };
+            };
         crate::events::emit_basket_token_payout(
             env,
             escrow_id,
@@ -1241,6 +1267,10 @@ pub(crate) fn payout_basket_tokens_split(
 /// paths (`confirm_delivery`, `auto_release`, `co_signed_release`, and a
 /// `Release` dispute resolution); refund paths keep the single-recipient
 /// behaviour.
+// shortcut: no release path calls this yet (they still use
+// payout_basket_tokens); add the call sites when multi-payee basket payouts
+// land. Kept rather than deleted because upstream added it for that migration.
+#[allow(dead_code)]
 pub(crate) fn distribute_basket_tokens(
     env: &Env,
     escrow_id: u64,
@@ -1377,7 +1407,7 @@ pub(crate) fn settle_escrow_to_payees(
     escrow: &mut EscrowData,
     escrow_id: u64,
     fee_bps: u32,
-) -> Result<(EscrowState, Address), ContractError> {
+) -> Result<(EscrowState, Address, u32), ContractError> {
     let first_payee_addr = escrow
         .payees
         .inner
@@ -1388,7 +1418,8 @@ pub(crate) fn settle_escrow_to_payees(
 
     let prev_state = escrow.state.clone();
     escrow.state = EscrowState::Completed;
-    save_escrow(env, escrow_id, escrow, Some(&prev_state));
+    let transition_index = save_escrow(env, escrow_id, escrow, Some(&prev_state))
+        .ok_or(ContractError::InvalidStateTransition)?;
     record_escrow_completed(env, escrow_id)?;
     // A delivery proposal can only exist while the escrow is Shipped, so every
     // completion transition must drop it or the entry is orphaned in storage.
@@ -1418,7 +1449,7 @@ pub(crate) fn settle_escrow_to_payees(
     )?;
     payout_basket_tokens(env, escrow_id, &first_payee_addr, Some(fee_bps))?;
 
-    Ok((prev_state, first_payee_addr))
+    Ok((prev_state, first_payee_addr, transition_index))
 }
 
 /// Check if an escrow has an active `PendingExpiry` scheduled (Issue #811).
@@ -1430,7 +1461,16 @@ pub(crate) fn settle_escrow_to_payees(
 /// this check will incorrectly reject valid operations on funded escrows.
 pub(crate) fn ensure_not_expired(env: &Env, escrow_id: u64) -> Result<(), ContractError> {
     let escrow = load_escrow(env, escrow_id)?;
+    ensure_loaded_not_expired(env, escrow_id, &escrow)
+}
 
+/// [`ensure_not_expired`] for a caller that already holds the loaded escrow,
+/// avoiding a second `load_escrow` storage read.
+fn ensure_loaded_not_expired(
+    env: &Env,
+    escrow_id: u64,
+    escrow: &EscrowData,
+) -> Result<(), ContractError> {
     // Check custom expiration stored in Escrow
     if let Some(expires_at) = escrow.expires_at {
         if env.ledger().timestamp() >= expires_at {
@@ -1438,7 +1478,15 @@ pub(crate) fn ensure_not_expired(env: &Env, escrow_id: u64) -> Result<(), Contra
         }
     }
 
-    // Also check the automatic pending timeout (for unfunded escrows)
+    ensure_pending_expiry_not_elapsed(env, escrow_id)
+}
+
+/// Check a persisted expiry schedule, including legacy records where the
+/// schedule remains after funding.
+pub(crate) fn ensure_pending_expiry_not_elapsed(
+    env: &Env,
+    escrow_id: u64,
+) -> Result<(), ContractError> {
     if let Some(schedule) = env
         .storage()
         .persistent()
@@ -1481,7 +1529,20 @@ pub(crate) fn save_pending_expiry(env: &Env, escrow_id: u64, expires_at: u64, gr
 /// (via [`ensure_not_expired`]), and the blanket `PENDING_EXPIRY_WINDOW` after creation.
 /// Shared by `fund_escrow` and `fund_basket_escrow` (Issues #1096, #1169, #1170).
 pub(crate) fn ensure_funding_not_expired(env: &Env, escrow_id: u64) -> Result<(), ContractError> {
-    ensure_not_expired(env, escrow_id)?;
+    let escrow = load_escrow(env, escrow_id)?;
+    ensure_escrow_funding_not_expired(env, escrow_id, &escrow)
+}
+
+/// [`ensure_funding_not_expired`] for a caller that already loaded the escrow
+/// (e.g. `fund_basket_escrow`), so the guard performs no extra `load_escrow`.
+/// Performs the complete check (custom `expires_at`, `PendingExpiry` schedule
+/// and blanket `PENDING_EXPIRY_WINDOW`) exactly once.
+pub(crate) fn ensure_escrow_funding_not_expired(
+    env: &Env,
+    escrow_id: u64,
+    escrow: &EscrowData,
+) -> Result<(), ContractError> {
+    ensure_loaded_not_expired(env, escrow_id, escrow)?;
 
     let now = env.ledger().timestamp();
     let created_at = escrow_created_at(env, escrow_id);
@@ -1692,9 +1753,7 @@ pub(crate) fn create_escrow_internal(
 
     validate_shipping_window(shipping_window)?;
 
-    if grace_period > crate::MAX_GRACE_PERIOD {
-        return Err(ContractError::GracePeriodTooLong);
-    }
+    validate_grace_period(grace_period)?;
 
     let vendor = payees
         .inner
@@ -1788,7 +1847,8 @@ pub(crate) fn create_escrow_internal(
         grace_period,
     };
 
-    save_escrow(env, escrow_id, &escrow, None);
+    let transition_index =
+        save_escrow(env, escrow_id, &escrow, None).ok_or(ContractError::InvalidStateTransition)?;
 
     let first_payee_addr = payees
         .inner
@@ -1802,6 +1862,7 @@ pub(crate) fn create_escrow_internal(
     emit_escrow_created(
         env,
         escrow_id,
+        transition_index,
         first_payee_addr,
         resolver,
         escrow.token.clone(),
@@ -1918,7 +1979,8 @@ pub(crate) fn execute_resolution_transition(
     updated_escrow.state = EscrowState::PendingFinalization;
 
     // ── EFFECTS (state mutations) ──
-    save_escrow(env, escrow_id, &updated_escrow, Some(&prev_state));
+    let transition_index = save_escrow(env, escrow_id, &updated_escrow, Some(&prev_state))
+        .ok_or(ContractError::InvalidStateTransition)?;
     save_dispute(env, escrow_id, &dispute_data);
     save_resolver_votes(env, escrow_id, &votes);
 
@@ -1927,6 +1989,7 @@ pub(crate) fn execute_resolution_transition(
     emit_dispute_pending_finalization(
         env,
         escrow_id,
+        transition_index,
         caller,
         final_resolution,
         updated_escrow.amount,

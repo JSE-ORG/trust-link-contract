@@ -1,5 +1,11 @@
 #![no_std]
 #![allow(clippy::too_many_arguments)]
+#![allow(dead_code)]
+#![allow(
+    clippy::doc_markdown,
+    clippy::single_match_else,
+    clippy::useless_conversion
+)]
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
@@ -10,6 +16,7 @@ use crate::internal::{
 };
 use soroban_sdk::{contract, contracttype, Address, Env, Symbol, Val, Vec};
 
+pub mod auth_guard;
 pub mod errors;
 pub mod events;
 pub mod helpers;
@@ -17,7 +24,6 @@ pub mod storage;
 pub mod types;
 
 mod admin;
-mod dispute_state_machine;
 mod disputes;
 pub use crate::disputes::DISPUTE_REASONS;
 mod instructions;
@@ -27,9 +33,10 @@ pub use crate::errors::ContractError;
 pub use crate::events::*;
 pub use crate::types::{
     BoundedBasket, ContractConfig, ContractStats, DataKey, DisputeData, DisputeStatus,
-    Escrow as EscrowData, EscrowInput, EscrowState, ExpirySchedule, FeeConfig, GlobalConfig, Payee,
-    PublicContractConfig, ResolutionType, ResolverSet, ResolverVote, TimelockOperation,
-    TimelockProposal, TokenBalanceInfo, TokenEntry, BASKET_CAPACITY,
+    Escrow as EscrowData, EscrowInput, EscrowState, EvidenceEntry, ExpirySchedule,
+    FallbackResolver, FeeConfig, GlobalConfig, MultiResolver, Payee, PublicContractConfig,
+    ResolutionType, ResolverSet, ResolverVote, TimelockOperation, TimelockProposal,
+    TokenBalanceInfo, TokenEntry, UpgradeRecord, BASKET_CAPACITY,
 };
 
 /// A single call descriptor used by the `multicall` batching function.
@@ -82,8 +89,8 @@ pub const CONTRACT_VERSION: u32 = 1;
 /// The on-chain storage schema version this build expects.
 ///
 /// Bump this whenever the layout of a stored type changes, and extend
-/// [`Escrow::migrate`] with the corresponding step. Contracts deployed before
-/// versioning existed report `0`; see `docs/UPGRADES.md`.
+/// [`Escrow::migrate`] with the corresponding step. Initialized contracts
+/// deployed before versioning existed report version 1; see `docs/UPGRADES.md`.
 pub const STORAGE_VERSION: u32 = 2;
 
 /// Maximum platform fee in basis points (200 = 2%).
