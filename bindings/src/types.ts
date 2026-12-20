@@ -632,6 +632,19 @@ export interface ResolverVoteRecorded {
   voted_at: bigint;
 }
 
+/**
+ * Emitted alongside `resolver_vote_recorded` only when the voter supplied a
+ * reason or memo. Topic: "resolver_rationale"
+ */
+export interface ResolverVoteRationale {
+  schema_version: number;
+  escrow_id: bigint;
+  resolver: AddressLike;
+  resolution: ResolutionType;
+  reason: ContractSymbol | null;
+  memo: Uint8Array | null;
+}
+
 /** Emitted by `migrate_storage`. Topic: "storage_migrated" */
 export interface StorageMigrated {
   schema_version: number;
@@ -738,6 +751,7 @@ export type ContractEventPayload =
   | { topic: "dispute_pending_finalization"; data: DisputePendingFinalization }
   | { topic: "dispute_appealed"; data: DisputeAppealed }
   | { topic: "resolver_vote_recorded"; data: ResolverVoteRecorded }
+  | { topic: "resolver_rationale"; data: ResolverVoteRationale }
   | { topic: "storage_migrated"; data: StorageMigrated }
   | { topic: "ttl_extension_updated"; data: TtlExtensionUpdated }
   | { topic: "amount_limits_updated"; data: AmountLimitsUpdated }

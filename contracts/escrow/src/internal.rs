@@ -4,7 +4,7 @@
 
 use crate::types::BoundedPayees;
 use crate::*;
-use soroban_sdk::{token, Address, Env, String, Symbol, Vec};
+use soroban_sdk::{token, Address, Bytes, Env, String, Symbol, Vec};
 
 /// Maps an escrow's terminal state to the most specific rejection error, or
 /// returns `fallback` for states that have no dedicated code.
@@ -23,12 +23,44 @@ pub(crate) fn terminal_state_error(state: &EscrowState, fallback: ContractError)
     }
 }
 
+/// Decodes one stored vote, back-filling `reason`/`memo` (added in issue
+/// #1413) for entries serialized before they existed. Mirrors
+/// [`decode_dispute`]: a `#[contracttype]` struct is stored as a map keyed
+/// by field name and fails to decode when a key is missing.
+fn decode_vote(env: &Env, mut raw: soroban_sdk::Map<Symbol, soroban_sdk::Val>) -> ResolverVote {
+    use soroban_sdk::{IntoVal, TryFromVal};
+
+    let reason_key = Symbol::new(env, "reason");
+    if !raw.contains_key(reason_key.clone()) {
+        let none: Option<Symbol> = None;
+        raw.set(reason_key, none.into_val(env));
+    }
+    let memo_key = Symbol::new(env, "memo");
+    if !raw.contains_key(memo_key.clone()) {
+        let none: Option<Bytes> = None;
+        raw.set(memo_key, none.into_val(env));
+    }
+    let val: soroban_sdk::Val = raw.into_val(env);
+    ResolverVote::try_from_val(env, &val)
+        .unwrap_or_else(|_| soroban_sdk::panic_with_error!(env, ContractError::DisputeNotFound))
+}
+
 pub(crate) fn load_resolver_votes(env: &Env, escrow_id: u64) -> Vec<ResolverVote> {
     use crate::DataKey;
-    env.storage()
+    use soroban_sdk::Map;
+
+    // Read as raw field maps so entries serialized before `reason`/`memo`
+    // existed still decode (see `decode_vote`).
+    let raw: Vec<Map<Symbol, soroban_sdk::Val>> = env
+        .storage()
         .persistent()
         .get(&DataKey::ResolverVotes(escrow_id))
-        .unwrap_or(Vec::new(env))
+        .unwrap_or(Vec::new(env));
+    let mut votes = Vec::new(env);
+    for entry in raw.iter() {
+        votes.push_back(decode_vote(env, entry));
+    }
+    votes
 }
 
 /// Save resolver votes to storage
@@ -46,12 +78,16 @@ pub(crate) fn save_resolver_votes(env: &Env, escrow_id: u64, votes: &Vec<Resolve
     );
 }
 
-/// Add or update a vote from a resolver
+/// Add or update a vote from a resolver, persisting the voter's optional
+/// `reason`/`memo` rationale (issue #1413) so it survives below-quorum
+/// rounds and remains visible via `get_resolver_votes`.
 pub(crate) fn add_or_update_vote(
     env: &Env,
     escrow_id: u64,
     resolver: &Address,
     resolution: ResolutionType,
+    reason: Option<Symbol>,
+    memo: Option<Bytes>,
 ) -> Vec<ResolverVote> {
     let mut votes = load_resolver_votes(env, escrow_id);
     let current_time = env.ledger().timestamp();
@@ -65,6 +101,8 @@ pub(crate) fn add_or_update_vote(
                 let mut updated = vote.clone();
                 updated.resolution = resolution.clone();
                 updated.voted_at = current_time;
+                updated.reason.clone_from(&reason);
+                updated.memo.clone_from(&memo);
                 votes.set(i, updated);
                 found = true;
                 break;
@@ -78,10 +116,38 @@ pub(crate) fn add_or_update_vote(
             resolver: resolver.clone(),
             resolution,
             voted_at: current_time,
+            reason,
+            memo,
         });
     }
 
     votes
+}
+
+/// Picks the rationale persisted for a quorum-completing resolution
+/// (issue #1413): the deciding vote's own `reason`/`memo` when it supplied
+/// any, otherwise the earliest recorded vote for the same resolution that
+/// carries a rationale — so pre-quorum voters' reasons are not lost when
+/// the quorum-completing call used the plain `vote()` entry point.
+pub(crate) fn quorum_rationale(
+    env: &Env,
+    votes: &Vec<ResolverVote>,
+    final_resolution: &ResolutionType,
+    reason: Option<Symbol>,
+    memo: Bytes,
+) -> (Option<Symbol>, Bytes) {
+    if reason.is_some() || !memo.is_empty() {
+        return (reason, memo);
+    }
+    for vote in votes.iter() {
+        if &vote.resolution == final_resolution && (vote.reason.is_some() || vote.memo.is_some()) {
+            return (
+                vote.reason.clone(),
+                vote.memo.clone().unwrap_or_else(|| Bytes::new(env)),
+            );
+        }
+    }
+    (None, Bytes::new(env))
 }
 
 /// Tally votes and determine if resolution should be executed.
@@ -1694,12 +1760,12 @@ pub(crate) fn validate_appeal_fee_bps(fee_bps: u32) -> Result<(), ContractError>
     Ok(())
 }
 
-/// Computes the out-of-pocket appeal fee for the *next* appeal round of an
-/// escrow awaiting finalization: round `n = appeal_count + 1` (1-based)
-/// charges `n * appeal_fee_bps`, capped at `BASIS_POINTS` (issue #1205),
-/// applied to the original funded principal — `escrow_amount` plus the
-/// provisional arbitration and resolver fees recorded on the dispute
-/// (issue #1202).
+/// Computes the out-of-pocket appeal fee for appeal round `appeal_round`
+/// (1-based — the caller computes it once as `appeal_count + 1`, issue
+/// #1415): round `n` charges `n * appeal_fee_bps`, capped at
+/// `BASIS_POINTS` (issue #1205), applied to the original funded principal —
+/// `escrow_amount` plus the provisional arbitration and resolver fees
+/// recorded on the dispute (issue #1202).
 ///
 /// Returns `(fee, fee_basis, escalated_bps)`. When the appeal fee is disabled
 /// (`appeal_fee_bps == 0`) the basis reconstruction is skipped and the result
@@ -1711,11 +1777,8 @@ pub(crate) fn compute_appeal_fee(
     escrow_amount: i128,
     arbitration_fee: i128,
     resolver_fee: i128,
-    appeal_count: u32,
+    appeal_round: u32,
 ) -> Result<(i128, i128, u32), ContractError> {
-    let appeal_round = appeal_count
-        .checked_add(1)
-        .ok_or(ContractError::MaxAppealsReached)?;
     let multiplier = appeal_round.min(crate::MAX_APPEAL_FEE_MULTIPLIER);
     let appeal_fee_bps = read_appeal_fee_bps(env)
         .checked_mul(multiplier)

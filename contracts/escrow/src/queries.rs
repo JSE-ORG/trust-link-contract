@@ -123,12 +123,18 @@ impl Escrow {
         if dispute.appeal_count >= crate::read_max_appeals(&env) {
             return Err(ContractError::MaxAppealsReached);
         }
+        // Same single computation of the upcoming round as `appeal_dispute`
+        // (issue #1415): `appeal_count + 1`, 1-based.
+        let next_round = dispute
+            .appeal_count
+            .checked_add(1)
+            .ok_or(ContractError::MaxAppealsReached)?;
         let (fee, _, _) = compute_appeal_fee(
             &env,
             escrow.amount,
             dispute.arbitration_fee,
             dispute.resolver_fee,
-            dispute.appeal_count,
+            next_round,
         )?;
         Ok(fee)
     }

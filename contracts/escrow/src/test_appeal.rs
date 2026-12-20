@@ -240,11 +240,21 @@ fn appeal_fails_after_appeal_window_expires() {
 
     // Exactly at the deadline the appeal window is considered closed
     // (`now >= appeal_deadline`), mirroring `finalize_dispute`'s
-    // complementary `now < appeal_deadline` boundary.
+    // complementary `now < appeal_deadline` boundary. Issue #1415: the error
+    // is `AppealWindowClosed` (84), not `DisputeWindowStillOpen` (24).
     setup.env.ledger().set_timestamp(appeal_deadline);
 
     let res = client.try_appeal_dispute(&setup.buyer, &setup.escrow_id);
-    assert_eq!(res, Err(Ok(ContractError::DisputeWindowStillOpen)));
+    assert_eq!(res, Err(Ok(ContractError::AppealWindowClosed)));
+    assert_eq!(
+        client.get_escrow(&setup.escrow_id).state,
+        EscrowState::PendingFinalization,
+    );
+
+    // One second past the deadline the same dedicated error is returned.
+    setup.env.ledger().set_timestamp(appeal_deadline + 1);
+    let res = client.try_appeal_dispute(&setup.buyer, &setup.escrow_id);
+    assert_eq!(res, Err(Ok(ContractError::AppealWindowClosed)));
     assert_eq!(
         client.get_escrow(&setup.escrow_id).state,
         EscrowState::PendingFinalization,

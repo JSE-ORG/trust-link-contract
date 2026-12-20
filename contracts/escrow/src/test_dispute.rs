@@ -851,6 +851,44 @@ fn evidence_log_is_capped() {
     );
 }
 
+/// Issue #1412: `submit_dispute_evidence` applies the same evidence rules as
+/// `raise_dispute` — an all-zero hash reverts with `InvalidEvidenceHash`
+/// without consuming an evidence-log slot, and a blank description reverts
+/// with `InvalidAmount`.
+#[test]
+fn zero_hash_evidence_submission_reverts_without_consuming_slot() {
+    let fx = disputed_fixture();
+
+    let result = fx.client.try_submit_dispute_evidence(
+        &fx.seller,
+        &fx.id,
+        &BytesN::from_array(&fx.env, &[0u8; 32]),
+        &soroban_sdk::Bytes::from_slice(&fx.env, b"blank digest"),
+    );
+    assert_eq!(result, Err(Ok(crate::ContractError::InvalidEvidenceHash)));
+    assert_eq!(fx.client.get_dispute_evidence_count(&fx.id), 0);
+    assert!(fx.client.get_dispute_evidence(&fx.id).is_empty());
+
+    // A whitespace-only description is likewise rejected before append.
+    let result = fx.client.try_submit_dispute_evidence(
+        &fx.seller,
+        &fx.id,
+        &BytesN::from_array(&fx.env, &[0x05; 32]),
+        &soroban_sdk::Bytes::from_slice(&fx.env, b"   \t\n  "),
+    );
+    assert_eq!(result, Err(Ok(crate::ContractError::InvalidAmount)));
+    assert_eq!(fx.client.get_dispute_evidence_count(&fx.id), 0);
+
+    // A valid submission still succeeds and takes the first slot.
+    fx.client.submit_dispute_evidence(
+        &fx.seller,
+        &fx.id,
+        &BytesN::from_array(&fx.env, &[0x06; 32]),
+        &soroban_sdk::Bytes::from_slice(&fx.env, b"real evidence"),
+    );
+    assert_eq!(fx.client.get_dispute_evidence_count(&fx.id), 1);
+}
+
 /// Issue #1206: an all-zero evidence hash is rejected; non-zero digests pass.
 #[test]
 fn test_raise_dispute_rejects_all_zero_evidence_hash() {

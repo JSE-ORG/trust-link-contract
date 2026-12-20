@@ -21,11 +21,7 @@ const AMOUNT: i128 = 1_000;
 struct Setup {
     env: Env,
     contract_id: Address,
-    admin: Address,
-    seller: Address,
-    buyer: Address,
     resolvers: Vec<Address>,
-    token: Address,
     escrow_id: u64,
 }
 
@@ -97,11 +93,7 @@ fn setup_disputed(threshold: u32, resolver_count: u32) -> Setup {
     Setup {
         env,
         contract_id,
-        admin,
-        seller,
-        buyer,
         resolvers,
-        token,
         escrow_id,
     }
 }
