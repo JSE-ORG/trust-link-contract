@@ -8,7 +8,7 @@ use crate::{
 };
 use soroban_sdk::{
     symbol_short,
-    testutils::{Address as _, Events as _, Ledger as _},
+    testutils::{Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke},
     token, Address, BytesN, Env, IntoVal, String as SorobanString, Symbol, TryFromVal, Val, Vec,
 };
 
@@ -358,10 +358,11 @@ fn drive_to_dispute(fx: &Fx) {
     );
 }
 
-/// Issue #: the admin must be able to rotate the resolver while a dispute is
-/// active (i.e. before it is resolved). State remains `Disputed`.
+/// Issue #1411: `rotate_resolver` is forbidden while a dispute is active —
+/// for the admin too. Mid-dispute replacement goes through the dedicated
+/// `sanction_resolver` emergency path instead.
 #[test]
-fn admin_can_rotate_resolver_during_active_dispute() {
+fn rotate_resolver_rejected_during_active_dispute() {
     let fx = setup();
     drive_to_dispute(&fx);
     assert_eq!(
@@ -370,13 +371,35 @@ fn admin_can_rotate_resolver_during_active_dispute() {
     );
 
     let new_resolver = Address::generate(&fx.env);
-    fx.client
-        .rotate_resolver(&fx.admin, &fx.escrow_id, &new_resolver);
+    let result = fx
+        .client
+        .try_rotate_resolver(&fx.admin, &fx.escrow_id, &new_resolver);
+    assert_eq!(result, Err(Ok(ContractError::InvalidState)));
 
-    let escrow = fx.client.get_escrow(&fx.escrow_id);
-    assert_eq!(escrow.resolvers, ResolverSet::Single(new_resolver));
-    // Rotation does not change the lifecycle state.
-    assert_eq!(escrow.state, EscrowState::Disputed);
+    // The payee path is rejected identically.
+    let result = fx
+        .client
+        .try_rotate_resolver(&fx.seller, &fx.escrow_id, &new_resolver);
+    assert_eq!(result, Err(Ok(ContractError::InvalidState)));
+
+    // Resolver is unchanged and the dispute can still be resolved normally.
+    assert_eq!(
+        fx.client.get_escrow(&fx.escrow_id).resolvers,
+        ResolverSet::Single(fx.resolver.clone())
+    );
+    fx.client
+        .resolve_dispute(&fx.resolver, &fx.escrow_id, &ResolutionType::Release);
+    assert_eq!(
+        fx.client.get_escrow(&fx.escrow_id).state,
+        EscrowState::PendingFinalization
+    );
+
+    // PendingFinalization is likewise off-limits until finalization.
+    let another = Address::generate(&fx.env);
+    let result = fx
+        .client
+        .try_rotate_resolver(&fx.admin, &fx.escrow_id, &another);
+    assert_eq!(result, Err(Ok(ContractError::InvalidState)));
 }
 
 /// Acceptance: rotation is only allowed before resolution. Once the dispute is
@@ -413,11 +436,16 @@ fn rotation_rejected_after_dispute_resolved() {
 }
 
 /// Acceptance: a `resolver_rotated` event is emitted carrying the old and new
-/// resolver addresses.
+/// resolver addresses. Rotation happens while the escrow is `Funded` — the
+/// admin path needs no buyer/seller co-signature (issue #1411).
 #[test]
 fn rotation_emits_resolver_rotated_event() {
     let fx = setup();
-    drive_to_dispute(&fx);
+    fx.client.fund_escrow(&fx.escrow_id, &fx.buyer);
+    assert_eq!(
+        fx.client.get_escrow(&fx.escrow_id).state,
+        EscrowState::Funded
+    );
 
     let new_resolver = Address::generate(&fx.env);
     fx.client
@@ -584,4 +612,128 @@ fn sanction_resolver_rejects_refunded_escrow() {
         .client
         .try_sanction_resolver(&fx.admin, &fx.escrow_id, &replacement);
     assert_eq!(result, Err(Ok(ContractError::EscrowAlreadyRefunded)));
+}
+
+// ── Issue #1411: state gating, co-signatures, and registry checks ────────────
+
+/// In `Funded`/`Shipped` a payee-initiated rotation must be co-signed by the
+/// primary seller *and* the buyer (issue #1411).
+#[test]
+fn funded_rotation_requires_seller_and_buyer_cosign() {
+    let fx = setup();
+    fx.client.fund_escrow(&fx.escrow_id, &fx.buyer);
+    assert_eq!(
+        fx.client.get_escrow(&fx.escrow_id).state,
+        EscrowState::Funded
+    );
+
+    let new_resolver = Address::generate(&fx.env);
+    let contract_id = fx.client.address.clone();
+    let args: Vec<Val> = (fx.seller.clone(), fx.escrow_id, new_resolver.clone()).into_val(&fx.env);
+
+    // Seller signature alone is not enough — the buyer must co-sign.
+    let seller_invoke = MockAuthInvoke {
+        contract: &contract_id,
+        fn_name: "rotate_resolver",
+        args: args.clone(),
+        sub_invokes: &[],
+    };
+    fx.env.mock_auths(&[MockAuth {
+        address: &fx.seller,
+        invoke: &seller_invoke,
+    }]);
+    assert!(fx
+        .client
+        .try_rotate_resolver(&fx.seller, &fx.escrow_id, &new_resolver)
+        .is_err());
+    assert_eq!(
+        fx.client.get_escrow(&fx.escrow_id).resolvers,
+        ResolverSet::Single(fx.resolver.clone())
+    );
+
+    // Seller + buyer co-signatures succeed.
+    let seller_invoke = MockAuthInvoke {
+        contract: &contract_id,
+        fn_name: "rotate_resolver",
+        args: args.clone(),
+        sub_invokes: &[],
+    };
+    let buyer_invoke = MockAuthInvoke {
+        contract: &contract_id,
+        fn_name: "rotate_resolver",
+        args,
+        sub_invokes: &[],
+    };
+    fx.env.mock_auths(&[
+        MockAuth {
+            address: &fx.seller,
+            invoke: &seller_invoke,
+        },
+        MockAuth {
+            address: &fx.buyer,
+            invoke: &buyer_invoke,
+        },
+    ]);
+    let res = fx
+        .client
+        .try_rotate_resolver(&fx.seller, &fx.escrow_id, &new_resolver);
+    assert!(res.is_ok(), "rotate failed: {res:?}");
+    assert_eq!(
+        fx.client.get_escrow(&fx.escrow_id).resolvers,
+        ResolverSet::Single(new_resolver)
+    );
+}
+
+/// In `Pending` a payee rotates alone — no buyer co-signature is required
+/// (the escrow has no buyer yet and no funds are custodied).
+#[test]
+fn pending_rotation_needs_no_buyer_cosign() {
+    let fx = setup(); // escrow is Pending, buyer is None
+    let new_resolver = Address::generate(&fx.env);
+    let contract_id = fx.client.address.clone();
+    let seller_invoke = MockAuthInvoke {
+        contract: &contract_id,
+        fn_name: "rotate_resolver",
+        args: (fx.seller.clone(), fx.escrow_id, new_resolver.clone()).into_val(&fx.env),
+        sub_invokes: &[],
+    };
+    // Only the seller signs.
+    fx.env.mock_auths(&[MockAuth {
+        address: &fx.seller,
+        invoke: &seller_invoke,
+    }]);
+    fx.client
+        .rotate_resolver(&fx.seller, &fx.escrow_id, &new_resolver);
+    assert_eq!(
+        fx.client.get_escrow(&fx.escrow_id).resolvers,
+        ResolverSet::Single(new_resolver)
+    );
+}
+
+/// With strict resolver mode enabled, rotation to an unapproved address
+/// reverts with `UnauthorizedResolver`; an approved address succeeds
+/// (issue #1411).
+#[test]
+fn strict_mode_rejects_unapproved_rotation_target() {
+    let fx = setup();
+    fx.client.set_resolver_strict(&fx.admin, &true);
+
+    let unapproved = Address::generate(&fx.env);
+    let result = fx
+        .client
+        .try_rotate_resolver(&fx.seller, &fx.escrow_id, &unapproved);
+    assert_eq!(result, Err(Ok(ContractError::UnauthorizedResolver)));
+    assert_eq!(
+        fx.client.get_escrow(&fx.escrow_id).resolvers,
+        ResolverSet::Single(fx.resolver.clone())
+    );
+
+    let approved = Address::generate(&fx.env);
+    fx.client.add_approved_resolver(&fx.admin, &approved);
+    fx.client
+        .rotate_resolver(&fx.seller, &fx.escrow_id, &approved);
+    assert_eq!(
+        fx.client.get_escrow(&fx.escrow_id).resolvers,
+        ResolverSet::Single(approved)
+    );
 }

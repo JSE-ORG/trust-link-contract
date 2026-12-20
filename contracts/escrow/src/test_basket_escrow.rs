@@ -1737,14 +1737,13 @@ fn create_basket_escrow_accepts_any_token_when_allowlist_disabled() {
 
 // Issue #1219 - protocol/platform fees on secondary basket tokens
 
-/// Writes a treasury directly into the global config. The public
-/// `set_treasury`/`accept_treasury` flow cannot install the *first* treasury
-/// (`validate_treasury_change` requires an existing one), so tests seed it via
-/// the internal writer.
+/// Installs a treasury through the public propose/accept flow. Since issue
+/// #1424 the first treasury can be bootstrapped this way, so tests use the
+/// real entry points instead of the internal writer.
 fn set_treasury(fx: &Fx, treasury: &Address) {
-    fx.env.as_contract(&fx.contract_id, || {
-        crate::internal::write_treasury(&fx.env, treasury);
-    });
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    client.set_treasury(treasury);
+    client.accept_treasury(treasury);
 }
 
 fn fee(amount: i128, bps: i128) -> i128 {

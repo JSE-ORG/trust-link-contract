@@ -208,4 +208,12 @@ pub enum ContractError {
     /// Returned by `submit_dispute_evidence` when the escrow's evidence log
     /// already holds `MAX_EVIDENCE_ENTRIES` entries.
     EvidenceLimitReached = 81,
+    /// Returned when a value exists under `DataKey::Escrow` or
+    /// `DataKey::Dispute` but cannot be deserialized into its expected
+    /// storage shape — i.e. the payload is present but corrupt or written by
+    /// an incompatible layout. Distinct from `EscrowNotFound`/`DisputeNotFound`,
+    /// which are reserved for keys that do not exist at all, so monitoring
+    /// and indexers do not mistake schema corruption for a missing record
+    /// (issue #1410).
+    StorageDecodeError = 84,
 }

@@ -441,9 +441,10 @@ settled twice. ∎
 | `confirm_delivery` | `A` | `floor(A*f/10_000)`, `f` = snapshotted `escrow.fee_bps` | `0` on the primary; secondary basket tokens pay `floor(M_j*q/10_000)` | none | `net = A - P` split across all payees | `Σ p_i + P = A`; for each secondary entry `net_j + P_j + F_j = M_j` |
 | `auto_release` | `A` | `floor(A*f/10_000)`, `f` = live global `protocol_fee_bps` | same as `confirm_delivery` | none | same as `confirm_delivery` | `Σ p_i + P = A`; secondary entries as above |
 | `co_signed_release` | `A` | `floor(A*f/10_000)`, live global rate | `0` on the primary; secondary basket tokens pay protocol + platform | none | entire `net` to the primary payee | `net + P = A`; secondary entries as above |
-| `finalize_dispute` (Release / Refund) | `B = A` | `floor(B*f/10_000)` | `floor(B*q/10_000)` when a treasury exists | `a` to fee collector, `r` split among `k` winning resolvers | `payout = A' - P - F` to the payee (Release) or buyer (Refund) | `payout + P + F + a + r = A` |
+| `finalize_dispute` (Release) | `B = A` | `floor(B*f/10_000)` | `floor(B*q/10_000)` when a treasury exists | `a` to fee collector, `r` split among `k` winning resolvers | `payout = A' - P - F` to the payee | `payout + P + F + a + r = A` |
+| `finalize_dispute` (Refund) | `B = A` | `0` — buyer refunds are settlement-fee-free (#1409) | `0` | `a` to fee collector, `r` split among `k` winning resolvers | `payout = A'` to the buyer; secondary basket entries gross | `payout + a + r = A` |
 | `finalize_dispute` (`Split(s)`) | `B = A` | same | same | same | `payee_net = floor(payout*s/10_000)`, `buyer_net = payout - payee_net` | `payee_net + buyer_net + P + F + a + r = A` |
-| `claim_dispute_timeout` | `A` | `floor(A*f/10_000)` | `floor(A*q/10_000)` only when a treasury exists | none (`a = r = 0`) | `payout = A - P - F` to buyer; secondary basket tokens gross | `payout + P + F = A` |
+| `claim_dispute_timeout` | `A` | `0` — buyer refunds are settlement-fee-free (#1409) | `0` | none (`a = r = 0`) | full `A` to buyer; secondary basket tokens gross | `refund = A` |
 | `cancel_escrow` (Funded), `mutual_cancel`, `emergency_drain`, `reclaim_expired` | `A` | `0` | `0` | none | full `A` to buyer; all secondary basket entries gross | `refund + Σ M_j = A + Σ M_j` |
 | `cancel_pending_finalization` | `A'` | `0` | `0` | none | `A'` to buyer; secondary basket entries gross | `refund + (a + r) + Σ M_j = A + Σ M_j`; see known exception |
 
@@ -559,10 +560,13 @@ No fee is booked, so `refund + Σ M_j = A + Σ M_j` and `AccruedFees_t` is
 untouched. `emergency_drain` additionally requires the global pause and rejects
 `PendingFinalization`, so it cannot race a resolver ruling.
 
-`claim_dispute_timeout` settles without arbitration or resolver fees (`a = r = 0`):
-`P = floor(A*f/10_000)`, `F = floor(A*q/10_000)` when a treasury exists, and
-`payout = A - P - F`; secondary basket entries are refunded gross. Thus
-`payout + P + F = A`. ∎
+`claim_dispute_timeout` settles without arbitration, resolver, or settlement
+fees (`a = r = P = F = 0`, issue #1409): the buyer receives the full
+`escrow.amount` and every secondary basket entry is refunded gross. Thus
+`refund + Σ M_j = A + Σ M_j`. The same exemption applies to the `Refund`
+branch of `finalize_dispute`, which returns `A' = A - a - r` (the
+arbitration/resolver fees still settle to their beneficiaries) with no
+protocol or platform fee. ∎
 
 ### Basket-escrow invariants
 
@@ -571,7 +575,7 @@ untouched. `emergency_drain` additionally requires the global pause and rejects
 | B1 | `BasketTokens(escrow_id)` contains the primary token exactly once and every secondary token at most once | `build_basket_entries` + duplicate scan in `create_basket_escrow*`; `fund_basket_escrow` repeats the same scan |
 | B2 | Primary custody is tracked only by `escrow.amount`; basket entries are additional | `is_transferable_basket_entry` skips `entry.token == escrow.token` on both the funding and payout legs |
 | B3 | A release charges protocol (and platform) fees on each secondary entry; the primary follows the primary-token rule | `payout_basket_tokens(Some(f))`, `transfer_basket_with_fees`, `payout_basket_tokens_split` |
-| B4 | A refund returns every secondary entry gross and the primary `escrow.amount` in full | `payout_basket_tokens(None)` on `cancel_escrow`, `mutual_cancel`, `emergency_drain`, `reclaim_expired`, `claim_dispute_timeout`, `cancel_pending_finalization` |
+| B4 | A refund returns every secondary entry gross and the primary `escrow.amount` in full | `payout_basket_tokens(None)` on `cancel_escrow`, `mutual_cancel`, `emergency_drain`, `reclaim_expired`, `claim_dispute_timeout`, `cancel_pending_finalization`, and `finalize_dispute` `Refund` |
 | B5 | Zero-amount entries never produce a zero-value transfer | `is_transferable_basket_entry` requires `entry.amount > 0`; `payout` also skips non-positive amounts |
 | B6 | Basket size is bounded and the stored XDR shape is stable | `BoundedBasket::try_new` (capacity check) and `MAX_BASKET_SIZE` |
 
@@ -616,7 +620,7 @@ appeal paths do not have this residual.
 | `confirm_delivery`, `f = 200`, payees `6_000/4_000` | `1_001` | `P = 20` | `net = 981`; payee 0 `589` (floor 588 + 1 dust), payee 1 `392` | `589 + 392 + 20 = 1_001` |
 | `finalize_dispute` Release, `arb = 500`, `f = 200`, `q = 100` | `1_000` | `a = 50`, `P = 20`, `F = 10`; `A' = 950` | collector `50`, treasury `10`, accrued `20`, seller `920` | `920 + 20 + 10 + 50 = 1_000` |
 | `finalize_dispute` `Split(5_000)`, `f = 100` | `10_001` | `P = 100`, `A' = 10_001` | payout `9_901`; payee `4_950`, buyer `4_951`; accrued `100` | `4_950 + 4_951 + 100 = 10_001` |
-| Refund after appeal (`a = r = 0`) | `1_000` | `P = 20` | buyer `980`, accrued `20` | `980 + 20 = 1_000` |
+| Refund after appeal (`a = r = 0`, fee-free per #1409) | `1_000` | none | buyer `1_000` | `1_000 = 1_000` |
 | Basket release, secondary `M = 5_000`, `f = 100`, `q = 200` | entry `5_000` | `P_j = 50`, `F_j = 100` | seller `4_850`, accrued `50`, treasury `100` | `4_850 + 50 + 100 = 5_000` |
 
 ### Audit verification matrix

@@ -688,7 +688,8 @@ impl Escrow {
         let admin = require_admin(&env)?;
         admin.require_auth();
 
-        let old_treasury = validate_treasury_change(&env, &new_treasury)?;
+        let old_treasury = validate_treasury_change(&env, &new_treasury)?
+            .unwrap_or_else(|| crate::zero_address(&env));
 
         env.storage()
             .instance()
@@ -1292,7 +1293,8 @@ impl Escrow {
         params.push_back(treasury.into_val(&env));
         let _proposal = execute_timelock_op(&env, &caller, TimelockOperation::SetTreasury, params)?;
 
-        let old_treasury = validate_treasury_change(&env, &treasury)?;
+        let old_treasury =
+            validate_treasury_change(&env, &treasury)?.unwrap_or_else(|| crate::zero_address(&env));
         env.storage()
             .instance()
             .set(&DataKey::PendingTreasury, &treasury);
@@ -2390,6 +2392,18 @@ impl Escrow {
         Ok(())
     }
 
+    /// Sets the platform fee (in basis points) skimmed from escrow
+    /// settlements and paid to the configured treasury. Only callable by
+    /// admin. Reverts with `PlatformFeeExceedsMax` if `fee` exceeds
+    /// `MAX_PLATFORM_FEE_BPS`, or with the combined-fee cap if the total
+    /// would exceed `MAX_TOTAL_FEE_BPS`.
+    ///
+    /// Fallback behavior (issue #1424): the fee may be configured before a
+    /// treasury exists — `initialize` leaves `GlobalConfig.treasury` unset
+    /// until the first `set_treasury`/`accept_treasury` round-trip. While no
+    /// treasury is configured, settlement paths compute a zero platform fee
+    /// and skip the treasury transfer entirely, so payouts never fail; the
+    /// configured `fee` simply takes effect once a treasury is installed.
     pub fn set_platform_fee(env: Env, caller: Address, fee: u32) -> Result<(), ContractError> {
         ensure_admin_action_not_paused(&env, "set_platform_fee")?;
         let admin = require_admin(&env)?;

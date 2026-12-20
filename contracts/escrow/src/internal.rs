@@ -4,7 +4,7 @@
 
 use crate::types::BoundedPayees;
 use crate::*;
-use soroban_sdk::{token, Address, Env, String, Symbol, Vec};
+use soroban_sdk::{token, Address, Env, String, Symbol, TryFromVal, Vec};
 
 /// Maps an escrow's terminal state to the most specific rejection error, or
 /// returns `fallback` for states that have no dedicated code.
@@ -569,10 +569,17 @@ pub(crate) fn validate_fee_collector_change(
 /// receives platform fees and therefore must not be changed by a typo or an
 /// accidental admin input. The active treasury is kept unchanged until the new
 /// address explicitly calls `accept_treasury`.
+///
+/// Returns `Ok(None)` when no treasury has been configured yet — `initialize`
+/// leaves `GlobalConfig.treasury` unset, so the *initial* treasury bootstrap
+/// must be allowed through this same validation path (issue #1424). In that
+/// case only the zero-address, admin, and fee-collector role-conflict checks
+/// apply; the `SameAddress` no-op check is skipped because there is no
+/// current treasury to compare against.
 pub(crate) fn validate_treasury_change(
     env: &Env,
     new_treasury: &Address,
-) -> Result<Address, ContractError> {
+) -> Result<Option<Address>, ContractError> {
     if *new_treasury == crate::zero_address(env) {
         return Err(ContractError::InvalidAddress);
     }
@@ -582,15 +589,22 @@ pub(crate) fn validate_treasury_change(
         return Err(ContractError::InvalidAddress);
     }
 
-    let old_treasury: Address = crate::storage::read_global_config(env)
-        .treasury
-        .ok_or(ContractError::NotInitialized)?;
-
-    if *new_treasury == old_treasury {
-        return Err(ContractError::SameAddress);
+    let config = crate::storage::read_global_config(env);
+    if config
+        .fee_collector
+        .as_ref()
+        .is_some_and(|collector| collector == new_treasury)
+    {
+        return Err(ContractError::InvalidAddress);
     }
 
-    Ok(old_treasury)
+    if let Some(old_treasury) = &config.treasury {
+        if new_treasury == old_treasury {
+            return Err(ContractError::SameAddress);
+        }
+    }
+
+    Ok(config.treasury)
 }
 
 /// Updates the arbitration fee. Validates that arbitration fee + current
@@ -671,7 +685,10 @@ pub(crate) fn save_escrow(
 /// Decodes a stored escrow, back-filling fee snapshot fields added after the
 /// entry was written. Legacy funded escrows default to the current global
 /// rates so behavior matches pre-snapshot deployments until they are rewritten.
-fn decode_escrow(env: &Env, mut raw: soroban_sdk::Map<Symbol, soroban_sdk::Val>) -> EscrowData {
+fn decode_escrow(
+    env: &Env,
+    mut raw: soroban_sdk::Map<Symbol, soroban_sdk::Val>,
+) -> Result<EscrowData, ContractError> {
     use soroban_sdk::{IntoVal, TryFromVal};
 
     let config = crate::storage::read_global_config(env);
@@ -698,18 +715,24 @@ fn decode_escrow(env: &Env, mut raw: soroban_sdk::Map<Symbol, soroban_sdk::Val>)
         raw.set(arbitration_key, default_arbitration.into_val(env));
     }
     let val: soroban_sdk::Val = raw.into_val(env);
-    EscrowData::try_from_val(env, &val)
-        .unwrap_or_else(|_| soroban_sdk::panic_with_error!(env, ContractError::EscrowNotFound))
+    // A present-but-undecodable payload is corruption, not a missing record:
+    // surface `StorageDecodeError` instead of `EscrowNotFound` (issue #1410).
+    EscrowData::try_from_val(env, &val).map_err(|_| ContractError::StorageDecodeError)
 }
 
 pub(crate) fn load_escrow(env: &Env, id: u64) -> Result<EscrowData, ContractError> {
     let key = DataKey::Escrow(id);
-    let raw: soroban_sdk::Map<Symbol, soroban_sdk::Val> = env
+    // Read as an untyped `Val` first: a typed `Map` read would silently
+    // return `None` for a present-but-wrong-shaped payload and masquerade as
+    // `EscrowNotFound` (issue #1410).
+    let raw_val: soroban_sdk::Val = env
         .storage()
         .persistent()
         .get(&key)
         .ok_or(ContractError::EscrowNotFound)?;
-    let escrow = decode_escrow(env, raw);
+    let raw = soroban_sdk::Map::<Symbol, soroban_sdk::Val>::try_from_val(env, &raw_val)
+        .map_err(|_| ContractError::StorageDecodeError)?;
+    let escrow = decode_escrow(env, raw)?;
     let ext = get_ttl_extension(env);
     env.storage()
         .persistent()
@@ -827,11 +850,25 @@ pub(crate) fn save_dispute(env: &Env, id: u64, dispute: &DisputeData) {
 /// Decodes a stored dispute, back-filling fields added after the entry was
 /// written. A `#[contracttype]` struct is stored as a map keyed by field name
 /// and fails to decode when a key is missing, so any absent
-/// `resolution_reason` (defaults to `None`) or `resolution_memo` (defaults to
-/// empty) is inserted before converting. Current-format entries are untouched.
-fn decode_dispute(env: &Env, mut raw: soroban_sdk::Map<Symbol, soroban_sdk::Val>) -> DisputeData {
+/// `compensated_resolvers` (defaults to an empty `Vec`),
+/// `resolution_reason` (defaults to `None`), or `resolution_memo` (defaults to
+/// empty) is inserted before converting — covering every dispute layout
+/// written before those fields existed, including pre-`compensated_resolvers`
+/// records, so in-flight disputes survive upgrades (issue #1410).
+/// Current-format entries are untouched.
+fn decode_dispute(
+    env: &Env,
+    mut raw: soroban_sdk::Map<Symbol, soroban_sdk::Val>,
+) -> Result<DisputeData, ContractError> {
     use soroban_sdk::{IntoVal, TryFromVal};
 
+    let compensated_key = Symbol::new(env, "compensated_resolvers");
+    if !raw.contains_key(compensated_key.clone()) {
+        raw.set(
+            compensated_key,
+            soroban_sdk::Vec::<Address>::new(env).into_val(env),
+        );
+    }
     let reason_key = Symbol::new(env, "resolution_reason");
     if !raw.contains_key(reason_key.clone()) {
         let none: Option<Symbol> = None;
@@ -842,20 +879,27 @@ fn decode_dispute(env: &Env, mut raw: soroban_sdk::Map<Symbol, soroban_sdk::Val>
         raw.set(memo_key, soroban_sdk::Bytes::new(env).into_val(env));
     }
     let val: soroban_sdk::Val = raw.into_val(env);
-    DisputeData::try_from_val(env, &val)
-        .unwrap_or_else(|_| soroban_sdk::panic_with_error!(env, ContractError::DisputeNotFound))
+    // A present-but-undecodable payload is corruption, not a missing record:
+    // surface `StorageDecodeError` instead of `DisputeNotFound` (issue #1410).
+    DisputeData::try_from_val(env, &val).map_err(|_| ContractError::StorageDecodeError)
 }
 
 pub(crate) fn load_dispute(env: &Env, id: u64) -> Result<DisputeData, ContractError> {
     let key = DataKey::Dispute(id);
-    // Read as a raw field map so entries serialized before `resolution_reason`
-    // / `resolution_memo` existed still decode (see `decode_dispute`).
-    let raw: soroban_sdk::Map<Symbol, soroban_sdk::Val> = env
+    // Read as an untyped `Val` first so a present-but-wrong-shaped payload
+    // surfaces `StorageDecodeError` rather than `DisputeNotFound` — `None`
+    // storage lookups alone produce `DisputeNotFound` (issue #1410). The raw
+    // field map read also lets entries serialized before
+    // `compensated_resolvers` / `resolution_reason` / `resolution_memo`
+    // existed still decode (see `decode_dispute`).
+    let raw_val: soroban_sdk::Val = env
         .storage()
         .persistent()
         .get(&key)
         .ok_or(ContractError::DisputeNotFound)?;
-    let dispute = decode_dispute(env, raw);
+    let raw = soroban_sdk::Map::<Symbol, soroban_sdk::Val>::try_from_val(env, &raw_val)
+        .map_err(|_| ContractError::StorageDecodeError)?;
+    let dispute = decode_dispute(env, raw)?;
     let ext = get_ttl_extension(env);
     env.storage()
         .persistent()

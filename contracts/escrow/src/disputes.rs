@@ -335,7 +335,9 @@ impl Escrow {
     /// resolved_at + APPEAL_WINDOW`. Transfers the platform fee to the
     /// treasury (if configured) and the remainder — minus the protocol fee —
     /// to the winning party, then transitions the escrow to `Completed`
-    /// (release) or `Refunded` (refund). Emits `dispute_resolved`.
+    /// (release) or `Refunded` (refund). `Refund` resolutions are
+    /// settlement-fee-free for the buyer (issue #1409). Emits
+    /// `dispute_resolved`.
     #[allow(clippy::too_many_lines)]
     pub fn finalize_dispute(
         env: Env,
@@ -418,8 +420,15 @@ impl Escrow {
             .checked_add(dispute_data.resolver_fee)
             .ok_or(ContractError::ArithmeticError)?;
 
+        // Buyer refunds are settlement-fee-free (issue #1409): a `Refund`
+        // resolution returns the full remaining principal — net only of the
+        // arbitration/resolver fees already paid out above — with no protocol
+        // or platform fee, matching `cancel_escrow`, `mutual_cancel`,
+        // `reclaim_expired`, and `claim_dispute_timeout`.
+        let is_refund = matches!(resolution, ResolutionType::Refund);
+
         let treasury = crate::storage::get_treasury_address(&env);
-        let platform_fee = if platform_fee_bps > 0 && treasury.is_some() {
+        let platform_fee = if !is_refund && platform_fee_bps > 0 && treasury.is_some() {
             crate::helpers::payout::calculate_fee(fee_basis, platform_fee_bps)?
         } else {
             0
@@ -427,7 +436,11 @@ impl Escrow {
 
         // The protocol fee is a flat percentage of the same principal and is
         // independent of the platform fee — no compounding on a reduced base.
-        let protocol_fee = crate::helpers::payout::calculate_fee(fee_basis, escrow.fee_bps)?;
+        let protocol_fee = if is_refund {
+            0
+        } else {
+            crate::helpers::payout::calculate_fee(fee_basis, escrow.fee_bps)?
+        };
 
         // Net payout: the principal minus the provisional arbitration and
         // resolver fees (`escrow.amount` is already net of them), minus the
@@ -537,6 +550,10 @@ impl Escrow {
                     *split_bps,
                     escrow.fee_bps,
                 )?;
+            }
+            (ResolutionType::Refund, _) => {
+                payout(&env, &escrow.token, &recipient, payout_amount);
+                payout_basket_tokens(&env, escrow_id, &recipient, None)?;
             }
             _ => {
                 payout(&env, &escrow.token, &recipient, payout_amount);
@@ -747,9 +764,9 @@ impl Escrow {
     /// offline from locking the escrowed funds forever.
     ///
     /// Immediately refunds a disputed escrow after the timeout. No arbitration
-    /// or resolver fee is charged because no resolver acted; configured
-    /// protocol/platform refund fees, if any, are handled consistently with
-    /// finalization. Reverts with `InvalidState` if the escrow is not
+    /// or resolver fee is charged because no resolver acted, and no protocol
+    /// or platform settlement fee is charged on the buyer refund (issue
+    /// #1409). Reverts with `InvalidState` if the escrow is not
     /// `Disputed`, `NotAuthorized` if `caller` is neither party, or
     /// `DisputeTimeoutNotElapsed` before the deadline.
     pub fn claim_dispute_timeout(
@@ -780,31 +797,10 @@ impl Escrow {
         }
 
         let mut dispute_data = dispute_data;
-        let fee_config = read_global_config(&env);
-        let protocol_fee = crate::helpers::payout::calculate_fee(escrow.amount, escrow.fee_bps)?;
-        let treasury = if escrow.platform_fee_bps > 0 {
-            fee_config.treasury.clone()
-        } else {
-            None
-        };
-        let platform_fee = if treasury.is_some() {
-            crate::helpers::payout::calculate_fee(escrow.amount, escrow.platform_fee_bps)?
-        } else {
-            0
-        };
-        let total_fees = protocol_fee
-            .checked_add(platform_fee)
-            .ok_or(ContractError::FeeCalculationOverflow)?;
-        if total_fees > escrow.amount {
-            return Err(ContractError::InsufficientBalance);
-        }
-        let payout_amount = escrow
-            .amount
-            .checked_sub(total_fees)
-            .ok_or(ContractError::InsufficientBalance)?;
-        if protocol_fee > 0 {
-            crate::storage::require_fee_collector(&env)?;
-        }
+        // Buyer refunds are settlement-fee-free (issue #1409): the full
+        // escrowed principal returns to the buyer with no protocol or
+        // platform fee, matching the `Refund` branch of `finalize_dispute`.
+        let payout_amount = escrow.amount;
 
         let prev_state = escrow.state.clone();
         // The contract address is the stable event/data marker for a timeout:
@@ -824,13 +820,6 @@ impl Escrow {
         save_dispute(&env, escrow_id, &dispute_data);
         record_escrow_refunded(&env, escrow_id)?;
 
-        if protocol_fee > 0 {
-            crate::storage::add_accumulated_fee(&env, &escrow.token, protocol_fee)?;
-        }
-
-        if let Some(treasury) = treasury {
-            payout(&env, &escrow.token, &treasury, platform_fee);
-        }
         payout(&env, &escrow.token, &buyer, payout_amount);
         // Secondary basket tokens are refunded gross, matching the existing
         // refund paths and ensuring no dormant resolver receives them.
@@ -846,7 +835,7 @@ impl Escrow {
             escrow.amount,
             0,
             0,
-            platform_fee,
+            0,
             prev_state,
             EscrowState::Refunded,
         );

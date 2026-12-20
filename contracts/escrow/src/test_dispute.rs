@@ -1183,10 +1183,12 @@ fn test_legacy_dispute_entry_without_reason_fields_still_loads() {
     let id = disputed_escrow_for_reason(&env, &client, &seller, &buyer, &resolver, &token);
 
     // Rewrite the stored dispute in its pre-upgrade shape: no
-    // `resolution_reason` / `resolution_memo` keys.
+    // `compensated_resolvers` / `resolution_reason` / `resolution_memo` keys
+    // (issue #1410).
     env.as_contract(&contract_id, || {
         let key = crate::DataKey::Dispute(id);
         let mut raw: Map<Symbol, Val> = env.storage().persistent().get(&key).unwrap();
+        raw.remove(Symbol::new(&env, "compensated_resolvers"));
         raw.remove(Symbol::new(&env, "resolution_reason"));
         raw.remove(Symbol::new(&env, "resolution_memo"));
         env.storage().persistent().set(&key, &raw);
@@ -1194,10 +1196,11 @@ fn test_legacy_dispute_entry_without_reason_fields_still_loads() {
 
     let dispute = client.get_dispute(&id).expect("legacy entry must decode");
     assert_eq!(dispute.status, DisputeStatus::Active);
+    assert_eq!(dispute.compensated_resolvers.len(), 0);
     assert_eq!(dispute.get_resolution_reason(), None);
     assert_eq!(dispute.get_resolution_memo().len(), 0);
 
-    // And it can still be resolved and re-saved in the new shape.
+    // And it can still be resolved, finalized, and re-saved in the new shape.
     client.resolve_dispute_with_reason(
         &resolver,
         &id,
@@ -1208,6 +1211,94 @@ fn test_legacy_dispute_entry_without_reason_fields_still_loads() {
     assert_eq!(
         client.get_dispute(&id).unwrap().get_resolution_reason(),
         Some(Symbol::new(&env, "MUTUAL"))
+    );
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + crate::APPEAL_WINDOW + 1);
+    client.finalize_dispute(&resolver, &id);
+    assert_eq!(client.get_escrow(&id).state, crate::EscrowState::Completed);
+}
+
+/// Issue #1410: a present-but-undecodable dispute payload must surface
+/// `StorageDecodeError`, not `DisputeNotFound` — the record exists, it is
+/// just corrupt. `claim_dispute_timeout` is used because it returns the
+/// `load_dispute` error to the caller (`get_dispute` is `Option`-returning).
+#[test]
+fn malformed_dispute_payload_surfaces_storage_decode_error() {
+    let fx = disputed_fixture();
+
+    // Overwrite the dispute key with a non-map payload.
+    fx.env.as_contract(&fx.client.address, || {
+        fx.env
+            .storage()
+            .persistent()
+            .set(&crate::DataKey::Dispute(fx.id), &12345_u32);
+    });
+
+    assert_eq!(
+        fx.client.try_claim_dispute_timeout(&fx.buyer, &fx.id),
+        Err(Ok(crate::ContractError::StorageDecodeError))
+    );
+}
+
+/// Issue #1410: a genuinely absent dispute record still reports
+/// `DisputeNotFound` — `None` storage lookups are the only source of that
+/// code now.
+#[test]
+fn absent_dispute_record_still_reports_dispute_not_found() {
+    let fx = disputed_fixture();
+
+    fx.env.as_contract(&fx.client.address, || {
+        fx.env
+            .storage()
+            .persistent()
+            .remove(&crate::DataKey::Dispute(fx.id));
+    });
+
+    assert_eq!(
+        fx.client.try_claim_dispute_timeout(&fx.buyer, &fx.id),
+        Err(Ok(crate::ContractError::DisputeNotFound))
+    );
+}
+
+/// Issue #1410: same guarantee for escrow records — malformed payloads are
+/// `StorageDecodeError`, missing keys remain `EscrowNotFound`.
+#[test]
+fn malformed_escrow_payload_surfaces_storage_decode_error() {
+    let (env, admin, seller, buyer, resolver, token, fee_collector) = setup_env();
+    let contract_id = env.register(Escrow, ());
+    let client = EscrowClient::new(&env, &contract_id);
+    client.initialize(&admin, &fee_collector, &0_u32);
+
+    let mut payees = soroban_sdk::Vec::new(&env);
+    payees.push_back(crate::Payee {
+        address: seller.clone(),
+        bps: 10_000,
+    });
+    let id = client.create_escrow_8(
+        &payees.into_val(&env),
+        &None::<Address>,
+        &resolver,
+        &token,
+        &100_i128,
+        &0_u32,
+        &3600_u64,
+    );
+    let _ = buyer;
+
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().set(
+            &crate::DataKey::Escrow(id),
+            &soroban_sdk::String::from_str(&env, "not-a-map"),
+        );
+    });
+
+    assert_eq!(
+        client.try_get_escrow(&id),
+        Err(Ok(crate::ContractError::StorageDecodeError))
+    );
+    assert_eq!(
+        client.try_get_escrow(&9_999_999),
+        Err(Ok(crate::ContractError::EscrowNotFound))
     );
 }
 
@@ -1241,4 +1332,61 @@ fn dispute_event_indexes_follow_the_appeal_cycle() {
         .set_timestamp(fx.env.ledger().timestamp() + crate::APPEAL_WINDOW + 1);
     fx.client.finalize_dispute(&fx.resolver, &fx.id);
     assert_eq!(index(symbol_short!("Resolved")), 7);
+}
+
+/// Issue #1409: `finalize_dispute` with a `Refund` resolution charges no
+/// protocol or platform fee — the buyer receives the full remaining
+/// principal (net only of arbitration/resolver fees, which are zero here).
+#[test]
+fn finalize_refund_charges_no_protocol_or_platform_fees() {
+    let (env, admin, seller, buyer, resolver, token, fee_collector) = setup_env();
+    let contract_id = env.register(Escrow, ());
+    let client = EscrowClient::new(&env, &contract_id);
+    client.initialize(&admin, &fee_collector, &0_u32);
+
+    // 2% platform fee + treasury, 3% per-escrow protocol fee.
+    let treasury = Address::generate(&env);
+    client.set_platform_fee(&admin, &200_u32);
+    client.set_treasury(&treasury);
+    client.accept_treasury(&treasury);
+
+    token::StellarAssetClient::new(&env, &token).mint(&buyer, &1000);
+    let mut payees = Vec::new(&env);
+    payees.push_back(Payee {
+        address: seller.clone(),
+        bps: 10_000,
+    });
+    let id = client.create_escrow(
+        &payees.into_val(&env),
+        &None::<Address>,
+        &resolver,
+        &token,
+        &1000_i128,
+        &300_u32,
+        &0_u32,
+        &3600_u64,
+        &None::<String>,
+    );
+    client.fund_escrow(&id, &buyer);
+    client.raise_dispute(
+        &buyer,
+        &id,
+        &Symbol::new(&env, "OTHER"),
+        &soroban_sdk::Bytes::from_slice(&env, b"desc"),
+        &BytesN::from_array(&env, &[1u8; 32]),
+    );
+    client.resolve_dispute(&resolver, &id, &crate::ResolutionType::Refund);
+    env.ledger().set_timestamp(env.ledger().timestamp() + 86401);
+    client.finalize_dispute(&resolver, &id);
+
+    assert_eq!(client.get_escrow(&id).state, crate::EscrowState::Refunded);
+    assert_eq!(
+        token::StellarAssetClient::new(&env, &token).balance(&buyer),
+        1000
+    );
+    assert_eq!(
+        token::StellarAssetClient::new(&env, &token).balance(&treasury),
+        0
+    );
+    assert_eq!(client.get_accumulated_fees(&token), 0);
 }
