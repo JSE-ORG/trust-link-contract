@@ -285,12 +285,12 @@ The transition graph for these ten states is shown in the [state machine diagram
 ### Build & Test
 
 - Rust 1.75+
-- [Stellar CLI](https://developers.stellar.org/docs/tools/stellar-cli) 21+
+- [Stellar CLI](https://developers.stellar.org/docs/tools/stellar-cli) 30+
 - wasm32v1-none target (`rustup target add wasm32v1-none`)
 
 ```bash
 # Build for Soroban
-cargo build --target wasm32v1-none -p trustlink-escrow
+stellar contract build --package trustlink-escrow
 
 # Run the unit tests (fast local loop)
 make test

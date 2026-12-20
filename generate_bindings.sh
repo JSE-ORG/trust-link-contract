@@ -5,7 +5,7 @@ set -e
 cd "$(dirname "$0")"
 
 echo "Building the contract..."
-cargo build --target wasm32v1-none --release
+stellar contract build --package trustlink-escrow
 
 echo "Generating TypeScript bindings..."
 stellar contract bindings typescript \

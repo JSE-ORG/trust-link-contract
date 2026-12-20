@@ -10,8 +10,8 @@ build: ## Build all contracts (lib target, cross-platform)
 build-debug: ## Build all contracts in debug mode
 	cargo build --lib
 
-build-wasm: ## Build contract wasm for deployment
-	cargo build --target wasm32v1-none --release
+build-wasm: ## Build contract wasm for deployment (requires stellar-cli v30+)
+	stellar contract build --package trustlink-escrow
 
 test: ## Run unit tests only (lib target, cross-platform)
 	cargo test --lib
