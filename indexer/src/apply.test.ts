@@ -330,6 +330,27 @@ for (const testCase of CASES) {
   });
 }
 
+test("v7 auto-release materializes the canonical completion once", async () => {
+  const { client, queries } = fakeClient();
+  const payload = { escrow_id: 1, schema_version: 7, timestamp: 100, new_state: "Completed" };
+  await processEvent(client, event(["Escrow", "Released"], payload));
+  assert.equal(queries.length, 0);
+  await processEvent(client, event(["Escrow", "Completed"], { ...payload, release_type: "Auto" }));
+  assert.equal(queries.length, 1);
+  assert.ok(queries[0]!.sql.includes("completed_at"));
+});
+
+test("v7 basket settlement is retained as a raw event without changing escrow state", async () => {
+  const { client, queries } = fakeClient();
+  const warnings = await captureWarnings(async () => {
+    await processEvent(client, event(["Basket", "Settled"], {
+      schema_version: 7, escrow_id: 1, token: ADDR_A, recipient: ADDR_B, amount: "10", timestamp: 100,
+    }));
+  });
+  assert.deepEqual(warnings, []);
+  assert.equal(queries.length, 0);
+});
+
 test("unknown topics warn instead of being silently dropped", async () => {
   const { client, queries } = fakeClient();
   const warnings = await captureWarnings(async () => {

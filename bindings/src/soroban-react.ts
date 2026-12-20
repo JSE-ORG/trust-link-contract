@@ -177,7 +177,19 @@ async function invokeSoroban<TReturn>({
   if (isReadOnly || !signTransaction) {
     const sim = await server.simulateTransaction(tx);
     if (rpc.Api.isSimulationError(sim)) {
-      throw new Error(`Simulation failed: ${sim.error}`);
+      // Preserve the full Soroban diagnostic string so parseContractError
+      // can extract the Error(Contract, #N) code downstream (#1506).
+      const err = new Error(`Simulation failed: ${sim.error}`) as Error & {
+        simulationError?: string;
+        diagnosticEvents?: unknown[];
+      };
+      err.simulationError = sim.error;
+      // Attach diagnostic events when present (Soroban SDK ≥ v12).
+      const simAny = sim as unknown as Record<string, unknown>;
+      if (Array.isArray(simAny["events"])) {
+        err.diagnosticEvents = simAny["events"] as unknown[];
+      }
+      throw err;
     }
     if (!rpc.Api.isSimulationSuccess(sim) || !sim.result) {
       throw new Error("Simulation returned no result.");
@@ -196,7 +208,16 @@ async function invokeSoroban<TReturn>({
   const sendResult = await server.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
-    throw new Error(`Transaction failed: ${JSON.stringify(sendResult.errorResult)}`);
+    // Attach the full errorResult so parseContractError can inspect it.
+    const err = new Error(
+      `Transaction failed: ${JSON.stringify(sendResult.errorResult)}`,
+    ) as Error & { errorResult?: unknown; diagnosticEvents?: unknown[] };
+    err.errorResult = sendResult.errorResult;
+    const sendAny = sendResult as unknown as Record<string, unknown>;
+    if (Array.isArray(sendAny["diagnosticEvents"])) {
+      err.diagnosticEvents = sendAny["diagnosticEvents"] as unknown[];
+    }
+    throw err;
   }
 
   // Poll until finality
@@ -207,7 +228,13 @@ async function invokeSoroban<TReturn>({
   }
 
   if (getResult.status === "FAILED") {
-    throw new Error(`Transaction failed on-chain: ${sendResult.hash}`);
+    // Attach the raw result so parseContractError can walk it (#1506).
+    const err = new Error(
+      `Transaction failed on-chain: ${sendResult.hash}`,
+    ) as Error & { txHash?: string; getTransactionResult?: unknown };
+    err.txHash = sendResult.hash;
+    err.getTransactionResult = getResult;
+    throw err;
   }
 
   // Decode return value when present

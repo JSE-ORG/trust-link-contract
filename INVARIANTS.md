@@ -26,6 +26,12 @@ contract_balance = sum(escrow.amount for all non-terminal escrows)
 per-path argument, including accrued protocol fees and basket tokens, is in
 [Payout Conservation Proofs](#payout-conservation-proofs) below.
 
+**PendingFinalization cancellation**: Before `cancel_pending_finalization`,
+provisional arbitration and resolver fees are deducted from `escrow.amount`.
+Cancellation must restore both fees with checked addition, clear the dispute
+resolution and fee fields, refund the full primary and basket amounts to the
+buyer, and leave zero stranded contract balance for that escrow.
+
 ---
 
 ### I2: Escrow ID Uniqueness
@@ -421,8 +427,9 @@ C_t = Σ(escrow.amount for non-terminal escrows whose primary token is t)
 ```
 
 where `AccruedFees_t` is `DataKey::AccumulatedFees(t)` and
-`UnallocatedResidual_t` is non-zero only for the admin-cancel edge case
-documented below.
+`UnallocatedResidual_t` is always `0`: every terminal path accounts for the
+full custodied amount (the pending-finalization cancel restores the
+provisional `a + r` before refunding — see "Cancelled pending finalizations").
 
 **Proof.** Funding transfers exactly `A` (plus each `M_j`) into the contract and
 records the matching amount. Every terminal path below is proved to transfer
@@ -446,7 +453,7 @@ settled twice. ∎
 | `finalize_dispute` (`Split(s)`) | `B = A` | same | same | same | `payee_net = floor(payout*s/10_000)`, `buyer_net = payout - payee_net` | `payee_net + buyer_net + P + F + a + r = A` |
 | `claim_dispute_timeout` | `A` | `0` — buyer refunds are settlement-fee-free (#1409) | `0` | none (`a = r = 0`) | full `A` to buyer; secondary basket tokens gross | `refund = A` |
 | `cancel_escrow` (Funded), `mutual_cancel`, `emergency_drain`, `reclaim_expired` | `A` | `0` | `0` | none | full `A` to buyer; all secondary basket entries gross | `refund + Σ M_j = A + Σ M_j` |
-| `cancel_pending_finalization` | `A'` | `0` | `0` | none | `A'` to buyer; secondary basket entries gross | `refund + (a + r) + Σ M_j = A + Σ M_j`; see known exception |
+| `cancel_pending_finalization`, `admin_cancel_finalization` | `A` (provisional `a + r` restored into `escrow.amount` first) | `0` | `0` | none | full `A` to buyer; every secondary basket entry gross | `refund + Σ M_j = A + Σ M_j`; state becomes `Canceled` |
 
 ### Lemma 1 — payee distribution sums exactly to its input
 
@@ -586,7 +593,7 @@ protocol or platform fee. ∎
 | Protocol fee | floor(`amount*f/10_000`) | remainder `< 1` stroop | stays in `net` (recipient) | `P + net = amount` |
 | Platform fee | floor(`amount*q/10_000`) | remainder `< 1` stroop | stays in `net` (recipient) | `F + net = amount` component |
 | Multi-payee split | payees `1..N` floored, payee 0 takes the remainder | total `< N - 1` stroops | primary payee | `Σ p_i = net` exactly |
-| Dispute `Split(bps)` | payee floored, buyer takes the remainder | `< 1` stroop | buyer | `payee_net + buyer_net = payout` |
+| Dispute `Split(bps)` | gross payee share floored, then `P + F` deducted seller-side first (buyer takes only the unavoidable shortfall) | `< 1` stroop on the split; fees floor independently | buyer (remainder) / accrued `P`, treasury `F` | `payee_net + buyer_net + P + F = A` |
 | Resolver fee split | `k - 1` winners floored, dust to `resolved_by` | `< k` stroops | `resolved_by` | `Σ shares + dust = r` |
 | Basket secondary entry | protocol and platform each floored independently | `< 2` stroops per entry | recipient | `net_j + P_j + F_j = M_j` |
 
@@ -600,17 +607,19 @@ configured fee collector and resets it to zero; this is a pure custody transfer
 and cannot create or destroy value. `claim_accumulated_fees` reverts with
 `InsufficientBalance` when the ledger is zero, so repeated calls are safe.
 
-### Known accounting exception
+### Cancelled pending finalizations
 
-`cancel_pending_finalization` (and its `admin_cancel_finalization` alias)
-refunds `escrow.amount`, which at that point is `A' = A - a - r` because the
-resolution transition provisionally deducted the arbitration and resolver fees.
-Those fees were never transferred and are not added to `AccruedFees_t` by this
-path, so `a + r` remains in the contract as an unallocated residual
-(`UnallocatedResidual_t` in C-1). This is not a loss of funds and cannot be
-withdrawn by an attacker, but it is not attributed to any beneficiary. Documented
-here so an auditor can reconcile the ledger exactly; the normal finalization and
-appeal paths do not have this residual.
+`cancel_pending_finalization` (buyer + primary-seller co-sign) and
+`admin_cancel_finalization` (admin-only escape hatch) share
+`execute_cancel_pending_finalization`. Because the resolution transition only
+*provisionally* deducted the arbitration and resolver fees (`a`, `r`) from
+`escrow.amount` without transferring them, the cancel path adds them back
+before refunding — identical to the restore `appeal_dispute` performs. The
+buyer therefore receives the full funded principal `A`, every secondary basket
+entry is returned gross, the escrow lands in `Canceled` (not `Refunded`), the
+dispute is marked `Resolved` with its resolution cleared, and `escrow_canceled`
+carries `cancelled_by` so indexers can distinguish a party-agreed unwind from
+an admin-forced one. No unallocated residual remains.
 
 ### Worked examples
 

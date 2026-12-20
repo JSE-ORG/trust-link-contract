@@ -45,7 +45,8 @@ use soroban_sdk::{contracttype, Address, Bytes, BytesN, String, Symbol, Vec};
 /// | 39–42 | Instance | Pending Admin | Staged fee collector / treasury |
 /// | 43–47 | Instance | Admin Toggles | MaxAppeals, MaxBasketSize, appeal/recovery flags |
 /// | 48–51 | Instance | Packing & Config | GlobalConfig, timelock, upgrade log |
-/// | 52– | (future) | (reserve) | Append new keys here with documentation |
+/// | 52–54 | Instance/Persistent | Admin & Evidence | InvalidatedTimelockOp, MerchantFeeTier, EvidenceLogRound |
+/// | 55– | (future) | (reserve) | Append new keys here with documentation |
 ///
 /// **Example of upgrade BREAKING discriminants:**
 /// ```text
@@ -468,6 +469,20 @@ pub enum DataKey {
     /// Serialization: u32 (~4 bytes XDR)
     /// TTL: Extended when merchant tier is set or queried
     MerchantFeeTier(Address),
+
+    /// Evidence log for a single dispute appeal round:
+    /// `EvidenceLogRound(escrow_id, round)` stores the `Vec<EvidenceEntry>`
+    /// submitted while `DisputeData::appeal_count == round`. Round 0 keeps
+    /// using the legacy `EvidenceLog(u64)` key so pre-upgrade entries remain
+    /// readable; rounds `>= 1` are namespaced here so each appeal round gets
+    /// its own `MAX_EVIDENCE_ENTRIES` budget (issue #1417). `get_dispute_evidence`
+    /// concatenates rounds `0..=appeal_count` in order.
+    /// Persistent storage per escrow per round. Bounded by
+    /// `(MAX_MAX_APPEALS + 1) * MAX_EVIDENCE_ENTRIES` entries total.
+    /// Discriminant: 54
+    /// Serialization: Vec<EvidenceEntry> (bounded, <= MAX_EVIDENCE_ENTRIES per round)
+    /// TTL: Extended when evidence is added, reviewed, or `extend_escrow_ttl` runs
+    EvidenceLogRound(u64, u32),
 }
 
 // ════════════════════════════════════════════════════════════════════════════════════════
@@ -538,6 +553,7 @@ mod discriminant_tests {
         let _basket_tokens_v2 = DataKey::BasketTokensV2(1u64);
         let _upgrade_history = DataKey::UpgradeHistory;
         let _invalidated_timelock = DataKey::InvalidatedTimelockOp(1u32);
+        let _evidence_log_round = DataKey::EvidenceLogRound(1u64, 0u32);
 
         // Versioned config (Discriminants 49–52)
         let _global_config = DataKey::GlobalConfig;
@@ -549,10 +565,10 @@ mod discriminant_tests {
     /// Documents the total number of DataKey variants as of the last layout review.
     /// Update this constant when appending new variants and re-run `make check`.
     ///
-    /// **Current layout**: 54 variants (Discriminants 0–53).
+    /// **Current layout**: 55 variants (Discriminants 0–54).
     ///
     /// If you add a new variant:
-    /// 1. Append it at the very end (after `MerchantFeeTier`).
+    /// 1. Append it at the very end (after `EvidenceLogRound`).
     /// 2. Document its storage tier, discriminant, serialization, and TTL policy.
     /// 3. Add a test case above to construct it.
     /// 4. Increment this constant.
@@ -566,13 +582,14 @@ mod discriminant_tests {
         // - Paged: 15 variants (Message, BuyerEscrow, etc. with counts)
         // - Config: 4 variants (GlobalConfig, BasketTokensV2, UpgradeHistory, InvalidatedTimelockOp)
         // - Merchant: 1 variant (MerchantFeeTier)
-        // Total: 17 + 19 + 15 + 4 = 55 (including MerchantFeeTier = 54 starting from 0)
+        // - Evidence: 1 variant (EvidenceLogRound)
+        // Total: 55 variants, discriminants 0–54.
 
         // Verify: This is a documentation check. The contract deploys if Soroban
         // successfully maps variants to XDR type codes. If you've removed a variant,
         // the discriminant of downstream variants will shift, and the host will fail
         // to deserialize storage written under the old discriminants on the first read.
-        const EXPECTED_VARIANT_COUNT: usize = 54;
+        const EXPECTED_VARIANT_COUNT: usize = 55;
         const _: () = ();
         // This constant exists to document the layout. It's not enforced at compile time
         // (Rust doesn't expose enum variant counts for `#[contracttype]` macros), but it
@@ -734,8 +751,9 @@ pub enum DisputeStatus {
 /// fallbacks:
 ///
 /// 1. [`crate::Escrow::resolve_deadlocked_dispute`] — once a dispute has been
-///    split (threshold not met) for `DISPUTE_DEADLOCK_WINDOW`, anyone may
-///    trigger the simple-majority fallback (`tally_votes_majority`).
+///    split (threshold not met) for `DISPUTE_DEADLOCK_WINDOW` — or immediately
+///    once every committee member has voted — anyone may trigger the
+///    weighted-average fallback (`tally_votes_deadlock`).
 /// 2. [`crate::Escrow::claim_dispute_timeout`] — if the dispute stays
 ///    unresolved for the admin-configured `DisputeTimeout`, either party can
 ///    force a `Refund`.
@@ -935,8 +953,11 @@ pub struct DisputeData {
     pub disputed_at: u64,
     pub tracking_id: Option<String>,
     /// Resolution code: 0 = not resolved, 1 = Release, 2 = Refund,
-    /// `3 + bps` = `Split(bps)` (payee share in basis points, so the valid
-    /// range is `3..=10_003`). See [`ResolutionType::to_code`].
+    /// `3 + bps` = `Split(bps)` (payee share in basis points). Votes only
+    /// accept `bps` in `1..=9_999`; the boundary codes `3` (`Split(0)`) and
+    /// `10_003` (`Split(10_000)`) remain decodable for storage compatibility
+    /// but are rejected by `finalize_dispute` via `validate_resolution`.
+    /// See [`ResolutionType::to_code`].
     pub resolution: u32,
     /// Which address made the resolution (the resolver who triggered finalization)
     pub resolved_by: Option<Address>,
@@ -1025,8 +1046,10 @@ pub enum ResolutionType {
     /// 100% of the net principal goes to the buyer.
     Refund,
     /// Partial settlement: the payee receives `bps / 10_000` of the net
-    /// principal and the buyer receives the remainder. `bps` must be
-    /// `<= 10_000` (enforced by [`ResolutionType::validate`]).
+    /// principal and the buyer receives the remainder. `bps` must be a strict
+    /// partial split in `1..=9_999` — `0` and `10_000` duplicate `Refund` and
+    /// `Release` and are rejected with `InvalidSplitBps` (enforced by
+    /// [`ResolutionType::validate`]).
     Split(u32),
 }
 
@@ -1035,10 +1058,14 @@ pub enum ResolutionType {
 const SPLIT_CODE_BASE: u32 = 3;
 
 impl ResolutionType {
-    /// Rejects a `Split` whose payee share exceeds `BASIS_POINTS`.
+    /// Rejects a `Split` whose payee share is not a strict partial split:
+    /// `bps` must lie in `1..=9_999`. `0` and `10_000` are full-refund and
+    /// full-release outcomes and must use `Refund` / `Release` instead, so
+    /// every resolution has exactly one canonical encoding and indexers can
+    /// rely on `Split` always meaning a non-trivial partial settlement.
     pub fn validate(&self) -> Result<(), crate::ContractError> {
         match self {
-            ResolutionType::Split(bps) if *bps > crate::BASIS_POINTS => {
+            ResolutionType::Split(bps) if !(1..crate::BASIS_POINTS).contains(bps) => {
                 Err(crate::ContractError::InvalidSplitBps)
             }
             _ => Ok(()),
@@ -1269,6 +1296,7 @@ pub struct UpgradeRecord {
     pub upgraded_by: Address,
     /// Contract version counter after the upgrade (monotonically increasing).
     pub version: u32,
+}/// Maximum number of payees per escrow. Enforced by [`BoundedPayees`] so
 }
 /// Maximum number of payees per escrow. Enforced by [`BoundedPayees`] so
 /// storage cost is bounded at creation time and the length-prefix overhead of

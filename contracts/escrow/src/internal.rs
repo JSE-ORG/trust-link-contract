@@ -133,34 +133,46 @@ fn count_votes_for(
     Ok(count)
 }
 
-/// Simple-majority fallback used once a multi-resolver vote has been
-/// deadlocked past `DISPUTE_DEADLOCK_WINDOW`. Returns whichever side holds
-/// strictly more votes; a perfect tie (including a vote set with no clear
-/// winner) resolves to `Refund`, which is the conservative default because it
-/// returns the escrowed principal to the buyer rather than paying it out.
-pub(crate) fn tally_votes_majority(votes: &Vec<ResolverVote>) -> ResolutionType {
-    // The leader is the resolution with the strictly highest number of
-    // identical votes (`Split(a)` and `Split(b)` are distinct options). Any
-    // tie for the lead falls back to `Refund`.
-    let mut leader = ResolutionType::Refund;
-    let mut leader_count = 0u32;
-    let mut tied = false;
-
+/// Weighted deadlock fallback used once a multi-resolver vote can no longer
+/// reach its threshold — either because `DISPUTE_DEADLOCK_WINDOW` elapsed with
+/// a split vote, or because every committee member has voted and no exact
+/// resolution can reach the threshold (issue #1419).
+///
+/// Every cast vote maps to a seller-side basis-point weight:
+/// `Release → 10_000`, `Refund → 0`, `Split(bps) → bps`. The fallback
+/// resolution is `Split(floor(sum / vote_count))` — the average seller share
+/// across *all* votes, so `Split` votes contribute proportionally instead of
+/// collapsing into an arbitrary Release/Refund bucket. The result is clamped
+/// to the meaningful range: an average of `0` resolves to `Refund`, an average
+/// of `>= 10_000` resolves to `Release`, and anything in between yields
+/// `Split(avg)` with `avg` strictly inside `1..=9_999`.
+pub(crate) fn tally_votes_deadlock(votes: &Vec<ResolverVote>) -> ResolutionType {
+    let mut weight_sum: u64 = 0;
+    let mut vote_count: u64 = 0;
     for vote in votes.iter() {
-        let count = count_votes_for(votes, &vote.resolution).unwrap_or(u32::MAX);
-        if count > leader_count {
-            leader = vote.resolution.clone();
-            leader_count = count;
-            tied = false;
-        } else if count == leader_count && vote.resolution != leader {
-            tied = true;
-        }
+        let weight: u64 = match &vote.resolution {
+            ResolutionType::Release => u64::from(BASIS_POINTS),
+            ResolutionType::Refund => 0,
+            // `Split(bps)` is validated to `bps <= BASIS_POINTS` at vote time;
+            // the min is defence in depth against a corrupted vote record.
+            ResolutionType::Split(bps) => u64::from(*bps).min(u64::from(BASIS_POINTS)),
+        };
+        weight_sum = weight_sum.saturating_add(weight);
+        vote_count = vote_count.saturating_add(1);
     }
 
-    if tied {
+    if vote_count == 0 {
+        return ResolutionType::Refund;
+    }
+
+    let average = weight_sum / vote_count;
+    if average >= u64::from(BASIS_POINTS) {
+        ResolutionType::Release
+    } else if average == 0 {
         ResolutionType::Refund
     } else {
-        leader
+        // `average` is in `1..=9_999` here, inside the strict Split bounds.
+        ResolutionType::Split(u32::try_from(average).unwrap_or(u32::MAX))
     }
 }
 #[allow(dead_code)]
@@ -213,6 +225,17 @@ pub(crate) fn ensure_action_not_paused(env: &Env, action: Symbol) -> Result<(), 
         return Err(ContractError::ContractPaused);
     }
     Ok(())
+}
+
+/// Shared validation for a resolver-supplied [`ResolutionType`], invoked by
+/// every entry point that records or acts on a resolution
+/// (`resolve_dispute`, `resolve_dispute_with_reason`, `vote`,
+/// `vote_with_reason`, and `finalize_dispute`). `Split(bps)` must be a strict
+/// partial split in `1..=9_999` basis points; `0` and `10_000` duplicate
+/// `Refund` and `Release` and are rejected with `InvalidSplitBps` so full
+/// outcomes have exactly one canonical encoding.
+pub(crate) fn validate_resolution(res: &ResolutionType) -> Result<(), ContractError> {
+    res.validate()
 }
 
 pub(crate) fn require_admin(env: &Env) -> Result<Address, ContractError> {
@@ -999,10 +1022,25 @@ pub(crate) fn extend_escrow_ttl(env: &Env, escrow_id: u64) -> Result<(), Contrac
         DataKey::PendingExpiry(escrow_id),
         DataKey::ResolverVotes(escrow_id),
         DataKey::BasketTokens(escrow_id),
+        DataKey::BasketTokensV2(escrow_id),
         DataKey::DeliveryProposal(escrow_id),
+        DataKey::EvidenceLog(escrow_id),
+        DataKey::EvidenceCount(escrow_id),
     ] {
         if persistent.has(&key) {
             persistent.extend_ttl(&key, ext, ext);
+        }
+    }
+
+    // Evidence submitted in appeal rounds `>= 1` lives under one
+    // `EvidenceLogRound` key per round; extend each round that exists (issue
+    // #1417). `appeal_count` bounds the loop (`<= MAX_MAX_APPEALS`).
+    if let Ok(dispute) = load_dispute(env, escrow_id) {
+        for round in 1..=dispute.appeal_count {
+            let key = DataKey::EvidenceLogRound(escrow_id, round);
+            if persistent.has(&key) {
+                persistent.extend_ttl(&key, ext, ext);
+            }
         }
     }
 
@@ -1160,6 +1198,28 @@ pub(crate) fn distribute_to_payees(
     Ok(())
 }
 
+/// Restores provisional dispute fees back onto the escrow principal.
+///
+/// The fees were deducted and paid out when a resolution moved the escrow to
+/// PendingFinalization. Call this only when leaving that state by appeal,
+/// sanction, or cancellation, before returning or re-adjudicating the escrow.
+pub(crate) fn restore_provisional_dispute_fees(
+    escrow: &mut EscrowData,
+    dispute: &mut DisputeData,
+) -> Result<i128, ContractError> {
+    escrow.amount = escrow
+        .amount
+        .checked_add(dispute.arbitration_fee)
+        .ok_or(ContractError::ArithmeticError)?;
+    escrow.amount = escrow
+        .amount
+        .checked_add(dispute.resolver_fee)
+        .ok_or(ContractError::ArithmeticError)?;
+
+    let restored = escrow.amount;
+    Ok(restored)
+}
+
 /// Returns `true` when a stored basket entry must be moved value-for-value:
 /// it is not the escrow's primary token and it carries a positive amount.
 ///
@@ -1256,6 +1316,13 @@ pub(crate) fn payout_basket_tokens(
             net_amount,
             fee,
         );
+        crate::events::emit_basket_token_settled(
+            env,
+            escrow_id,
+            entry.token,
+            recipient.clone(),
+            net_amount,
+        );
     }
     Ok(())
 }
@@ -1285,7 +1352,7 @@ pub(crate) fn payout_basket_tokens_split(
         if !is_transferable_basket_entry(&entry, primary_token) {
             continue;
         }
-        crate::helpers::payout::transfer_basket_split_with_fees(
+        let (payee_net, buyer_net) = crate::helpers::payout::transfer_basket_split_with_fees(
             env,
             &entry.token,
             payee,
@@ -1297,6 +1364,15 @@ pub(crate) fn payout_basket_tokens_split(
             &fee_collector,
             config.treasury.as_ref(),
         )?;
+        for (recipient, amount) in [(payee, payee_net), (buyer, buyer_net)] {
+            crate::events::emit_basket_token_settled(
+                env,
+                escrow_id,
+                entry.token.clone(),
+                recipient.clone(),
+                amount,
+            );
+        }
     }
     Ok(())
 }
@@ -1357,6 +1433,64 @@ pub(crate) fn distribute_basket_tokens(
                 treasury_addr,
                 platform_fee,
             );
+        }
+    }
+    Ok(())
+}
+
+/// Distributes all secondary basket tokens across the escrow's payees.
+pub(crate) fn distribute_basket_tokens(
+    env: &Env,
+    escrow_id: u64,
+    payees: &BoundedPayees,
+) -> Result<(), ContractError> {
+    let escrow = load_escrow(env, escrow_id)?;
+    let basket_tokens = load_basket_tokens(env, escrow_id);
+    for i in 0..basket_tokens.len() {
+        let entry = basket_tokens
+            .get(i)
+            .ok_or(ContractError::BasketIndexOutOfBounds)?;
+        if is_transferable_basket_entry(&entry, &escrow.token) {
+            distribute_to_payees(env, &entry.token, payees, entry.amount)?;
+        }
+    }
+    Ok(())
+}
+
+/// Splits secondary basket tokens: the seller share goes proportionally to
+/// payees and the buyer remainder goes directly to the buyer.
+pub(crate) fn distribute_split_basket_tokens(
+    env: &Env,
+    escrow_id: u64,
+    payees: &BoundedPayees,
+    buyer: &Address,
+    seller_bps: u32,
+) -> Result<(), ContractError> {
+    if seller_bps > BASIS_POINTS {
+        return Err(ContractError::InvalidAmount);
+    }
+    let escrow = load_escrow(env, escrow_id)?;
+    let basket_tokens = load_basket_tokens(env, escrow_id);
+    for i in 0..basket_tokens.len() {
+        let entry = basket_tokens
+            .get(i)
+            .ok_or(ContractError::BasketIndexOutOfBounds)?;
+        if !is_transferable_basket_entry(&entry, &escrow.token) {
+            continue;
+        }
+        let seller_amount = entry
+            .amount
+            .checked_mul(i128::from(seller_bps))
+            .ok_or(ContractError::ArithmeticError)?
+            .checked_div(i128::from(BASIS_POINTS))
+            .ok_or(ContractError::ArithmeticError)?;
+        let buyer_amount = entry
+            .amount
+            .checked_sub(seller_amount)
+            .ok_or(ContractError::ArithmeticError)?;
+        distribute_to_payees(env, &entry.token, payees, seller_amount)?;
+        if buyer_amount > 0 {
+            payout(env, &entry.token, buyer, buyer_amount);
         }
     }
     Ok(())
@@ -1725,6 +1859,45 @@ pub(crate) fn validate_appeal_fee_bps(fee_bps: u32) -> Result<(), ContractError>
         return Err(ContractError::AppealFeeExceedsMax);
     }
     Ok(())
+}
+
+/// Computes the out-of-pocket appeal fee for the *next* appeal round of an
+/// escrow awaiting finalization: round `n = appeal_count + 1` (1-based)
+/// charges `n * appeal_fee_bps`, capped at `BASIS_POINTS` (issue #1205),
+/// applied to the original funded principal — `escrow_amount` plus the
+/// provisional arbitration and resolver fees recorded on the dispute
+/// (issue #1202).
+///
+/// Returns `(fee, fee_basis, escalated_bps)`. When the appeal fee is disabled
+/// (`appeal_fee_bps == 0`) the basis reconstruction is skipped and the result
+/// is `(0, escrow_amount, 0)`. Shared by `appeal_dispute` (which collects the
+/// fee) and the read-only `calculate_appeal_fee` query so previews always
+/// match what the contract will charge.
+pub(crate) fn compute_appeal_fee(
+    env: &Env,
+    escrow_amount: i128,
+    arbitration_fee: i128,
+    resolver_fee: i128,
+    appeal_count: u32,
+) -> Result<(i128, i128, u32), ContractError> {
+    let appeal_round = appeal_count
+        .checked_add(1)
+        .ok_or(ContractError::MaxAppealsReached)?;
+    let multiplier = appeal_round.min(crate::MAX_APPEAL_FEE_MULTIPLIER);
+    let appeal_fee_bps = read_appeal_fee_bps(env)
+        .checked_mul(multiplier)
+        .ok_or(ContractError::ArithmeticError)?
+        .min(crate::BASIS_POINTS);
+    if appeal_fee_bps == 0 {
+        return Ok((0, escrow_amount, 0));
+    }
+    let fee_basis = escrow_amount
+        .checked_add(arbitration_fee)
+        .ok_or(ContractError::ArithmeticError)?
+        .checked_add(resolver_fee)
+        .ok_or(ContractError::ArithmeticError)?;
+    let fee = crate::helpers::payout::calculate_fee(fee_basis, appeal_fee_bps)?;
+    Ok((fee, fee_basis, appeal_fee_bps))
 }
 
 /// Returns whether recovery mode is enabled (issue #914). When true,

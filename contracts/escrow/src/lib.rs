@@ -12,7 +12,7 @@
 )]
 use crate::internal::{
     add_or_update_vote, ensure_action_not_paused, execute_resolution_transition, get_ttl_extension,
-    load_escrow, save_resolver_votes, tally_votes, terminal_state_error,
+    load_escrow, save_resolver_votes, tally_votes, terminal_state_error, validate_resolution,
 };
 use soroban_sdk::{contract, contracttype, Address, Env, Symbol, Val, Vec};
 
@@ -376,7 +376,7 @@ fn resolve_or_vote_internal(
     memo: soroban_sdk::Bytes,
 ) -> Result<(), ContractError> {
     ensure_action_not_paused(env, Symbol::new(env, "RESOLVE"))?;
-    resolution.validate()?;
+    validate_resolution(&resolution)?;
     let escrow = load_escrow(env, escrow_id)?;
 
     if escrow.state != EscrowState::Disputed {
@@ -493,6 +493,7 @@ mod test_sep41;
 mod test_set_fee_boundary;
 mod test_set_fee_collector;
 mod test_shipping_window;
+mod test_split_validation;
 mod test_state_flow_fixes;
 mod test_state_history;
 mod test_storage_collision;

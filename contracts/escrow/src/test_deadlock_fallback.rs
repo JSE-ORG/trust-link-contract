@@ -14,6 +14,7 @@ use soroban_sdk::{
 struct MultiSetup {
     client: EscrowClient<'static>,
     admin: Address,
+    seller: Address,
     buyer: Address,
     resolvers: Vec<Address>,
     token: Address,
@@ -64,6 +65,7 @@ fn setup(env: &Env, threshold: u32, resolver_count: u32) -> MultiSetup {
     MultiSetup {
         client,
         admin,
+        seller,
         buyer,
         resolvers,
         token,
@@ -106,7 +108,7 @@ fn split_majority_release_resolves_after_window() {
 }
 
 #[test]
-fn tied_vote_resolves_to_refund_after_window() {
+fn tied_vote_resolves_to_weighted_split_after_window() {
     let env = Env::default();
     env.ledger().set_timestamp(1_000_000);
     let s = setup(&env, 3, 3);
@@ -119,13 +121,85 @@ fn tied_vote_resolves_to_refund_after_window() {
     env.ledger()
         .set_timestamp(env.ledger().timestamp() + crate::DISPUTE_DEADLOCK_WINDOW + 1);
     s.client.resolve_deadlocked_dispute(&s.id);
+    assert_eq!(
+        s.client.get_escrow(&s.id).state,
+        EscrowState::PendingFinalization
+    );
+    // Canonical deadlock marker distinguishes the fallback ruling.
+    let dispute = s.client.get_dispute(&s.id).unwrap();
+    assert_eq!(dispute.resolution_reason, Some(symbol_short!("DEADLOCK")));
 
     env.ledger()
         .set_timestamp(env.ledger().timestamp() + crate::APPEAL_WINDOW + 1);
     s.client.finalize_dispute(&s.admin, &s.id);
 
-    assert_eq!(s.client.get_escrow(&s.id).state, EscrowState::Refunded);
-    assert_eq!(token::Client::new(&env, &s.token).balance(&s.buyer), 1000);
+    // Weighted average of Release (10000) and Refund (0) is Split(5000):
+    // 500 to the seller, 500 back to the buyer (fee_bps is 0 in this fixture).
+    let tc = token::Client::new(&env, &s.token);
+    assert_eq!(s.client.get_escrow(&s.id).state, EscrowState::Completed);
+    assert_eq!(tc.balance(&s.seller), 500);
+    assert_eq!(tc.balance(&s.buyer), 500);
+}
+
+#[test]
+fn all_resolvers_voted_deadlock_resolves_before_window() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000_000);
+    let s = setup(&env, 3, 3);
+
+    // Every committee member votes with no exact-type quorum: Release,
+    // Refund, and Split(6000) can never agree on one ResolutionType.
+    s.client
+        .resolve_dispute(&s.resolver(0), &s.id, &ResolutionType::Release);
+    s.client
+        .resolve_dispute(&s.resolver(1), &s.id, &ResolutionType::Refund);
+    s.client
+        .resolve_dispute(&s.resolver(2), &s.id, &ResolutionType::Split(6_000));
+
+    // votes.len() == resolvers.count(): no further vote can arrive, so the
+    // deadlock fallback runs immediately without waiting out the window.
+    s.client.resolve_deadlocked_dispute(&s.id);
+    assert_eq!(
+        s.client.get_escrow(&s.id).state,
+        EscrowState::PendingFinalization
+    );
+
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + crate::APPEAL_WINDOW + 1);
+    s.client.finalize_dispute(&s.admin, &s.id);
+
+    // Weighted average: (10000 + 0 + 6000) / 3 = 5333 -> Split(5333):
+    // floor(1000 * 5333 / 10000) = 533 to the seller, 467 to the buyer.
+    let tc = token::Client::new(&env, &s.token);
+    assert_eq!(s.client.get_escrow(&s.id).state, EscrowState::Completed);
+    assert_eq!(tc.balance(&s.seller), 533);
+    assert_eq!(tc.balance(&s.buyer), 467);
+}
+
+#[test]
+fn split_only_votes_deadlock_to_weighted_average() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000_000);
+    let s = setup(&env, 3, 3);
+
+    // Three different split parameters: no exact-type quorum is reachable,
+    // but the weighted average still yields a deterministic ruling.
+    for (i, bps) in [4_000_u32, 5_000, 6_000].iter().enumerate() {
+        s.client
+            .resolve_dispute(&s.resolver(i as u32), &s.id, &ResolutionType::Split(*bps));
+    }
+
+    s.client.resolve_deadlocked_dispute(&s.id);
+
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + crate::APPEAL_WINDOW + 1);
+    s.client.finalize_dispute(&s.admin, &s.id);
+
+    // Average of 4000/5000/6000 = 5000 -> Split(5000): 500 / 500.
+    let tc = token::Client::new(&env, &s.token);
+    assert_eq!(s.client.get_escrow(&s.id).state, EscrowState::Completed);
+    assert_eq!(tc.balance(&s.seller), 500);
+    assert_eq!(tc.balance(&s.buyer), 500);
 }
 
 #[test]
