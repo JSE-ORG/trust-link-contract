@@ -220,13 +220,15 @@ fn create_basket_escrow_core(
     grace_period: u64,
 ) -> Result<u64, ContractError> {
     let notes = notes.unwrap_or_else(|| String::from_str(env, ""));
+    let effective_fee_bps =
+        fee_bps.saturating_sub(storage::merchant_fee_discount_bps(env, &seller));
     validate_basket_creation_params(
         env,
         &seller,
         buyer.as_ref(),
         &resolvers,
         &entries,
-        fee_bps,
+        effective_fee_bps,
         resolver_fee_bps,
         shipping_window,
         &notes,
@@ -251,7 +253,7 @@ fn create_basket_escrow_core(
         resolvers,
         token: primary.token.clone(),
         amount: primary.amount,
-        fee_bps,
+        fee_bps: effective_fee_bps,
         resolver_fee_bps,
         platform_fee_bps: 0,
         arbitration_fee_bps: 0,
