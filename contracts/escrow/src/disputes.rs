@@ -620,17 +620,25 @@ impl Escrow {
                 // `payee_net + buyer_net + total_fees == escrow.amount` holds
                 // exactly. `payout` skips zero shares, so strict tokens that
                 // reject 0-amount transfers are never called.
-                let (payee_gross, _) =
+                let (payee_gross, buyer_gross) =
                     crate::helpers::payout::split_net(escrow.amount, *split_bps)?;
-                // `max(0)` floors the share: `saturating_sub` alone can still
-                // go negative when the payee share is smaller than the fees.
-                let payee_net = payee_gross.saturating_sub(total_fees).max(0);
-                let buyer_net = escrow
-                    .amount
-                    .checked_sub(payee_net)
-                    .ok_or(ContractError::InsufficientBalance)?
-                    .checked_sub(total_fees)
-                    .ok_or(ContractError::InsufficientBalance)?;
+                let payee_fee = total_fees.min(payee_gross);
+                let buyer_fee = total_fees
+                    .checked_sub(payee_fee)
+                    .ok_or(ContractError::AmountCalculationOverflow)?;
+                let payee_net = payee_gross
+                    .checked_sub(payee_fee)
+                    .ok_or(ContractError::AmountCalculationOverflow)?;
+                let buyer_net = buyer_gross
+                    .checked_sub(buyer_fee)
+                    .ok_or(ContractError::AmountCalculationOverflow)?;
+                let accounted = payee_net
+                    .checked_add(buyer_net)
+                    .and_then(|value| value.checked_add(total_fees))
+                    .ok_or(ContractError::AmountCalculationOverflow)?;
+                if accounted != escrow.amount {
+                    return Err(ContractError::AmountCalculationOverflow);
+                }
                 payout(&env, &escrow.token, &recipient, payee_net);
                 payout(&env, &escrow.token, buyer, buyer_net);
                 crate::internal::payout_basket_tokens_split(
@@ -649,44 +657,6 @@ impl Escrow {
             _ => {
                 payout(&env, &escrow.token, &recipient, payout_amount);
                 payout_basket_tokens(&env, escrow_id, &recipient, Some(escrow.fee_bps))?;
-            }
-        }
-        match resolution {
-            ResolutionType::Release => {
-                distribute_to_payees(&env, &escrow.token, &escrow.payees, payout_amount)?;
-                distribute_basket_tokens(&env, escrow_id, &escrow.payees)?;
-            }
-            ResolutionType::Refund => {
-                payout(&env, &escrow.token, &recipient, payout_amount);
-                payout_basket_tokens(&env, escrow_id, &recipient)?;
-            }
-            ResolutionType::Split(seller_bps) => {
-                if seller_bps > BASIS_POINTS {
-                    return Err(ContractError::InvalidAmount);
-                }
-                let buyer = escrow
-                    .buyer
-                    .clone()
-                    .ok_or(ContractError::EscrowHasNoBuyer)?;
-                let seller_amount = payout_amount
-                    .checked_mul(i128::from(seller_bps))
-                    .ok_or(ContractError::ArithmeticError)?
-                    .checked_div(i128::from(BASIS_POINTS))
-                    .ok_or(ContractError::ArithmeticError)?;
-                let buyer_amount = payout_amount
-                    .checked_sub(seller_amount)
-                    .ok_or(ContractError::ArithmeticError)?;
-                distribute_to_payees(&env, &escrow.token, &escrow.payees, seller_amount)?;
-                if buyer_amount > 0 {
-                    payout(&env, &escrow.token, &buyer, buyer_amount);
-                }
-                distribute_split_basket_tokens(
-                    &env,
-                    escrow_id,
-                    &escrow.payees,
-                    &buyer,
-                    seller_bps,
-                )?;
             }
         }
         emit_dispute_resolved(
