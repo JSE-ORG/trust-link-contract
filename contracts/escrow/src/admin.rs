@@ -1184,8 +1184,12 @@ impl Escrow {
                 version: next_version,
             });
             let ext = storage::get_ttl_extension(&env);
-            env.storage().persistent().set(&DataKey::UpgradeHistory, &history);
-            env.storage().persistent().extend_ttl(&DataKey::UpgradeHistory, ext / 2, ext);
+            env.storage()
+                .persistent()
+                .set(&DataKey::UpgradeHistory, &history);
+            env.storage()
+                .persistent()
+                .extend_ttl(&DataKey::UpgradeHistory, ext / 2, ext);
             env.storage()
                 .persistent()
                 .set(&DataKey::UpgradeHistory, &history);
@@ -1197,7 +1201,6 @@ impl Escrow {
 
         env.deployer()
             .update_current_contract(soroban_sdk::ContractExecutable::Wasm(new_wasm_hash.clone()));
-            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash.clone()));
         emit_contract_upgraded(&env, admin, new_wasm_hash);
         let _ = version; // version is embedded in the history record
         Ok(())
@@ -2367,7 +2370,6 @@ impl Escrow {
         }
         env.deployer()
             .update_current_contract(soroban_sdk::ContractExecutable::Wasm(new_wasm_hash));
-            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
         Ok(())
     }
 
@@ -2506,30 +2508,27 @@ impl Escrow {
         storage::read_accumulated_fees(&env, &token)
     }
 
-    /// Pull-based withdrawal of accumulated protocol fees for `token`.
+    /// Returns fees attributed specifically to `collector` for `token`.
+    pub fn get_collector_fees(env: Env, collector: Address, token: Address) -> i128 {
+        storage::read_collector_fees(&env, &collector, &token)
+    }
+
+    /// Pull-based withdrawal of accumulated fees for `token`.
     ///
-    /// Only callable by the configured `fee_collector`. Clears
-    /// `DataKey::AccumulatedFees(token)` before transferring tokens (CEI).
+    /// Any past or active collector may claim only its own attributed balance.
     pub fn claim_accumulated_fees(
         env: Env,
         caller: Address,
         token: Address,
     ) -> Result<i128, ContractError> {
         caller.require_auth();
-        let fee_collector = storage::read_global_config(&env)
-            .fee_collector
-            .ok_or(ContractError::NotInitialized)?;
-        if caller != fee_collector {
-            return Err(ContractError::NotAuthorized);
-        }
-
-        let amount = storage::take_accumulated_fees(&env, &token);
+        let amount = storage::take_accumulated_fees(&env, &caller, &token);
         if amount <= 0 {
             return Err(ContractError::InsufficientBalance);
         }
 
-        payout(&env, &token, &fee_collector, amount);
-        crate::events::emit_accumulated_fees_claimed(&env, fee_collector, token, amount);
+        payout(&env, &token, &caller, amount);
+        crate::events::emit_accumulated_fees_claimed(&env, caller.clone(), token.clone(), amount);
         Ok(amount)
     }
 }
