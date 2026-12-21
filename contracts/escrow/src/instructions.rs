@@ -1516,7 +1516,8 @@ impl Escrow {
         auth!(caller);
 
         ensure_action_not_paused(&env, Symbol::new(&env, "co_signed_release"))?;
-        let escrow = load_escrow(&env, escrow_id)?;
+        crate::internal::ensure_not_expired(&env, escrow_id)?;
+        let mut escrow = load_escrow(&env, escrow_id)?;
 
         let buyer = escrow
             .buyer
@@ -1557,42 +1558,17 @@ impl Escrow {
             return Err(ContractError::InvalidState);
         }
 
-        let fee_config = read_fee_config(&env);
-        let fee_collector = crate::storage::require_fee_collector(&env)?;
-
-        let prev_state = escrow.state.clone();
-        let mut updated = escrow;
-        updated.state = EscrowState::Completed;
-
-        let transition_index = save_escrow(&env, escrow_id, &updated, Some(&prev_state))
-            .ok_or(ContractError::InvalidStateTransition)?;
-        // A delivery proposal can only exist while the escrow is Shipped, so
-        // completing it here must drop the orphaned entry.
-        clear_delivery_proposal(&env, escrow_id);
-        record_escrow_completed(&env, escrow_id)?;
-
-        transfer_with_protocol_fee(
-            &env,
-            &updated.token,
-            &first_payee,
-            &fee_collector,
-            updated.amount,
-            fee_config.protocol_fee_bps,
-        )?;
-        payout_basket_tokens(
-            &env,
-            escrow_id,
-            &first_payee,
-            Some(fee_config.protocol_fee_bps),
-        )?;
-        let co_signed_payees = updated.payees.len();
+        let co_signed_payees = escrow.payees.len();
+        let snapshot_fee_bps = escrow.fee_bps;
+        let (prev_state, _, transition_index) =
+            settle_escrow_to_payees(&env, &mut escrow, escrow_id, snapshot_fee_bps)?;
         emit_escrow_completed(
             &env,
             escrow_id,
             transition_index,
             first_payee,
-            updated.amount,
-            fee_config.protocol_fee_bps,
+            escrow.amount,
+            snapshot_fee_bps,
             co_signed_payees,
             soroban_sdk::symbol_short!("CoSigned"),
             prev_state,

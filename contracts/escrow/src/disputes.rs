@@ -491,7 +491,7 @@ impl Escrow {
 
         let prev_state = escrow.state.clone();
         // For `Split` the event's `recipient` is the primary payee; the buyer
-        // is paid its share separately below (see `buyer_split`).
+        // is paid its share separately below.
         let recipient = match resolution {
             ResolutionType::Release | ResolutionType::Split(_) => escrow
                 .payees
@@ -503,83 +503,35 @@ impl Escrow {
                 .buyer
                 .clone()
                 .ok_or(ContractError::EscrowHasNoBuyer)?,
-            ResolutionType::Split(_) => escrow
-                .buyer
-                .clone()
-                .ok_or(ContractError::EscrowHasNoBuyer)?,
         };
-        let buyer_split = if matches!(resolution, ResolutionType::Split(_)) {
-            Some(
-                escrow
-                    .buyer
-                    .clone()
-                    .ok_or(ContractError::EscrowHasNoBuyer)?,
-            )
-        } else {
-            None
-        };
-
         let fee_collector = crate::storage::require_fee_collector(&env)?;
 
         // Arbitration and resolver fees were only recorded provisionally by
         // `execute_resolution_transition`; they are paid here, atomically with
         // the principal payout, so an appeal can never leak them.
-        let platform_fee_bps = escrow.platform_fee_bps;
-
-        // ── FEE BASIS (original funded principal) ──
-        // `execute_resolution_transition` provisionally subtracted the
-        // arbitration and resolver fees from `escrow.amount`. Charging the
-        // platform and protocol fees on that reduced remainder would compound
-        // every fee on a shrinking base, so reconstruct the original funded
-        // principal by adding the two recorded fees back.
-        let fee_basis = escrow
-            .amount
-            .checked_add(dispute_data.arbitration_fee)
-            .ok_or(ContractError::ArithmeticError)?
-            .checked_add(dispute_data.resolver_fee)
-            .ok_or(ContractError::ArithmeticError)?;
-
-        // Buyer refunds are settlement-fee-free (issue #1409): a `Refund`
-        // resolution returns the full remaining principal — net only of the
-        // arbitration/resolver fees already paid out above — with no protocol
-        // or platform fee, matching `cancel_escrow`, `mutual_cancel`,
-        // `reclaim_expired`, and `claim_dispute_timeout`.
-        let is_refund = matches!(resolution, ResolutionType::Refund);
 
         let treasury = crate::storage::get_treasury_address(&env);
-        let platform_fee = if !is_refund && platform_fee_bps > 0 && treasury.is_some() {
-            crate::helpers::payout::calculate_fee(fee_basis, platform_fee_bps)?
-        } else {
-            0
-        };
-
-        // The protocol fee is a flat percentage of the same principal and is
-        // independent of the platform fee — no compounding on a reduced base.
-        let protocol_fee = if is_refund {
-            0
-        } else {
-            crate::helpers::payout::calculate_fee(fee_basis, escrow.fee_bps)?
-        };
-
-        // Net payout: the principal minus the provisional arbitration and
-        // resolver fees (`escrow.amount` is already net of them), minus the
-        // platform and protocol fees settled here.
-        let total_fees = platform_fee
-            .checked_add(protocol_fee)
-            .ok_or(ContractError::FeeCalculationOverflow)?;
-        if total_fees > escrow.amount {
-            return Err(ContractError::InsufficientBalance);
-        }
+        let allocation = crate::helpers::payout::calculate_dispute_settlement_allocations(
+            &env,
+            &escrow,
+            &resolution,
+            dispute_data.arbitration_fee,
+            dispute_data.resolver_fee,
+            treasury.is_some(),
+        )?;
+        let platform_fee = allocation.platform_fee;
+        let protocol_fee = allocation.protocol_fee;
         let payout_amount = escrow
             .amount
-            .checked_sub(total_fees)
+            .checked_sub(platform_fee)
+            .ok_or(ContractError::InsufficientBalance)?
+            .checked_sub(protocol_fee)
             .ok_or(ContractError::InsufficientBalance)?;
 
         // ── EFFECTS (state mutations) — must precede all external calls (CEI) ──
         let new_state = match resolution {
             ResolutionType::Release | ResolutionType::Split(_) => EscrowState::Completed,
             ResolutionType::Refund => EscrowState::Refunded,
-            ResolutionType::Split(_) => EscrowState::Completed,
         };
         escrow.state = new_state.clone();
         let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
@@ -612,9 +564,6 @@ impl Escrow {
             }
             ResolutionType::Refund => {
                 record_escrow_refunded(&env, escrow_id)?;
-            }
-            ResolutionType::Split(_) => {
-                record_escrow_completed(&env, escrow_id)?;
             }
         }
 
@@ -658,61 +607,17 @@ impl Escrow {
                 platform_fee,
             );
         }
-        match (&resolution, &buyer_split) {
-            (ResolutionType::Split(split_bps), Some(buyer)) => {
-                // Seller-side fee precedence (issue #1416): the principal is
-                // split fee-free first, then `total_fees` (platform + protocol)
-                // is deducted from the payee share. The buyer's share is
-                // refunded untaxed whenever the payee share can cover the
-                // fees; only an unavoidable shortfall (`payee_gross <
-                // total_fees`, e.g. `Split(0)`) spills onto the buyer so that
-                // `payee_net + buyer_net + total_fees == escrow.amount` holds
-                // exactly. `payout` skips zero shares, so strict tokens that
-                // reject 0-amount transfers are never called.
-                let (payee_gross, _) =
-                    crate::helpers::payout::split_net(escrow.amount, *split_bps)?;
-                // `max(0)` floors the share: `saturating_sub` alone can still
-                // go negative when the payee share is smaller than the fees.
-                let payee_net = payee_gross.saturating_sub(total_fees).max(0);
-                let buyer_net = escrow
-                    .amount
-                    .checked_sub(payee_net)
-                    .ok_or(ContractError::InsufficientBalance)?
-                    .checked_sub(total_fees)
-                    .ok_or(ContractError::InsufficientBalance)?;
-                payout(&env, &escrow.token, &recipient, payee_net);
-                payout(&env, &escrow.token, buyer, buyer_net);
-                crate::internal::payout_basket_tokens_split(
-                    &env,
-                    escrow_id,
-                    &recipient,
-                    buyer,
-                    *split_bps,
-                    escrow.fee_bps,
-                )?;
-            }
-            (ResolutionType::Refund, _) => {
-                payout(&env, &escrow.token, &recipient, payout_amount);
-                payout_basket_tokens(&env, escrow_id, &recipient, None)?;
-            }
-            _ => {
-                payout(&env, &escrow.token, &recipient, payout_amount);
-                payout_basket_tokens(&env, escrow_id, &recipient, Some(escrow.fee_bps))?;
-            }
-        }
-        if dispute_data.arbitration_fee > 0 {
-            payout(
-                &env,
-                &escrow.token,
-                &fee_collector,
-                dispute_data.arbitration_fee,
-            );
-        }
-        if dispute_data.resolver_fee > 0 {
-            payout(&env, &escrow.token, &resolved_by, dispute_data.resolver_fee);
-        }
         match resolution {
             ResolutionType::Release => {
+                for instruction in allocation.payee_allocations.iter() {
+                    payout(
+                        &env,
+                        &escrow.token,
+                        &instruction.recipient,
+                        instruction.amount,
+                    );
+                }
+                payout_basket_tokens(&env, escrow_id, &recipient, Some(escrow.fee_bps))?;
                 distribute_to_payees(
                     &env,
                     &escrow.token,
@@ -724,16 +629,23 @@ impl Escrow {
             }
             ResolutionType::Refund => {
                 payout(&env, &escrow.token, &recipient, payout_amount);
-                payout_basket_tokens(&env, escrow_id, &recipient)?;
+                payout_basket_tokens(&env, escrow_id, &recipient, None)?;
             }
-            ResolutionType::Split(seller_bps) => {
-                if seller_bps > BASIS_POINTS {
-                    return Err(ContractError::InvalidAmount);
-                }
+            ResolutionType::Split(_) => {
                 let buyer = escrow
                     .buyer
                     .clone()
                     .ok_or(ContractError::EscrowHasNoBuyer)?;
+                for instruction in allocation.payee_allocations.iter() {
+                    payout(
+                        &env,
+                        &escrow.token,
+                        &instruction.recipient,
+                        instruction.amount,
+                    );
+                }
+                if allocation.buyer_amount > 0 {
+                    payout(&env, &escrow.token, &buyer, allocation.buyer_amount);
                 let seller_amount = payout_amount
                     .checked_mul(i128::from(seller_bps))
                     .ok_or(ContractError::ArithmeticError)?
