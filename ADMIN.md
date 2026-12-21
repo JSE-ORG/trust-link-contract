@@ -88,6 +88,8 @@ immediately for both admins and keepers:
 | `queue_set_arbitration_fee` | `queue_set_arbitration_fee` | |
 | `execute_set_arbitration_fee` | `execute_set_arbitration_fee` | |
 | `set_fee` | `set_fee` | Test/`testutils` builds only. |
+| `cancel_pending_finalization` | `cancel_pending_finalization` / `admin_cancel_finalization` | Admin dispute-recovery override. Ignores the **global** pause so governance can unstick a `PendingFinalization` escrow during an incident; still honours a per-action pause. |
+| `sanction_resolver` | `sanction_resolver` | Admin resolver-rotation override. Same semantics: per-action pause only, never blocked by the global pause. |
 
 Example (Stellar CLI):
 

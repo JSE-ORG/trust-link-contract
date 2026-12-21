@@ -139,13 +139,10 @@ fi
 # ── 4. migrate storage ───────────────────────────────────────────────────────
 if [ "$SKIP_MIGRATE" -eq 0 ]; then
     log "running storage migration"
-    # `migrate` returns AlreadyInitialized when storage is current, which is the
-    # expected outcome of a retried or upgrade-only release.
-    if run -- migrate --caller "$(stellar keys address "$ADMIN")" >/dev/null 2>&1; then
-        ok "storage migrated"
-    else
-        warn "migrate did not apply (storage is already at the current version)"
-    fi
+    # Current-version migrations succeed as no-ops, so failures indicate a
+    # genuine issue and must stop the deployment flow.
+    run -- migrate --caller "$(stellar keys address "$ADMIN")" >/dev/null
+    ok "storage migration completed"
 else
     log "skipping storage migration (--skip-migrate)"
 fi

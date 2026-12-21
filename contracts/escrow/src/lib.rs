@@ -6,10 +6,11 @@
 )]
 use crate::internal::{
     add_or_update_vote, ensure_action_not_paused, execute_resolution_transition, get_ttl_extension,
-    load_escrow, save_resolver_votes, tally_votes, terminal_state_error,
+    load_escrow, save_resolver_votes, tally_votes, terminal_state_error, validate_resolution,
 };
 use soroban_sdk::{contract, contracttype, Address, Env, Symbol, Val, Vec};
 
+pub mod auth_guard;
 pub mod errors;
 pub mod events;
 pub mod helpers;
@@ -26,9 +27,10 @@ pub use crate::errors::ContractError;
 pub use crate::events::*;
 pub use crate::types::{
     BoundedBasket, ContractConfig, ContractStats, DataKey, DisputeData, DisputeStatus,
-    Escrow as EscrowData, EscrowInput, EscrowState, ExpirySchedule, FeeConfig, GlobalConfig, Payee,
-    PublicContractConfig, ResolutionType, ResolverSet, ResolverVote, TimelockOperation,
-    TimelockProposal, TokenBalanceInfo, TokenEntry, BASKET_CAPACITY,
+    Escrow as EscrowData, EscrowInput, EscrowState, EvidenceEntry, ExpirySchedule,
+    FallbackResolver, FeeConfig, GlobalConfig, MultiResolver, Payee, PublicContractConfig,
+    ResolutionType, ResolverSet, ResolverVote, TimelockOperation, TimelockProposal,
+    TokenBalanceInfo, TokenEntry, UpgradeRecord, BASKET_CAPACITY,
 };
 
 /// A single call descriptor used by the `multicall` batching function.
@@ -81,8 +83,8 @@ pub const CONTRACT_VERSION: u32 = 1;
 /// The on-chain storage schema version this build expects.
 ///
 /// Bump this whenever the layout of a stored type changes, and extend
-/// [`Escrow::migrate`] with the corresponding step. Contracts deployed before
-/// versioning existed report `0`; see `docs/UPGRADES.md`.
+/// [`Escrow::migrate`] with the corresponding step. Initialized contracts
+/// deployed before versioning existed report version 1; see `docs/UPGRADES.md`.
 pub const STORAGE_VERSION: u32 = 2;
 
 /// Maximum platform fee in basis points (200 = 2%).
@@ -368,7 +370,7 @@ fn resolve_or_vote_internal(
     memo: soroban_sdk::Bytes,
 ) -> Result<(), ContractError> {
     ensure_action_not_paused(env, Symbol::new(env, "RESOLVE"))?;
-    resolution.validate()?;
+    validate_resolution(&resolution)?;
     let escrow = load_escrow(env, escrow_id)?;
 
     if escrow.state != EscrowState::Disputed {
@@ -485,6 +487,7 @@ mod test_sep41;
 mod test_set_fee_boundary;
 mod test_set_fee_collector;
 mod test_shipping_window;
+mod test_split_validation;
 mod test_state_flow_fixes;
 mod test_state_history;
 mod test_storage_collision;

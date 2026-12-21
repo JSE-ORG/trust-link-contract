@@ -180,7 +180,7 @@ fn clear_all_timelock_proposals(env: &Env, canceller: &Address) {
             env.storage()
                 .instance()
                 .set(&DataKey::InvalidatedTimelockOp(operation), &true);
-            let proposer = proposal.proposer.clone();
+            let proposer = proposal.proposer;
             emit_timelock_cancelled(env, operation, proposer.clone(), canceller.clone());
             emit_timelock_admin_mismatch(env, operation, proposer);
         }
@@ -504,35 +504,115 @@ impl Escrow {
         Ok(())
     }
 
-    pub fn get_storage_version(env: Env) -> u32 {
+    /// One-time strict contract setup: atomically initializes the contract with
+    /// the token allowlist **enabled** from genesis and populated with
+    /// `allowed_tokens` (issue #1293).
+    ///
+    /// Eliminates the deployment window between [`Escrow::initialize`] and
+    /// [`Escrow::set_token_allowlist_enabled`] during which untrusted SEP-41
+    /// tokens could otherwise be used to create escrows. Duplicate entries in
+    /// `allowed_tokens` are deduplicated while preserving order; passing the
+    /// zero address for `admin`, `fee_collector`, or any token reverts with
+    /// `InvalidAddress`. Emits `ContractInitialized` and `AllowlistToggled`.
+    pub fn initialize_with_allowlist(
+        env: Env,
+        admin: Address,
+        fee_collector: Address,
+        fee_bps: u32,
+        allowed_tokens: Vec<Address>,
+    ) -> Result<(), ContractError> {
+        if env.storage().instance().has(&DataKey::Admin) {
+            return Err(ContractError::AlreadyInitialized);
+        }
+        if admin == fee_collector {
+            return Err(ContractError::InvalidAddress);
+        }
+        validate_arbitration_fee_bps(fee_bps)?;
+
+        let zero = crate::zero_address(&env);
+        if admin == zero || fee_collector == zero {
+            return Err(ContractError::InvalidAddress);
+        }
+
+        let mut deduped_tokens = Vec::new(&env);
+        for token in allowed_tokens.iter() {
+            if token == zero {
+                return Err(ContractError::InvalidAddress);
+            }
+            if !crate::internal::contains(&deduped_tokens, &token) {
+                deduped_tokens.push_back(token);
+            }
+        }
+
+        let defaults = storage::default_global_config();
+        env.storage().instance().set(&DataKey::Admin, &admin);
+        storage::write_global_config(
+            &env,
+            &GlobalConfig {
+                fee_collector: Some(fee_collector.clone()),
+                arbitration_fee_bps: fee_bps,
+                state_flags: defaults.state_flags
+                    | crate::types::GLOBAL_CONFIG_FLAG_TOKEN_ALLOWLIST_ENABLED,
+                ..defaults
+            },
+        );
         env.storage()
             .instance()
-            .get(&DataKey::StorageVersion)
-            .unwrap_or(0)
+            .set(&DataKey::TokenAllowlist, &deduped_tokens);
+        env.storage().instance().set(&DataKey::EscrowCounter, &1u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::StorageVersion, &STORAGE_VERSION);
+
+        emit_contract_initialized(&env, admin, fee_collector, fee_bps);
+        emit_allowlist_toggled(&env, true);
+        Ok(())
     }
 
+    /// Returns the stored schema version, treating initialized pre-versioning
+    /// deployments as v1 and uninitialized contracts as v0.
+    pub fn get_storage_version(env: Env) -> u32 {
+        if let Some(version) = env.storage().instance().get(&DataKey::StorageVersion) {
+            version
+        } else {
+            u32::from(env.storage().instance().has(&DataKey::Admin))
+        }
+    }
+
+    /// Applies each pending storage migration in order. Current-version calls
+    /// succeed as no-ops; newer storage versions are never downgraded.
     pub fn migrate(env: Env, caller: Address) -> Result<(), ContractError> {
         caller.require_auth();
         let admin = require_admin_caller(&env, &caller)?;
 
         let from = Self::get_storage_version(env.clone());
-        if from >= STORAGE_VERSION {
-            return Err(ContractError::AlreadyInitialized);
+        if from > STORAGE_VERSION {
+            return Err(ContractError::InvalidOperation);
+        }
+        if from == STORAGE_VERSION {
+            return Ok(());
         }
 
-        if from < 2 {
-            // v1 -> v2: fold the per-setting admin config keys into the single
-            // `GlobalConfig` entry. Until this runs, reads fall back to the
-            // legacy keys, so the contract stays fully operable in between.
-            storage::migrate_legacy_global_config(&env);
+        let mut version = from;
+        while version < STORAGE_VERSION {
+            match version {
+                1 => {
+                    // v1 -> v2: fold the per-setting admin config keys into
+                    // the single `GlobalConfig` entry. Until this runs, reads
+                    // fall back to the legacy keys.
+                    storage::migrate_legacy_global_config(&env);
+                }
+                _ => return Err(ContractError::InvalidOperation),
+            }
+            version += 1;
         }
 
         env.storage()
             .instance()
-            .set(&DataKey::StorageVersion, &STORAGE_VERSION);
+            .set(&DataKey::StorageVersion, &version);
         storage::extend_instance_ttl(&env);
 
-        emit_storage_migrated(&env, admin, from, STORAGE_VERSION);
+        emit_storage_migrated(&env, admin, from, version);
         Ok(())
     }
 
@@ -608,7 +688,8 @@ impl Escrow {
         let admin = require_admin(&env)?;
         admin.require_auth();
 
-        let old_treasury = validate_treasury_change(&env, &new_treasury)?;
+        let old_treasury = validate_treasury_change(&env, &new_treasury)?
+            .unwrap_or_else(|| crate::zero_address(&env));
 
         env.storage()
             .instance()
@@ -777,10 +858,12 @@ impl Escrow {
     /// run through `finalize_dispute` / `appeal_dispute`.
     ///
     /// Reverts with `NotInRecoveryMode` unless the admin has called
-    /// `enable_recovery_mode`, with `NotAuthorizedBuyer` if `caller` is not
-    /// the escrow's buyer, or with `InvalidState` for `PendingFinalization`
-    /// and for escrows holding no buyer funds (`Pending`, `Completed`,
-    /// `Refunded`, `Canceled`, `Expired`).
+    /// `enable_recovery_mode`, with `EscrowHasNoBuyer` if the escrow has no
+    /// assigned buyer (`buyer: None`, issue #1298), with `NotAuthorizedBuyer`
+    /// if `caller` is not the assigned buyer, or with `InvalidState` (or the
+    /// matching terminal-state error) for `PendingFinalization` and for escrows
+    /// holding no buyer funds (`Pending`, `Completed`, `Refunded`, `Canceled`,
+    /// `Expired`).
     /// Emits `recovery_withdraw`.
     pub fn recovery_withdraw(
         env: Env,
@@ -801,6 +884,30 @@ impl Escrow {
             return Err(ContractError::InvalidState);
         }
 
+        if matches!(
+            escrow.state,
+            EscrowState::Completed
+                | EscrowState::Refunded
+                | EscrowState::Canceled
+                | EscrowState::Expired
+        ) {
+            return Err(terminal_state_error(
+                &escrow.state,
+                ContractError::InvalidState,
+            ));
+        }
+
+        // Guard unassigned escrows (`buyer: None`) before checking recoverable
+        // funding states so unauthorized callers can never claim buyerless
+        // escrows and always receive `EscrowHasNoBuyer` (issue #1298).
+        let assigned_buyer = escrow
+            .buyer
+            .clone()
+            .ok_or(ContractError::EscrowHasNoBuyer)?;
+        if caller != assigned_buyer {
+            return Err(ContractError::NotAuthorizedBuyer);
+        }
+
         let is_recoverable = matches!(
             escrow.state,
             EscrowState::Funded
@@ -815,27 +922,20 @@ impl Escrow {
             ));
         }
 
-        let buyer = escrow
-            .buyer
-            .clone()
-            .ok_or(ContractError::EscrowHasNoBuyer)?;
-        if caller != buyer {
-            return Err(ContractError::NotAuthorizedBuyer);
-        }
-
         // ── EFFECTS (state mutations) — must precede all external calls (CEI) ──
         let prev_state = escrow.state.clone();
         escrow.state = EscrowState::Refunded;
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
         crate::internal::clear_delivery_proposal(&env, escrow_id);
         record_escrow_refunded(&env, escrow_id)?;
 
         // ── INTERACTIONS (external token transfers) ──
         let amount = escrow.amount;
-        payout(&env, &escrow.token, &buyer, amount);
-        payout_basket_tokens(&env, escrow_id, &buyer, None)?;
+        payout(&env, &escrow.token, &assigned_buyer, amount);
+        payout_basket_tokens(&env, escrow_id, &assigned_buyer, None)?;
 
-        emit_recovery_withdraw(&env, escrow_id, buyer, amount);
+        emit_recovery_withdraw(&env, escrow_id, transition_index, assigned_buyer, amount);
         Ok(())
     }
 
@@ -1090,7 +1190,7 @@ impl Escrow {
         };
 
         env.deployer()
-            .update_current_contract_wasm(new_wasm_hash.clone());
+            .update_current_contract(soroban_sdk::ContractExecutable::Wasm(new_wasm_hash.clone()));
         emit_contract_upgraded(&env, admin, new_wasm_hash);
         let _ = version; // version is embedded in the history record
         Ok(())
@@ -1197,7 +1297,8 @@ impl Escrow {
         params.push_back(treasury.into_val(&env));
         let _proposal = execute_timelock_op(&env, &caller, TimelockOperation::SetTreasury, params)?;
 
-        let old_treasury = validate_treasury_change(&env, &treasury)?;
+        let old_treasury =
+            validate_treasury_change(&env, &treasury)?.unwrap_or_else(|| crate::zero_address(&env));
         env.storage()
             .instance()
             .set(&DataKey::PendingTreasury, &treasury);
@@ -1815,7 +1916,8 @@ impl Escrow {
         // ── EFFECTS (state mutations) — must precede all external calls (CEI) ──
         let prev_state = escrow.state.clone();
         escrow.state = EscrowState::Refunded;
-        save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
         crate::internal::clear_delivery_proposal(&env, escrow_id);
 
         // Issue #814 / #1057: when emergency_drain runs on a disputed escrow,
@@ -1833,7 +1935,13 @@ impl Escrow {
         payout(&env, &escrow.token, &buyer, escrow.amount);
         payout_basket_tokens(&env, escrow_id, &buyer, None)?;
 
-        crate::events::emit_emergency_drain(&env, escrow_id, escrow.token.clone(), escrow.amount);
+        crate::events::emit_emergency_drain(
+            &env,
+            escrow_id,
+            transition_index,
+            escrow.token.clone(),
+            escrow.amount,
+        );
         Ok(())
     }
 
@@ -2164,6 +2272,10 @@ impl Escrow {
     ) -> Result<(), ContractError> {
         caller.require_auth();
         require_admin_caller(&env, &caller)?;
+        // Admin recovery path: gated per-action but deliberately NOT by the
+        // global pause, so governance can rotate out a malicious or
+        // unresponsive resolver while user flows stay frozen.
+        ensure_admin_action_not_paused(&env, "sanction_resolver")?;
 
         let mut escrow = load_escrow(&env, escrow_id)?;
 
@@ -2219,7 +2331,24 @@ impl Escrow {
         }
 
         escrow.resolvers = ResolverSet::Single(replacement_resolver.clone());
-        save_escrow(&env, escrow_id, &escrow, Some(&escrow.state));
+        if escrow.state == EscrowState::PendingFinalization {
+            // A sanctioned resolver's provisional decision cannot remain
+            // finalizable. Restore its fee allocations before another vote.
+            let prev_state = escrow.state.clone();
+            let mut dispute = load_dispute(&env, escrow_id)?;
+            restore_provisional_dispute_fees(&mut escrow, &mut dispute)?;
+            dispute.arbitration_fee = 0;
+            dispute.resolver_fee = 0;
+            dispute.fees_charged = false;
+            dispute.status = DisputeStatus::Active;
+            dispute.clear_resolution();
+            dispute.resolved_at = 0;
+            escrow.state = EscrowState::Disputed;
+            save_escrow(&env, escrow_id, &escrow, Some(&prev_state));
+            save_dispute(&env, escrow_id, &dispute);
+        } else {
+            save_escrow(&env, escrow_id, &escrow, Some(&escrow.state));
+        }
         env.storage()
             .persistent()
             .remove(&DataKey::ResolverVotes(escrow_id));
@@ -2254,7 +2383,8 @@ impl Escrow {
         if caller != admin {
             return Err(ContractError::NotAuthorized);
         }
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
+        env.deployer()
+            .update_current_contract(soroban_sdk::ContractExecutable::Wasm(new_wasm_hash));
         Ok(())
     }
 
@@ -2292,6 +2422,18 @@ impl Escrow {
         Ok(())
     }
 
+    /// Sets the platform fee (in basis points) skimmed from escrow
+    /// settlements and paid to the configured treasury. Only callable by
+    /// admin. Reverts with `PlatformFeeExceedsMax` if `fee` exceeds
+    /// `MAX_PLATFORM_FEE_BPS`, or with the combined-fee cap if the total
+    /// would exceed `MAX_TOTAL_FEE_BPS`.
+    ///
+    /// Fallback behavior (issue #1424): the fee may be configured before a
+    /// treasury exists — `initialize` leaves `GlobalConfig.treasury` unset
+    /// until the first `set_treasury`/`accept_treasury` round-trip. While no
+    /// treasury is configured, settlement paths compute a zero platform fee
+    /// and skip the treasury transfer entirely, so payouts never fail; the
+    /// configured `fee` simply takes effect once a treasury is installed.
     pub fn set_platform_fee(env: Env, caller: Address, fee: u32) -> Result<(), ContractError> {
         ensure_admin_action_not_paused(&env, "set_platform_fee")?;
         let admin = require_admin(&env)?;

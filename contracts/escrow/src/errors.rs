@@ -198,14 +198,19 @@ pub enum ContractError {
     /// [`ContractError::ConflictingRoles`] so telemetry can tell a duplicate
     /// resolver apart from a resolver colliding with the seller or buyer.
     DuplicateResolver = 80,
-    /// Returned when `unpause_contract` is called directly while
-    /// `GLOBAL_CONFIG_FLAG_TIMELOCKED_UNPAUSE_ONLY` is set. The caller must
-    /// use `queue_unpause_contract` → `execute_unpause_contract` instead.
-    DirectUnpauseBlocked = 81,
-    /// Returned when a `ResolutionType::Split(bps)` resolution carries a
-    /// payee share greater than `BASIS_POINTS` (`10_000`).
-    InvalidSplitBps = 82,
     /// Returned by `submit_dispute_evidence` when the escrow's evidence log
     /// already holds `MAX_EVIDENCE_ENTRIES` entries.
-    EvidenceLimitReached = 83,
+    EvidenceLimitReached = 81,
+    /// Direct unpause is blocked while timelocked governance is required.
+    DirectUnpauseBlocked = 82,
+    /// A split resolution's payee share is outside the supported range.
+    InvalidSplitBps = 83,
+    /// Returned when a value exists under `DataKey::Escrow` or
+    /// `DataKey::Dispute` but cannot be deserialized into its expected
+    /// storage shape — i.e. the payload is present but corrupt or written by
+    /// an incompatible layout. Distinct from `EscrowNotFound`/`DisputeNotFound`,
+    /// which are reserved for keys that do not exist at all, so monitoring
+    /// and indexers do not mistake schema corruption for a missing record
+    /// (issue #1410).
+    StorageDecodeError = 84,
 }
