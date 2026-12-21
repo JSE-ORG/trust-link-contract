@@ -69,7 +69,7 @@ fn legacy_basket_layout_is_migrated_on_load() {
             .persistent()
             .set(&DataKey::BasketTokens(7), &legacy);
 
-        let loaded = load_basket_tokens(&env, 7);
+        let loaded = load_basket_tokens(&env, 7).unwrap();
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded.get(0), Some(first.clone()));
         assert_eq!(loaded.get(1), Some(second.clone()));
@@ -90,8 +90,31 @@ fn bounded_basket_round_trips_through_storage() {
     entries.push_back(entry(&env));
 
     env.as_contract(&contract_id, || {
-        save_basket_tokens(&env, 42, &BoundedBasket::new(entries.clone()));
-        let loaded = load_basket_tokens(&env, 42);
+        save_basket_tokens(&env, 42, &BoundedBasket::new(entries.clone())).unwrap();
+        let loaded = load_basket_tokens(&env, 42).unwrap();
         assert_eq!(loaded.into_inner(), entries);
+    });
+}
+
+#[test]
+fn legacy_basket_over_capacity_returns_error_without_panicking() {
+    let env = Env::default();
+    let (contract_id, _client, _admin, _fc) = setup_contract(&env);
+    let mut legacy = Vec::new(&env);
+    for _ in 0..=BASKET_CAPACITY {
+        legacy.push_back(entry(&env));
+    }
+
+    env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .set(&DataKey::BasketTokens(8), &legacy);
+
+        assert_eq!(
+            load_basket_tokens(&env, 8),
+            Err(ContractError::BasketIndexOutOfBounds)
+        );
+        assert!(!env.storage().persistent().has(&DataKey::BasketTokensV2(8)));
+        assert!(env.storage().persistent().has(&DataKey::BasketTokens(8)));
     });
 }
