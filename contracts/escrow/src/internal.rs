@@ -1353,7 +1353,6 @@ pub(crate) fn payout_basket_tokens_split(
     let basket_tokens = load_basket_tokens(env, escrow_id);
 
     let config = crate::storage::read_global_config(env);
-    let fee_collector = crate::storage::require_fee_collector(env)?;
 
     for i in 0..basket_tokens.len() {
         let entry = basket_tokens
@@ -1362,6 +1361,12 @@ pub(crate) fn payout_basket_tokens_split(
         if !is_transferable_basket_entry(&entry, primary_token) {
             continue;
         }
+        let protocol_fee = crate::helpers::payout::calculate_fee(entry.amount, fee_bps)?;
+        let fee_collector = if protocol_fee > 0 {
+            Some(crate::storage::require_fee_collector(env)?)
+        } else {
+            None
+        };
         let (payee_net, buyer_net) = crate::helpers::payout::transfer_basket_split_with_fees(
             env,
             &entry.token,
@@ -1371,17 +1376,19 @@ pub(crate) fn payout_basket_tokens_split(
             split_bps,
             fee_bps,
             escrow.platform_fee_bps,
-            &fee_collector,
+            fee_collector.as_ref(),
             config.treasury.as_ref(),
         )?;
         for (recipient, amount) in [(payee, payee_net), (buyer, buyer_net)] {
-            crate::events::emit_basket_token_settled(
-                env,
-                escrow_id,
-                entry.token.clone(),
-                recipient.clone(),
-                amount,
-            );
+            if amount > 0 {
+                crate::events::emit_basket_token_settled(
+                    env,
+                    escrow_id,
+                    entry.token.clone(),
+                    recipient.clone(),
+                    amount,
+                );
+            }
         }
     }
     Ok(())
