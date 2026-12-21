@@ -107,10 +107,46 @@ pub fn get_treasury_address(env: &Env) -> Option<Address> {
 
 /// Returns the accumulated unclaimed protocol fees for `token`.
 pub fn read_accumulated_fees(env: &Env, token: &Address) -> i128 {
-    env.storage()
+    let legacy: i128 = env
+        .storage()
         .instance()
         .get(&DataKey::AccumulatedFees(token.clone()))
-        .unwrap_or(0)
+        .unwrap_or(0);
+    let active = read_global_config(env).fee_collector;
+    if let Some(collector) = active {
+        let attributed: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CollectorFees(collector, token.clone()))
+            .unwrap_or(0);
+        return legacy.checked_add(attributed).unwrap_or(legacy);
+    }
+    legacy
+}
+
+pub fn read_collector_fees(env: &Env, collector: &Address, token: &Address) -> i128 {
+    let amount: i128 = env
+        .storage()
+        .persistent()
+        .get(&DataKey::CollectorFees(collector.clone(), token.clone()))
+        .unwrap_or(0);
+    if amount > 0 {
+        return amount;
+    }
+
+    let legacy: i128 = env
+        .storage()
+        .instance()
+        .get(&DataKey::AccumulatedFees(token.clone()))
+        .unwrap_or(0);
+    if legacy > 0 {
+        if let Some(active) = read_global_config(env).fee_collector {
+            if active == *collector {
+                return legacy;
+            }
+        }
+    }
+    0
 }
 
 /// Credits `amount` to `DataKey::AccumulatedFees(token)` for later pull
@@ -119,21 +155,38 @@ pub fn add_accumulated_fee(env: &Env, token: &Address, amount: i128) -> Result<(
     if amount <= 0 {
         return Ok(());
     }
-    let key = DataKey::AccumulatedFees(token.clone());
-    let current: i128 = env.storage().instance().get(&key).unwrap_or(0);
+    let collector = require_fee_collector(env)?;
+    let key = DataKey::CollectorFees(collector, token.clone());
+    let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
     let updated = current
         .checked_add(amount)
         .ok_or(ContractError::FeeCalculationOverflow)?;
-    env.storage().instance().set(&key, &updated);
+    env.storage().persistent().set(&key, &updated);
+    extend_ttl_for_key(env, &key);
     Ok(())
 }
 
 /// Atomically reads and zeroes out `DataKey::AccumulatedFees(token)`.
-pub fn take_accumulated_fees(env: &Env, token: &Address) -> i128 {
-    let key = DataKey::AccumulatedFees(token.clone());
-    let amount: i128 = env.storage().instance().get(&key).unwrap_or(0);
+pub fn take_accumulated_fees(env: &Env, collector: &Address, token: &Address) -> i128 {
+    let key = DataKey::CollectorFees(collector.clone(), token.clone());
+    let mut amount: i128 = env.storage().persistent().get(&key).unwrap_or(0);
     if amount > 0 {
-        env.storage().instance().set(&key, &0i128);
+        env.storage().persistent().set(&key, &0i128);
+        return amount;
+    }
+
+    let legacy_key = DataKey::AccumulatedFees(token.clone());
+    amount = env.storage().instance().get(&legacy_key).unwrap_or(0);
+    if amount > 0 {
+        if let Some(active) = read_global_config(env).fee_collector {
+            if active == *collector {
+                env.storage().instance().set(&legacy_key, &0i128);
+            } else {
+                amount = 0;
+            }
+        } else {
+            amount = 0;
+        }
     }
     amount
 }

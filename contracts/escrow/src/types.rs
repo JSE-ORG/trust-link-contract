@@ -161,6 +161,11 @@ pub enum DataKey {
     /// TTL: Extended when fees are accrued or withdrawn
     AccumulatedFees(Address),
 
+    /// Claimable fees attributed to one fee collector and token.
+    /// Discriminant: 52
+    /// Serialization: i128 (~16 bytes XDR)
+    CollectorFees(Address, Address),
+
     /// Schema version of the data currently in storage. Absent on contracts
     /// deployed before migrations existed, which is read as version 0.
     /// Instance storage. Used to coordinate multi-step migrations.
