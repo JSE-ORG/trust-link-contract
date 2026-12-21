@@ -641,10 +641,10 @@ impl Escrow {
                 }
                 payout(&env, &escrow.token, &recipient, payee_net);
                 payout(&env, &escrow.token, buyer, buyer_net);
-                crate::internal::payout_basket_tokens_split(
+                crate::internal::distribute_split_basket_tokens(
                     &env,
                     escrow_id,
-                    &recipient,
+                    &escrow.payees,
                     buyer,
                     *split_bps,
                     escrow.fee_bps,
@@ -656,7 +656,12 @@ impl Escrow {
             }
             _ => {
                 payout(&env, &escrow.token, &recipient, payout_amount);
-                payout_basket_tokens(&env, escrow_id, &recipient, Some(escrow.fee_bps))?;
+                crate::internal::distribute_basket_tokens(
+                    &env,
+                    escrow_id,
+                    &escrow.payees,
+                    escrow.fee_bps,
+                )?;
             }
         }
         emit_dispute_resolved(
