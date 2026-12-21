@@ -600,12 +600,12 @@ mod discriminant_tests {
         // successfully maps variants to XDR type codes. If you've removed a variant,
         // the discriminant of downstream variants will shift, and the host will fail
         // to deserialize storage written under the old discriminants on the first read.
+        // Rust doesn't expose enum variant counts for `#[contracttype]` macros,
+        // so the expected count (54, discriminants 0–53) lives in the doc
+        // comments above as a checklist: if you add or remove variants, update
+        // the number there and the layout table in the [`DataKey`] module docs.
         const EXPECTED_VARIANT_COUNT: usize = 55;
         const _: () = ();
-        // This constant exists to document the layout. It's not enforced at compile time
-        // (Rust doesn't expose enum variant counts for `#[contracttype]` macros), but it
-        // serves as a checklist: if you add or remove variants, update this number and
-        // the layout table in the [`DataKey`] module docs.
     }
 
     /// Validates append-only policy: demonstrates correct placement of new variants.
@@ -949,6 +949,15 @@ pub struct ResolverVote {
     pub resolver: Address,
     pub resolution: ResolutionType,
     pub voted_at: u64,
+    /// Optional standardized rationale the voter supplied via
+    /// `vote_with_reason` / `resolve_dispute_with_reason` (issue #1413).
+    /// `None` for votes cast through the plain `vote`/`resolve_dispute`
+    /// entry points and for entries written before this field existed.
+    pub reason: Option<Symbol>,
+    /// Optional free-form memo accompanying `reason` (raw bytes, bounded by
+    /// `MAX_DESCRIPTION_LEN` at the entry point). `None` when the voter
+    /// supplied none or the entry predates this field.
+    pub memo: Option<Bytes>,
 }
 
 #[contracttype]

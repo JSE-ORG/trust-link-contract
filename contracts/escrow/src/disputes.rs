@@ -25,6 +25,43 @@ fn is_valid_dispute_reason(env: &Env, reason: &Symbol) -> bool {
         .any(|allowed| Symbol::new(env, allowed) == *reason)
 }
 
+/// Shared validation for evidence attached to a dispute: a non-zero
+/// `evidence_hash` commitment and a bounded, non-blank `description`.
+///
+/// Used by both `raise_dispute` (the buyer's initial evidence) and
+/// `submit_dispute_evidence` (supplemental log entries, issue #1412) so the
+/// two paths can never drift apart: an all-zero digest is rejected with
+/// `InvalidEvidenceHash` (a dispute must be backed by a real evidence
+/// commitment), an over-long description with `InputTooLong`, and an empty
+/// or all-whitespace description with `InvalidAmount` — the same code
+/// `send_message` uses for empty content.
+fn validate_evidence_input(
+    evidence_hash: &BytesN<32>,
+    description: &Bytes,
+) -> Result<(), ContractError> {
+    // An all-zero digest is the "no evidence" placeholder; reject it so a
+    // dispute is always backed by a real evidence commitment (issue #1206).
+    if evidence_hash.to_array() == [0u8; 32] {
+        return Err(ContractError::InvalidEvidenceHash);
+    }
+    if description.len() > MAX_DESCRIPTION_LEN {
+        return Err(ContractError::InputTooLong);
+    }
+    let mut has_non_whitespace = false;
+    for i in 0..description.len() {
+        if let Some(byte) = description.get(i) {
+            if !byte.is_ascii_whitespace() {
+                has_non_whitespace = true;
+                break;
+            }
+        }
+    }
+    if !has_non_whitespace {
+        return Err(ContractError::InvalidAmount);
+    }
+    Ok(())
+}
+
 /// Returns `(buyer, primary_payee)` for a dispute participant check. The
 /// primary payee is treated as the "seller" side throughout the escrow.
 fn buyer_and_seller(escrow: &EscrowData) -> Result<(Address, Address), ContractError> {
@@ -82,7 +119,9 @@ impl Escrow {
     /// *content*, so consumers must re-hash the evidence and compare it against
     /// the stored digest before treating it as proof. The all-zero digest is
     /// rejected with `InvalidEvidenceHash`: a dispute must carry a non-zero
-    /// evidence commitment.
+    /// evidence commitment. `description` must be non-empty and contain at
+    /// least one non-whitespace byte (`InvalidAmount` otherwise) and at most
+    /// `MAX_DESCRIPTION_LEN` bytes (`InputTooLong`).
     ///
     /// `reason` must be one of [`DISPUTE_REASONS`]; any other symbol reverts
     /// with `InvalidDisputeReason`.
@@ -118,18 +157,13 @@ impl Escrow {
             return Err(ContractError::DisputeWindowStillOpen);
         }
 
-        // An all-zero digest is the "no evidence" placeholder; reject it so a
-        // dispute is always backed by a real evidence commitment (issue #1206).
-        if evidence_hash.to_array() == [0u8; 32] {
-            return Err(ContractError::InvalidEvidenceHash);
-        }
+        // Shared evidence validation (issue #1412): non-zero hash commitment
+        // plus a bounded, non-blank description — identical rules to
+        // `submit_dispute_evidence`.
+        validate_evidence_input(&evidence_hash, &description)?;
 
         if !is_valid_dispute_reason(&env, &reason) {
             return Err(ContractError::InvalidDisputeReason);
-        }
-
-        if description.len() > MAX_DESCRIPTION_LEN {
-            return Err(ContractError::InputTooLong);
         }
 
         let prev_state = escrow.state.clone();
@@ -230,9 +264,10 @@ impl Escrow {
             ));
         }
 
-        if description.len() > MAX_DESCRIPTION_LEN {
-            return Err(ContractError::InputTooLong);
-        }
+        // Same evidence rules as `raise_dispute` (issue #1412): a blank
+        // `[0u8; 32]` digest must not burn one of the
+        // `MAX_EVIDENCE_ENTRIES` slots.
+        validate_evidence_input(&evidence_hash, &description)?;
 
         // A `Disputed` escrow always has a dispute record; the appeal count
         // selects which round's evidence budget this submission consumes.
@@ -371,6 +406,12 @@ impl Escrow {
     /// when this call — or the multi-resolver quorum it completes — moves the
     /// escrow to `PendingFinalization`, exactly as
     /// `resolve_dispute_with_reason` does, and the reason is included in the
+    /// `DisputePendingFinalization` event. Below the threshold the vote —
+    /// including its rationale — is still recorded on `ResolverVote` (readable
+    /// via `get_resolver_votes`, issue #1413); if this vote completes the
+    /// quorum, or an earlier matching vote supplied the rationale, it is
+    /// what gets stored on `DisputeData`. Rationales are cleared again if the
+    /// resolution is appealed.
     /// `DisputePendingFinalization` event. Below the threshold the vote is
     /// recorded but the rationale is not persisted — `reason`/`memo` only take
     /// effect on the vote that completes the quorum (or on a `Single` /
@@ -450,7 +491,7 @@ impl Escrow {
 
         let prev_state = escrow.state.clone();
         // For `Split` the event's `recipient` is the primary payee; the buyer
-        // is paid its share separately below (see `buyer_split`).
+        // is paid its share separately below.
         let recipient = match resolution {
             ResolutionType::Release | ResolutionType::Split(_) => escrow
                 .payees
@@ -459,10 +500,6 @@ impl Escrow {
                 .address
                 .clone(),
             ResolutionType::Refund => escrow
-                .buyer
-                .clone()
-                .ok_or(ContractError::EscrowHasNoBuyer)?,
-            ResolutionType::Split(_) => escrow
                 .buyer
                 .clone()
                 .ok_or(ContractError::EscrowHasNoBuyer)?,
@@ -481,62 +518,29 @@ impl Escrow {
         // Arbitration and resolver fees were only recorded provisionally by
         // `execute_resolution_transition`; they are paid here, atomically with
         // the principal payout, so an appeal can never leak them.
-        let platform_fee_bps = escrow.platform_fee_bps;
-
-        // ── FEE BASIS (original funded principal) ──
-        // `execute_resolution_transition` provisionally subtracted the
-        // arbitration and resolver fees from `escrow.amount`. Charging the
-        // platform and protocol fees on that reduced remainder would compound
-        // every fee on a shrinking base, so reconstruct the original funded
-        // principal by adding the two recorded fees back.
-        let fee_basis = escrow
-            .amount
-            .checked_add(dispute_data.arbitration_fee)
-            .ok_or(ContractError::ArithmeticError)?
-            .checked_add(dispute_data.resolver_fee)
-            .ok_or(ContractError::ArithmeticError)?;
-
-        // Buyer refunds are settlement-fee-free (issue #1409): a `Refund`
-        // resolution returns the full remaining principal — net only of the
-        // arbitration/resolver fees already paid out above — with no protocol
-        // or platform fee, matching `cancel_escrow`, `mutual_cancel`,
-        // `reclaim_expired`, and `claim_dispute_timeout`.
-        let is_refund = matches!(resolution, ResolutionType::Refund);
 
         let treasury = crate::storage::get_treasury_address(&env);
-        let platform_fee = if !is_refund && platform_fee_bps > 0 && treasury.is_some() {
-            crate::helpers::payout::calculate_fee(fee_basis, platform_fee_bps)?
-        } else {
-            0
-        };
-
-        // The protocol fee is a flat percentage of the same principal and is
-        // independent of the platform fee — no compounding on a reduced base.
-        let protocol_fee = if is_refund {
-            0
-        } else {
-            crate::helpers::payout::calculate_fee(fee_basis, escrow.fee_bps)?
-        };
-
-        // Net payout: the principal minus the provisional arbitration and
-        // resolver fees (`escrow.amount` is already net of them), minus the
-        // platform and protocol fees settled here.
-        let total_fees = platform_fee
-            .checked_add(protocol_fee)
-            .ok_or(ContractError::FeeCalculationOverflow)?;
-        if total_fees > escrow.amount {
-            return Err(ContractError::InsufficientBalance);
-        }
+        let allocation = crate::helpers::payout::calculate_dispute_settlement_allocations(
+            &env,
+            &escrow,
+            &resolution,
+            dispute_data.arbitration_fee,
+            dispute_data.resolver_fee,
+            treasury.is_some(),
+        )?;
+        let platform_fee = allocation.platform_fee;
+        let protocol_fee = allocation.protocol_fee;
         let payout_amount = escrow
             .amount
-            .checked_sub(total_fees)
+            .checked_sub(platform_fee)
+            .ok_or(ContractError::InsufficientBalance)?
+            .checked_sub(protocol_fee)
             .ok_or(ContractError::InsufficientBalance)?;
 
         // ── EFFECTS (state mutations) — must precede all external calls (CEI) ──
         let new_state = match resolution {
             ResolutionType::Release | ResolutionType::Split(_) => EscrowState::Completed,
             ResolutionType::Refund => EscrowState::Refunded,
-            ResolutionType::Split(_) => EscrowState::Completed,
         };
         escrow.state = new_state.clone();
         let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
@@ -569,9 +573,6 @@ impl Escrow {
             }
             ResolutionType::Refund => {
                 record_escrow_refunded(&env, escrow_id)?;
-            }
-            ResolutionType::Split(_) => {
-                record_escrow_completed(&env, escrow_id)?;
             }
         }
 
@@ -681,7 +682,7 @@ impl Escrow {
     /// and the appeal window (`resolved_at + APPEAL_WINDOW`) has not yet
     /// elapsed. Reverts with `NotPendingFinalization` if the escrow isn't
     /// awaiting finalization, `MaxAppealsReached` if `appeal_count >=
-    /// MAX_APPEALS`, `DisputeWindowStillOpen` if the appeal window has
+    /// MAX_APPEALS`, `AppealWindowClosed` if the appeal window has
     /// closed, or `NotAuthorized` if `caller` is neither the buyer nor
     /// seller. On success, transitions the escrow back to `Disputed`, clears
     /// the prior resolution and any recorded votes, and increments
@@ -719,14 +720,24 @@ impl Escrow {
         if dispute_data.appeal_count >= crate::read_max_appeals(&env) {
             return Err(ContractError::MaxAppealsReached);
         }
+        // The upcoming 1-based appeal round is computed exactly once here
+        // (issue #1415) and reused for the fee, the stored counter, and the
+        // emitted event.
+        let next_appeal_count = dispute_data
+            .appeal_count
+            .checked_add(1)
+            .ok_or(ContractError::MaxAppealsReached)?;
 
-        // Appeal window must still be active (based on resolved_at)
+        // Appeal window must still be active (based on resolved_at). An
+        // expired window is `AppealWindowClosed` (84), not
+        // `DisputeWindowStillOpen` (24) — that code covers dispute-window
+        // timing on `raise_dispute`/`confirm_delivery` (issue #1415).
         let appeal_deadline = dispute_data
             .resolved_at
             .checked_add(APPEAL_WINDOW)
             .ok_or(ContractError::ArithmeticError)?;
         if now >= appeal_deadline {
-            return Err(ContractError::DisputeWindowStillOpen);
+            return Err(ContractError::AppealWindowClosed);
         }
 
         // Only buyer or seller can appeal
@@ -764,6 +775,7 @@ impl Escrow {
             escrow.amount,
             dispute_data.arbitration_fee,
             dispute_data.resolver_fee,
+            next_appeal_count,
             dispute_data.appeal_count,
         )?;
         let fee_collector: Option<Address> = if appeal_fee > 0 {
@@ -783,7 +795,7 @@ impl Escrow {
         let mut updated_dispute = dispute_data;
         updated_dispute.status = DisputeStatus::Active;
         updated_dispute.clear_resolution();
-        updated_dispute.appeal_count = appeal_round;
+        updated_dispute.appeal_count = next_appeal_count;
 
         // Clear votes so a fresh round begins. `ResolverVotes(escrow_id)` holds
         // the whole tally as one entry, so a single `remove` drops every voter
@@ -821,7 +833,7 @@ impl Escrow {
             transition_index,
             caller,
             appeal_fee,
-            appeal_round,
+            next_appeal_count,
             fee_basis,
         );
         Ok(())

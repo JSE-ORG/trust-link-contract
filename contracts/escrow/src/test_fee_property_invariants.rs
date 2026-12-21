@@ -26,7 +26,7 @@
 //! policy of not enforcing bounds-invariants past `BASIS_POINTS` (see the
 //! comment on the u32::MAX case there).
 
-use crate::helpers::payout::{calculate_fee, calculate_protocol_fee};
+use crate::helpers::payout::{bps_floor_mul, calculate_fee, calculate_protocol_fee};
 use crate::{BASIS_POINTS, MAX_ESCROW_AMOUNT};
 
 fn calculate_net(amount: i128, fee_bps: u32) -> Result<i128, crate::ContractError> {
@@ -270,6 +270,20 @@ mod prop {
             let low_fee = calculate_fee(amount, low).expect("calculate_fee must not overflow");
             let high_fee = calculate_fee(amount, high).expect("calculate_fee must not overflow");
             prop_assert!(low_fee <= high_fee);
+        }
+
+        #[test]
+        fn bps_floor_mul_matches_widened_u128(
+            amount in amount_strategy(),
+            bps in fee_bps_strategy(),
+        ) {
+            let actual = bps_floor_mul(amount, bps).expect("bps_floor_mul must not overflow");
+            let amount_u128 = amount as u128;
+            let bps_u128 = bps as u128;
+            let denom = BASIS_POINTS as u128;
+            let expected = (amount_u128 / denom) * bps_u128
+                + ((amount_u128 % denom) * bps_u128) / denom;
+            prop_assert_eq!(actual as u128, expected);
         }
     }
 }
