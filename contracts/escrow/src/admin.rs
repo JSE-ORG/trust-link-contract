@@ -825,6 +825,7 @@ impl Escrow {
         caller: Address,
         fee_bps: u32,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_appeal_fee")?;
         let mut params = Vec::new(&env);
         params.push_back(fee_bps.into_val(&env));
         queue_timelock_op(
@@ -840,6 +841,7 @@ impl Escrow {
         caller: Address,
         fee_bps: u32,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_appeal_fee")?;
         let mut params = Vec::new(&env);
         params.push_back(fee_bps.into_val(&env));
         let _proposal =
@@ -1157,6 +1159,7 @@ impl Escrow {
         caller: Address,
         new_admin: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_admin")?;
         // #1246: Reject self-assignment before consuming the timelock slot.
         let current_admin = require_admin(&env)?;
         if new_admin == current_admin {
@@ -1172,6 +1175,7 @@ impl Escrow {
         caller: Address,
         new_admin: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_admin")?;
         let mut params = Vec::new(&env);
         params.push_back(new_admin.into_val(&env));
         let _proposal = execute_timelock_op(&env, &caller, TimelockOperation::SetAdmin, params)?;
@@ -1342,6 +1346,7 @@ impl Escrow {
         caller: Address,
         treasury: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_treasury")?;
         let mut params = Vec::new(&env);
         params.push_back(treasury.into_val(&env));
         queue_timelock_op(&env, &caller, TimelockOperation::SetTreasury as u32, params)
@@ -1352,6 +1357,7 @@ impl Escrow {
         caller: Address,
         treasury: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_treasury")?;
         let mut params = Vec::new(&env);
         params.push_back(treasury.into_val(&env));
         let _proposal = execute_timelock_op(&env, &caller, TimelockOperation::SetTreasury, params)?;
@@ -1377,6 +1383,7 @@ impl Escrow {
         caller: Address,
         new_collector: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_fee_collector")?;
         let mut params = Vec::new(&env);
         params.push_back(new_collector.into_val(&env));
         queue_timelock_op(
@@ -1392,6 +1399,7 @@ impl Escrow {
         caller: Address,
         new_collector: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_fee_collector")?;
         let mut params = Vec::new(&env);
         params.push_back(new_collector.into_val(&env));
         let _proposal =
@@ -1412,6 +1420,7 @@ impl Escrow {
         caller: Address,
         ledgers: u32,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_ttl_extension")?;
         let mut params = Vec::new(&env);
         params.push_back(ledgers.into_val(&env));
         queue_timelock_op(
@@ -1427,6 +1436,7 @@ impl Escrow {
         caller: Address,
         ledgers: u32,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_ttl_extension")?;
         let mut params = Vec::new(&env);
         params.push_back(ledgers.into_val(&env));
         let proposal =
@@ -1449,6 +1459,7 @@ impl Escrow {
         min_amount: i128,
         max_amount: i128,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_amount_limits")?;
         let mut params = Vec::new(&env);
         params.push_back(min_amount.into_val(&env));
         params.push_back(max_amount.into_val(&env));
@@ -1467,6 +1478,7 @@ impl Escrow {
         min_amount: i128,
         max_amount: i128,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_amount_limits")?;
         let mut params = Vec::new(&env);
         params.push_back(min_amount.into_val(&env));
         params.push_back(max_amount.into_val(&env));
@@ -1502,6 +1514,7 @@ impl Escrow {
         caller: Address,
         resolver: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_add_approved_resolver")?;
         let mut params = Vec::new(&env);
         params.push_back(resolver.into_val(&env));
         queue_timelock_op(
@@ -1517,6 +1530,7 @@ impl Escrow {
         caller: Address,
         resolver: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_add_approved_resolver")?;
         let mut params = Vec::new(&env);
         params.push_back(resolver.into_val(&env));
         let proposal = execute_timelock_op(
@@ -1548,6 +1562,7 @@ impl Escrow {
         caller: Address,
         resolver: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_remove_approved_resolver")?;
         let mut params = Vec::new(&env);
         params.push_back(resolver.into_val(&env));
         queue_timelock_op(
@@ -1563,6 +1578,7 @@ impl Escrow {
         caller: Address,
         resolver: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_remove_approved_resolver")?;
         let mut params = Vec::new(&env);
         params.push_back(resolver.into_val(&env));
         let proposal = execute_timelock_op(
@@ -1599,6 +1615,7 @@ impl Escrow {
         caller: Address,
         strict: bool,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_resolver_strict")?;
         let mut params = Vec::new(&env);
         params.push_back(strict.into_val(&env));
         queue_timelock_op(
@@ -1614,6 +1631,7 @@ impl Escrow {
         caller: Address,
         strict: bool,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_resolver_strict")?;
         let mut params = Vec::new(&env);
         params.push_back(strict.into_val(&env));
         let proposal =
@@ -1639,6 +1657,7 @@ impl Escrow {
         caller: Address,
         enabled: bool,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_allowlist_enabled")?;
         let mut params = Vec::new(&env);
         params.push_back(enabled.into_val(&env));
         queue_timelock_op(
@@ -1654,6 +1673,7 @@ impl Escrow {
         caller: Address,
         enabled: bool,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_allowlist_enabled")?;
         let mut params = Vec::new(&env);
         params.push_back(enabled.into_val(&env));
         let _proposal = execute_timelock_op(
@@ -1680,6 +1700,7 @@ impl Escrow {
         caller: Address,
         token: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_add_allowed_token")?;
         let mut params = Vec::new(&env);
         params.push_back(token.into_val(&env));
         queue_timelock_op(
@@ -1695,6 +1716,7 @@ impl Escrow {
         caller: Address,
         token: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_add_allowed_token")?;
         let mut params = Vec::new(&env);
         params.push_back(token.into_val(&env));
         let _proposal =
@@ -1722,6 +1744,7 @@ impl Escrow {
         caller: Address,
         token: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_remove_allowed_token")?;
         let mut params = Vec::new(&env);
         params.push_back(token.into_val(&env));
         queue_timelock_op(
@@ -1737,6 +1760,7 @@ impl Escrow {
         caller: Address,
         token: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_remove_allowed_token")?;
         let mut params = Vec::new(&env);
         params.push_back(token.into_val(&env));
         let _proposal =
@@ -1765,6 +1789,7 @@ impl Escrow {
 
     // 16. PauseContract
     pub fn queue_pause_contract(env: Env, caller: Address) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_pause_contract")?;
         let params = Vec::new(&env);
         queue_timelock_op(
             &env,
@@ -1775,6 +1800,7 @@ impl Escrow {
     }
 
     pub fn execute_pause_contract(env: Env, caller: Address) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_pause_contract")?;
         execute_timelock_op(
             &env,
             &caller,
@@ -1792,6 +1818,7 @@ impl Escrow {
 
     // 17. UnpauseContract
     pub fn queue_unpause_contract(env: Env, caller: Address) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_unpause_contract")?;
         let params = Vec::new(&env);
         queue_timelock_op(
             &env,
@@ -1802,6 +1829,7 @@ impl Escrow {
     }
 
     pub fn execute_unpause_contract(env: Env, caller: Address) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_unpause_contract")?;
         execute_timelock_op(
             &env,
             &caller,
@@ -1823,6 +1851,7 @@ impl Escrow {
         caller: Address,
         max_appeals: u32,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_max_appeals")?;
         let mut params = Vec::new(&env);
         params.push_back(max_appeals.into_val(&env));
         queue_timelock_op(
@@ -1838,6 +1867,7 @@ impl Escrow {
         caller: Address,
         max_appeals: u32,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_max_appeals")?;
         let mut params = Vec::new(&env);
         params.push_back(max_appeals.into_val(&env));
         let _proposal =
@@ -1865,6 +1895,7 @@ impl Escrow {
         caller: Address,
         max_basket_size: u32,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_max_basket_size")?;
         let mut params = Vec::new(&env);
         params.push_back(max_basket_size.into_val(&env));
         queue_timelock_op(
@@ -1880,6 +1911,7 @@ impl Escrow {
         caller: Address,
         max_basket_size: u32,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_max_basket_size")?;
         let mut params = Vec::new(&env);
         params.push_back(max_basket_size.into_val(&env));
         let _proposal =
@@ -2508,6 +2540,7 @@ impl Escrow {
         caller: Address,
         delay_seconds: u64,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_timelock_delay")?;
         if !(MIN_TIMELOCK_DELAY_SECONDS..=MAX_TIMELOCK_DELAY_SECONDS).contains(&delay_seconds) {
             return Err(ContractError::InvalidTimelockDelay);
         }
@@ -2534,6 +2567,7 @@ impl Escrow {
         caller: Address,
         delay_seconds: u64,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_timelock_delay")?;
         let mut params = Vec::new(&env);
         params.push_back(delay_seconds.into_val(&env));
         let proposal =
