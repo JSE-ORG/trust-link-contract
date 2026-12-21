@@ -94,7 +94,9 @@ fn queue_timelock_op_with_min_delay(
 
     let now = env.ledger().timestamp();
     let delay = read_timelock_delay(env).max(min_delay);
-    let ready_at = now + delay;
+    let ready_at = now
+        .checked_add(delay)
+        .ok_or(ContractError::ArithmeticOverflow)?;
 
     let params_hash = compute_proposal_hash(env, operation, &params);
     let proposal = TimelockProposal {
@@ -275,6 +277,22 @@ mod tests {
         assert!(client
             .get_timelock_op(&(TimelockOperation::Upgrade as u32))
             .is_none());
+    }
+
+    #[test]
+    fn queue_timelock_op_returns_overflow_when_ready_at_wraps() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let fee_collector = Address::generate(&env);
+        let contract_id = env.register(Escrow, ());
+        let client = crate::EscrowClient::new(&env, &contract_id);
+        client.initialize(&admin, &fee_collector, &0_u32);
+
+        env.ledger().set_timestamp(u64::MAX - 10);
+        let res = client.try_queue_set_platform_fee(&admin, &50_u32);
+        assert_eq!(res, Err(Ok(ContractError::ArithmeticOverflow)));
     }
 
     #[test]
