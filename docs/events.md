@@ -156,6 +156,10 @@ By placing relevant addresses in the topics, indexers can filter directly for ev
 - **resolver_vote_recorded**:
   - Topics: `["resolver_vote_recorded"]`
   - Payload: `ResolverVoteRecorded` `{ schema_version, escrow_id, resolver, resolution, vote_count, threshold, voted_at }`
+- **resolver_rationale**:
+  - Topics: `["resolver_rationale"]`
+  - Payload: `ResolverVoteRationale` `{ schema_version, escrow_id, resolver, resolution, reason, memo }`
+  - Emitted alongside `resolver_vote_recorded` only when the voter supplied a reason or memo (issue #1413)
 
 ### Messaging & Refunds
 - **message_posted**:

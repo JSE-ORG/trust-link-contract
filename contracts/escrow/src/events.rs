@@ -513,6 +513,45 @@ pub fn emit_resolver_vote_recorded(
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolverVoteRationale {
+    pub schema_version: u32,
+    pub escrow_id: u64,
+    pub resolver: Address,
+    pub resolution: ResolutionType,
+    /// Standardized reason symbol the voter supplied, if any.
+    pub reason: Option<Symbol>,
+    /// Free-form memo the voter supplied, if any.
+    pub memo: Option<Bytes>,
+}
+
+/// Topic: `(symbol_short!("Resolver"), symbol_short!("Rationale"))`, data: `ResolverVoteRationale`.
+///
+/// Companion to `ResolverVoteRecorded`, emitted only when the voter supplied
+/// a reason or memo (issue #1413) so indexers capture every voter's
+/// rationale without changing the existing `Resolver:Voted` payload shape.
+pub fn emit_resolver_vote_rationale(
+    env: &Env,
+    escrow_id: u64,
+    resolver: Address,
+    resolution: ResolutionType,
+    reason: Option<Symbol>,
+    memo: Option<Bytes>,
+) {
+    env.events().publish(
+        (symbol_short!("Resolver"), symbol_short!("Rationale")),
+        ResolverVoteRationale {
+            schema_version: EVENT_SCHEMA_VERSION,
+            escrow_id,
+            resolver,
+            resolution,
+            reason,
+            memo,
+        },
+    );
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AutoReleased {
     pub schema_version: u32,
     pub escrow_id: u64,
