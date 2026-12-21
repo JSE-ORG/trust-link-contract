@@ -506,19 +506,17 @@ impl Escrow {
         let is_refund = matches!(resolution, ResolutionType::Refund);
 
         let treasury = crate::storage::get_treasury_address(&env);
-        let platform_fee = if !is_refund && platform_fee_bps > 0 && treasury.is_some() {
-            crate::helpers::payout::calculate_fee(fee_basis, platform_fee_bps)?
-        } else {
-            0
-        };
-
-        // The protocol fee is a flat percentage of the same principal and is
-        // independent of the platform fee — no compounding on a reduced base.
-        let protocol_fee = if is_refund {
-            0
-        } else {
-            crate::helpers::payout::calculate_fee(fee_basis, escrow.fee_bps)?
-        };
+        let fees = crate::helpers::payout::compute_fee_breakdown(
+            fee_basis,
+            if is_refund { 0 } else { escrow.fee_bps },
+            if !is_refund && treasury.is_some() {
+                platform_fee_bps
+            } else {
+                0
+            },
+        )?;
+        let platform_fee = fees.platform_fee;
+        let protocol_fee = fees.protocol_fee;
 
         // Net payout: the principal minus the provisional arbitration and
         // resolver fees (`escrow.amount` is already net of them), minus the

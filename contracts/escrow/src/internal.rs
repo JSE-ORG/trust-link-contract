@@ -549,6 +549,22 @@ pub(crate) fn validate_total_fee_bps(
     Ok(())
 }
 
+pub(crate) fn validate_amount_limits(
+    min_amount: i128,
+    max_amount: i128,
+) -> Result<(), ContractError> {
+    if max_amount > crate::MAX_ESCROW_AMOUNT {
+        return Err(ContractError::AmountExceedsMaximum);
+    }
+    if min_amount < crate::MIN_ESCROW_AMOUNT {
+        return Err(ContractError::AmountBelowMinimum);
+    }
+    if min_amount > max_amount {
+        return Err(ContractError::InvalidAmount);
+    }
+    Ok(())
+}
+
 /// Validates a proposed new fee collector and returns the current one.
 ///
 /// Applies the same invariants `initialize` enforces on the *initial*
@@ -1067,7 +1083,7 @@ pub(crate) fn extend_escrow_ttl(env: &Env, escrow_id: u64) -> Result<(), Contrac
     Ok(())
 }
 
-pub(crate) use crate::helpers::payout::{payout, transfer_with_protocol_fee};
+pub(crate) use crate::helpers::payout::payout;
 
 /// Transfers `amount` of `token_addr` from `from` to `to`.
 ///
@@ -1252,7 +1268,8 @@ pub(crate) fn is_transferable_basket_entry(entry: &TokenEntry, primary_token: &A
 /// - `Some(fee_bps)` — a release/settlement path. Each secondary token has the
 ///   protocol fee (`fee_bps`) and, when a treasury is configured, the platform
 ///   fee (global `platform_fee_bps`) deducted before the remainder is paid to
-///   `recipient`; the fees go to the fee collector and treasury respectively.
+///   `recipient`; protocol fees accumulate for claim and platform fees go to
+///   the treasury.
 /// - `None` — a refund path (`cancel_escrow`, `mutual_cancel`,
 ///   `emergency_drain`, `reclaim_expired`, …). Every basket token is returned
 ///   to the buyer in full, with no fee deduction.
@@ -1266,17 +1283,11 @@ pub(crate) fn payout_basket_tokens(
     let primary_token = &escrow.token;
     let basket_tokens = load_basket_tokens(env, escrow_id);
 
-    // Resolve the fee destinations once, only on fee-charging paths. `None`
-    // means every entry is paid gross (refund path).
+    // Resolve fee settings once; protocol fees are accumulated, while platform
+    // fees are paid directly to the configured treasury.
     let fee_context = if let Some(fee_bps) = fee_bps {
         let config = crate::storage::read_global_config(env);
-        let fee_collector = crate::storage::require_fee_collector(env)?;
-        Some((
-            fee_bps,
-            escrow.platform_fee_bps,
-            fee_collector,
-            config.treasury,
-        ))
+        Some((fee_bps, escrow.platform_fee_bps, config.treasury))
     } else {
         None
     };
@@ -1291,23 +1302,21 @@ pub(crate) fn payout_basket_tokens(
         if !is_transferable_basket_entry(&entry, primary_token) {
             continue;
         }
-        let (net_amount, fee) =
-            if let Some((fee_bps, platform_fee_bps, fee_collector, treasury)) = &fee_context {
-                crate::helpers::payout::transfer_basket_with_fees(
-                    env,
-                    escrow_id,
-                    &entry.token,
-                    recipient,
-                    entry.amount,
-                    *fee_bps,
-                    *platform_fee_bps,
-                    fee_collector,
-                    treasury.as_ref(),
-                )?
-            } else {
-                crate::helpers::payout::payout(env, &entry.token, recipient, entry.amount);
-                (entry.amount, 0)
-            };
+        let (net_amount, fee) = if let Some((fee_bps, platform_fee_bps, treasury)) = &fee_context {
+            crate::helpers::payout::transfer_basket_with_fees(
+                env,
+                escrow_id,
+                &entry.token,
+                recipient,
+                entry.amount,
+                *fee_bps,
+                *platform_fee_bps,
+                treasury.as_ref(),
+            )?
+        } else {
+            crate::helpers::payout::payout(env, &entry.token, recipient, entry.amount);
+            (entry.amount, 0)
+        };
         crate::events::emit_basket_token_payout(
             env,
             escrow_id,
@@ -1343,8 +1352,6 @@ pub(crate) fn payout_basket_tokens_split(
     let basket_tokens = load_basket_tokens(env, escrow_id);
 
     let config = crate::storage::read_global_config(env);
-    let fee_collector = crate::storage::require_fee_collector(env)?;
-
     for i in 0..basket_tokens.len() {
         let entry = basket_tokens
             .get(i)
@@ -1354,6 +1361,7 @@ pub(crate) fn payout_basket_tokens_split(
         }
         let (payee_net, buyer_net) = crate::helpers::payout::transfer_basket_split_with_fees(
             env,
+            escrow_id,
             &entry.token,
             payee,
             buyer,
@@ -1361,7 +1369,6 @@ pub(crate) fn payout_basket_tokens_split(
             split_bps,
             fee_bps,
             escrow.platform_fee_bps,
-            &fee_collector,
             config.treasury.as_ref(),
         )?;
         for (recipient, amount) in [(payee, payee_net), (buyer, buyer_net)] {
@@ -1371,67 +1378,6 @@ pub(crate) fn payout_basket_tokens_split(
                 entry.token.clone(),
                 recipient.clone(),
                 amount,
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Distributes every non-primary basket token across `payees` in proportion to
-/// their basis points.
-///
-/// This is the multi-payee counterpart to [`payout_basket_tokens`]: instead of
-/// sending 100% of each secondary token to one address, it reuses
-/// [`distribute_to_payees`] so every payee receives its configured share and
-/// any rounding dust is awarded to the primary payee. Used by the release
-/// paths (`confirm_delivery`, `auto_release`, `co_signed_release`, and a
-/// `Release` dispute resolution); refund paths keep the single-recipient
-/// behaviour.
-// shortcut: no release path calls this yet (they still use
-// payout_basket_tokens); add the call sites when multi-payee basket payouts
-// land. Kept rather than deleted because upstream added it for that migration.
-#[allow(dead_code)]
-pub(crate) fn distribute_basket_tokens(
-    env: &Env,
-    escrow_id: u64,
-    payees: &BoundedPayees,
-    fee_bps: u32,
-) -> Result<(), ContractError> {
-    let escrow = load_escrow(env, escrow_id)?;
-    let primary_token = &escrow.token;
-    let basket_tokens = load_basket_tokens(env, escrow_id);
-
-    let config = crate::storage::read_global_config(env);
-
-    for i in 0..basket_tokens.len() {
-        let entry = basket_tokens
-            .get(i)
-            .ok_or(ContractError::BasketIndexOutOfBounds)?;
-        if !is_transferable_basket_entry(&entry, primary_token) {
-            continue;
-        }
-        let protocol_fee = crate::helpers::payout::calculate_fee(entry.amount, fee_bps)?;
-        let platform_fee = match config.treasury.as_ref() {
-            Some(_) => {
-                crate::helpers::payout::calculate_fee(entry.amount, escrow.platform_fee_bps)?
-            }
-            None => 0,
-        };
-        let net_amount = entry
-            .amount
-            .checked_sub(protocol_fee)
-            .ok_or(ContractError::AmountCalculationOverflow)?
-            .checked_sub(platform_fee)
-            .ok_or(ContractError::AmountCalculationOverflow)?;
-        distribute_to_payees(env, &entry.token, payees, net_amount, Some(escrow_id))?;
-        crate::storage::add_accumulated_fee(env, &entry.token, protocol_fee)?;
-        if let Some(treasury_addr) = config.treasury.as_ref() {
-            crate::helpers::payout::payout_platform_fee(
-                env,
-                escrow_id,
-                &entry.token,
-                treasury_addr,
-                platform_fee,
             );
         }
     }
