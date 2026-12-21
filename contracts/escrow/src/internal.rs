@@ -539,6 +539,30 @@ pub(crate) fn validate_combined_fees(
     Ok(())
 }
 
+pub(crate) fn validate_global_fee_combo(
+    protocol_bps: u32,
+    platform_bps: u32,
+    arbitration_bps: u32,
+) -> Result<(), ContractError> {
+    if protocol_bps > MAX_ESCROW_FEE_BPS {
+        return Err(ContractError::ProtocolFeeExceedsMax);
+    }
+    if platform_bps > MAX_PLATFORM_FEE_BPS {
+        return Err(ContractError::PlatformFeeExceedsMax);
+    }
+    if arbitration_bps > MAX_ARBITRATION_FEE_BPS {
+        return Err(ContractError::ArbitrationFeeExceedsMax);
+    }
+    let combined = protocol_bps
+        .checked_add(platform_bps)
+        .and_then(|total| total.checked_add(arbitration_bps))
+        .ok_or(ContractError::ArithmeticError)?;
+    if combined > MAX_COMBINED_FEE_BPS {
+        return Err(ContractError::FeeExceedsMax);
+    }
+    Ok(())
+}
+
 /// Validates that the cumulative sum of all concurrent fee rates
 /// (`protocol_fee_bps + platform_fee_bps + arbitration_fee_bps + resolver_fee_bps`)
 /// does not exceed `MAX_TOTAL_FEE_BPS` (2,500 = 25%).
@@ -657,11 +681,14 @@ pub(crate) fn update_arbitration_fee(
     }
     validate_arbitration_fee_bps(fee_bps)?;
     let mut config = read_fee_config(env);
-    // Validate that new arbitration fee + existing protocol fee doesn't exceed combined cap
-    validate_combined_fees(config.protocol_fee_bps, fee_bps)?;
     let global_config = read_global_config(env);
+    validate_global_fee_combo(
+        global_config.protocol_fee_bps,
+        global_config.platform_fee_bps,
+        fee_bps,
+    )?;
     validate_total_fee_bps(
-        config.protocol_fee_bps,
+        global_config.protocol_fee_bps,
         global_config.platform_fee_bps,
         fee_bps,
         0,
