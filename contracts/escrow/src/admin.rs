@@ -1433,7 +1433,8 @@ impl Escrow {
             &caller,
             TimelockOperation::SetAmountLimits as u32,
             params,
-        )
+        )?;
+        validate_amount_limits(min_amount, max_amount)
     }
 
     pub fn execute_set_amount_limits(
@@ -1448,9 +1449,7 @@ impl Escrow {
         let proposal =
             execute_timelock_op(&env, &caller, TimelockOperation::SetAmountLimits, params)?;
 
-        if min_amount <= 0 || max_amount <= min_amount {
-            return Err(ContractError::InvalidAmount);
-        }
+        validate_amount_limits(min_amount, max_amount)?;
         let config = storage::read_global_config(&env);
         let (old_min_amount, old_max_amount) = (config.min_amount, config.max_amount);
 
@@ -2179,6 +2178,7 @@ impl Escrow {
         if caller != admin {
             return Err(ContractError::NotAuthorized);
         }
+        validate_amount_limits(min, max)?;
         let config = storage::read_global_config(&env);
         let (old_min_amount, old_max_amount) = (config.min_amount, config.max_amount);
         storage::write_global_config(

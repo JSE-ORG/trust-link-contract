@@ -296,6 +296,132 @@ fn create_basket_escrow_core(
     Ok(escrow_id)
 }
 
+fn fund_escrow_core(
+    env: &Env,
+    escrow_id: u64,
+    buyer: &Address,
+    require_basket: bool,
+) -> Result<(), ContractError> {
+    auth!(buyer);
+    ensure_action_not_paused(env, Symbol::new(env, "FUND"))?;
+    let mut escrow = load_escrow(env, escrow_id)?;
+    if escrow.state != EscrowState::Pending {
+        return Err(terminal_state_error(
+            &escrow.state,
+            ContractError::InvalidState,
+        ));
+    }
+
+    crate::internal::ensure_escrow_funding_not_expired(env, escrow_id, &escrow)?;
+    for i in 0..escrow.payees.inner.len() {
+        let payee = escrow
+            .payees
+            .inner
+            .get(i)
+            .ok_or(ContractError::IndexOutOfBounds)?;
+        if buyer == &payee.address {
+            return Err(ContractError::ConflictingRoles);
+        }
+    }
+    if escrow.resolvers.contains(buyer) {
+        return Err(ContractError::ConflictingRoles);
+    }
+    if escrow
+        .buyer
+        .as_ref()
+        .is_some_and(|expected_buyer| expected_buyer != buyer)
+    {
+        return Err(ContractError::NotAuthorizedBuyer);
+    }
+
+    let now = env.ledger().timestamp();
+    let dispute_deadline = now
+        .checked_add(DISPUTE_WINDOW)
+        .ok_or(ContractError::ArithmeticOverflow)?;
+    let basket_tokens = load_basket_tokens(env, escrow_id);
+    if require_basket && basket_tokens.is_empty() {
+        return Err(ContractError::BasketTokenMismatch);
+    }
+
+    let mut funding_tokens = Vec::new(env);
+    funding_tokens.push_back(TokenEntry {
+        token: escrow.token.clone(),
+        amount: escrow.amount,
+    });
+    for i in 0..basket_tokens.len() {
+        let entry = basket_tokens
+            .get(i)
+            .ok_or(ContractError::BasketIndexOutOfBounds)?;
+        if is_transferable_basket_entry(&entry, &escrow.token) {
+            funding_tokens.push_back(entry);
+        }
+    }
+
+    let contract_address = env.current_contract_address();
+    let mut starting_balances = Vec::new(env);
+    for entry in funding_tokens.iter() {
+        is_token_allowed(env, &entry.token)?;
+        starting_balances.push_back(
+            soroban_sdk::token::Client::new(env, &entry.token).balance(&contract_address),
+        );
+    }
+
+    let prev_state = escrow.state.clone();
+    escrow.buyer = Some(buyer.clone());
+    escrow.state = EscrowState::Funded;
+    let fee_config = crate::storage::read_global_config(env);
+    escrow.platform_fee_bps = fee_config.platform_fee_bps;
+    escrow.arbitration_fee_bps = fee_config.arbitration_fee_bps;
+    escrow.packed_timestamps = EscrowData::pack_timestamps(now, dispute_deadline)?;
+    crate::storage::append_buyer_escrow_index(env, buyer, escrow_id);
+    let transition_index = save_escrow(env, escrow_id, &escrow, Some(&prev_state))
+        .ok_or(ContractError::InvalidStateTransition)?;
+    env.storage()
+        .persistent()
+        .remove(&DataKey::PendingExpiry(escrow_id));
+    emit_pending_expiry_cleared(env, escrow_id);
+
+    for entry in funding_tokens.iter() {
+        transfer_helper(env, &entry.token, buyer, &contract_address, entry.amount);
+    }
+    for i in 0..funding_tokens.len() {
+        let entry = funding_tokens
+            .get(i)
+            .ok_or(ContractError::IndexOutOfBounds)?;
+        let starting = starting_balances
+            .get(i)
+            .ok_or(ContractError::IndexOutOfBounds)?;
+        let expected = starting
+            .checked_add(entry.amount)
+            .ok_or(ContractError::ArithmeticOverflow)?;
+        let current = soroban_sdk::token::Client::new(env, &entry.token).balance(&contract_address);
+        if current < expected {
+            return Err(ContractError::InsufficientBalance);
+        }
+    }
+
+    let basket_event_data = if require_basket || basket_tokens.len() > 1 {
+        let mut tuples = Vec::new(env);
+        for entry in basket_tokens.iter() {
+            tuples.push_back((entry.token, entry.amount));
+        }
+        Some(tuples)
+    } else {
+        None
+    };
+    emit_escrow_funded(
+        env,
+        escrow_id,
+        transition_index,
+        buyer.clone(),
+        escrow.amount,
+        EscrowState::Pending,
+        EscrowState::Funded,
+        basket_event_data,
+    );
+    Ok(())
+}
+
 #[contractimpl]
 impl Escrow {
     /// Modern 9-argument production interface accepting either Address or Payee array variants.
@@ -564,8 +690,8 @@ impl Escrow {
     }
 
     /// Buyer funds a pending escrow. Transitions Pending → Funded.
-    #[allow(clippy::too_many_lines)]
     pub fn fund_escrow(env: Env, escrow_id: u64, buyer: Address) -> Result<(), ContractError> {
+        fund_escrow_core(&env, escrow_id, &buyer, false)
         ensure_action_not_paused(&env, Symbol::new(&env, "FUND"))?;
         let mut escrow = load_escrow(&env, escrow_id)?;
 
@@ -1558,6 +1684,32 @@ impl Escrow {
             return Err(ContractError::InvalidState);
         }
 
+        let fee_config = read_fee_config(&env);
+        let prev_state = escrow.state.clone();
+        let mut updated = escrow;
+        updated.state = EscrowState::Completed;
+
+        let transition_index = save_escrow(&env, escrow_id, &updated, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
+        // A delivery proposal can only exist while the escrow is Shipped, so
+        // completing it here must drop the orphaned entry.
+        clear_delivery_proposal(&env, escrow_id);
+        record_escrow_completed(&env, escrow_id)?;
+
+        let fees = crate::helpers::payout::compute_fee_breakdown(
+            updated.amount,
+            fee_config.protocol_fee_bps,
+            0,
+        )?;
+        payout(&env, &updated.token, &first_payee, fees.net_amount);
+        crate::storage::add_accumulated_fee(&env, &updated.token, fees.protocol_fee)?;
+        payout_basket_tokens(
+            &env,
+            escrow_id,
+            &first_payee,
+            Some(fee_config.protocol_fee_bps),
+        )?;
+        let co_signed_payees = updated.payees.len();
         let co_signed_payees = escrow.payees.len();
         let snapshot_fee_bps = escrow.fee_bps;
         let (prev_state, _, transition_index) =
@@ -1907,12 +2059,12 @@ impl Escrow {
     /// stored for the escrow, and `InsufficientBalance` if the contract does
     /// not receive the full pledged amount for any token (e.g. a
     /// fee-on-transfer token).
-    #[allow(clippy::too_many_lines)]
     pub fn fund_basket_escrow(
         env: Env,
         escrow_id: u64,
         buyer: Address,
     ) -> Result<(), ContractError> {
+        fund_escrow_core(&env, escrow_id, &buyer, true)
         auth!(buyer);
         ensure_action_not_paused(&env, Symbol::new(&env, "FUND"))?;
         let mut escrow = load_escrow(&env, escrow_id)?;
