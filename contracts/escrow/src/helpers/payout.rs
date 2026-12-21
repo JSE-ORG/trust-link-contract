@@ -2,16 +2,35 @@ use crate::types::{BoundedPayees, Escrow, ResolutionType};
 use crate::{ContractError, BASIS_POINTS};
 use soroban_sdk::{contracttype, Address, Env, Vec};
 
-/// Floor of `amount * bps / BASIS_POINTS` (matches [`crate::internal::distribute_to_payees`]).
-pub fn floored_payee_share(amount: i128, bps: u32) -> Result<i128, ContractError> {
+/// Computes `floor(amount * bps / 10_000)` without overflowing the
+/// intermediate `amount * bps` product.
+pub(crate) fn bps_floor_mul(amount: i128, bps: u32) -> Result<i128, ContractError> {
     if amount < 0 {
         return Err(ContractError::InvalidAmount);
     }
-    amount
+    if bps > BASIS_POINTS {
+        return Err(ContractError::FeeExceedsMax);
+    }
+
+    let denom = i128::from(BASIS_POINTS);
+    let part1 = amount
+        .checked_div(denom)
+        .ok_or(ContractError::FeeCalculationOverflow)?
         .checked_mul(i128::from(bps))
-        .ok_or(ContractError::ArithmeticError)?
-        .checked_div(i128::from(BASIS_POINTS))
-        .ok_or(ContractError::ArithmeticError)
+        .ok_or(ContractError::FeeCalculationOverflow)?;
+    let part2 = (amount % denom)
+        .checked_mul(i128::from(bps))
+        .ok_or(ContractError::FeeCalculationOverflow)?
+        .checked_div(denom)
+        .ok_or(ContractError::FeeCalculationOverflow)?;
+    part1
+        .checked_add(part2)
+        .ok_or(ContractError::FeeCalculationOverflow)
+}
+
+/// Floor of `amount * bps / BASIS_POINTS` (matches [`crate::internal::distribute_to_payees`]).
+pub fn floored_payee_share(amount: i128, bps: u32) -> Result<i128, ContractError> {
+    bps_floor_mul(amount, bps)
 }
 
 /// Settlement simulation for multi-payee escrows: mirrors on-chain distribution
@@ -89,28 +108,7 @@ pub fn calculate_multi_payee_allocations(
 /// overflow can still yield a `fee` greater than `amount`, breaking the
 /// fee-boundedness invariant every caller relies on.
 pub fn calculate_fee(amount: i128, fee_bps: u32) -> Result<i128, ContractError> {
-    if amount < 0 {
-        return Err(ContractError::InvalidAmount);
-    }
-    if fee_bps > BASIS_POINTS {
-        return Err(ContractError::FeeExceedsMax);
-    }
-
-    let part1 = amount
-        .checked_div(i128::from(BASIS_POINTS))
-        .ok_or(ContractError::FeeCalculationOverflow)?
-        .checked_mul(i128::from(fee_bps))
-        .ok_or(ContractError::FeeCalculationOverflow)?;
-
-    let part2 = (amount % i128::from(BASIS_POINTS))
-        .checked_mul(i128::from(fee_bps))
-        .ok_or(ContractError::FeeCalculationOverflow)?
-        .checked_div(i128::from(BASIS_POINTS))
-        .ok_or(ContractError::FeeCalculationOverflow)?;
-
-    part1
-        .checked_add(part2)
-        .ok_or(ContractError::FeeCalculationOverflow)
+    bps_floor_mul(amount, fee_bps)
 }
 
 /// Splits `net` between the payee and the buyer for a `Split(split_bps)`
@@ -125,13 +123,11 @@ pub fn split_net(net: i128, split_bps: u32) -> Result<(i128, i128), ContractErro
     if split_bps > BASIS_POINTS {
         return Err(ContractError::InvalidSplitBps);
     }
-    let bps = i128::from(split_bps);
-    let denom = i128::from(BASIS_POINTS);
-    let payee_net = (net / denom)
-        .checked_mul(bps)
-        .ok_or(ContractError::AmountCalculationOverflow)?
-        .checked_add((net % denom) * bps / denom)
-        .ok_or(ContractError::AmountCalculationOverflow)?;
+    if net < 0 {
+        return Err(ContractError::InvalidAmount);
+    }
+    let payee_net =
+        bps_floor_mul(net, split_bps).map_err(|_| ContractError::AmountCalculationOverflow)?;
     let buyer_net = net
         .checked_sub(payee_net)
         .ok_or(ContractError::AmountCalculationOverflow)?;
@@ -139,7 +135,7 @@ pub fn split_net(net: i128, split_bps: u32) -> Result<(i128, i128), ContractErro
 }
 
 pub fn calculate_protocol_fee(amount: i128, fee_bps: u32) -> Result<(i128, i128), ContractError> {
-    let fee = calculate_fee(amount, fee_bps)?;
+    let fee = bps_floor_mul(amount, fee_bps)?;
     let net = amount
         .checked_sub(fee)
         .ok_or(ContractError::AmountCalculationOverflow)?;
@@ -684,5 +680,30 @@ mod tests {
         assert_eq!(allocation.platform_fee, 0);
         assert_eq!(allocation.buyer_amount, 1_000_000);
         assert!(allocation.payee_allocations.is_empty());
+    }
+
+    #[test]
+    fn extreme_multi_payee_split_sums_to_net_amount() {
+        let env = Env::default();
+        let amount = i128::MAX / 2;
+        let mut payees = Vec::new(&env);
+        payees.push_back(crate::types::Payee {
+            address: Address::generate(&env),
+            bps: 6_000,
+        });
+        payees.push_back(crate::types::Payee {
+            address: Address::generate(&env),
+            bps: 4_000,
+        });
+
+        let allocations =
+            calculate_multi_payee_allocations(&env, &BoundedPayees { inner: payees }, amount)
+                .unwrap();
+
+        let sum = allocations
+            .iter()
+            .map(|transfer| transfer.amount)
+            .fold(0_i128, |total, amount| total + amount);
+        assert_eq!(sum, amount);
     }
 }
