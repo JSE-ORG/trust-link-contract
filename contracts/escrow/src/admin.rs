@@ -164,6 +164,8 @@ fn execute_timelock_op(
 }
 
 /// Purges every queued timelock proposal when the admin key rotates (#1234).
+/// This is the sole rotation invalidation mechanism alongside the
+/// `proposal.proposer == current_admin` check in `execute_timelock_op`.
 ///
 /// The numeric discriminants are append-only (see [`TimelockOperation`]), so
 /// iterating `1..=SetTimelockDelay` covers all currently queued operations;
