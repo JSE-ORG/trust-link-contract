@@ -1210,6 +1210,12 @@ impl Escrow {
         fee_bps: u32,
     ) -> Result<(), ContractError> {
         ensure_admin_action_not_paused(&env, "queue_set_arbitration_fee")?;
+        let global_config = read_global_config(&env);
+        validate_global_fee_combo(
+            global_config.protocol_fee_bps,
+            global_config.platform_fee_bps,
+            fee_bps,
+        )?;
         let mut params = Vec::new(&env);
         params.push_back(fee_bps.into_val(&env));
         queue_timelock_op(
@@ -1231,6 +1237,12 @@ impl Escrow {
         let proposal =
             execute_timelock_op(&env, &caller, TimelockOperation::SetArbitrationFee, params)?;
 
+        let global_config = read_global_config(&env);
+        validate_global_fee_combo(
+            global_config.protocol_fee_bps,
+            global_config.platform_fee_bps,
+            fee_bps,
+        )?;
         let old_fee_bps = update_arbitration_fee(&env, &proposal.proposer, fee_bps)?;
         emit_arbitration_fee_updated(&env, old_fee_bps, fee_bps);
         Ok(())
@@ -1243,6 +1255,12 @@ impl Escrow {
         fee_bps: u32,
     ) -> Result<(), ContractError> {
         ensure_admin_action_not_paused(&env, "queue_set_platform_fee")?;
+        let global_config = read_global_config(&env);
+        validate_global_fee_combo(
+            global_config.protocol_fee_bps,
+            fee_bps,
+            global_config.arbitration_fee_bps,
+        )?;
         let mut params = Vec::new(&env);
         params.push_back(fee_bps.into_val(&env));
         queue_timelock_op(
@@ -1264,10 +1282,12 @@ impl Escrow {
         let _proposal =
             execute_timelock_op(&env, &caller, TimelockOperation::SetPlatformFee, params)?;
 
-        if fee_bps > MAX_PLATFORM_FEE_BPS {
-            return Err(ContractError::PlatformFeeExceedsMax);
-        }
         let global_config = read_global_config(&env);
+        validate_global_fee_combo(
+            global_config.protocol_fee_bps,
+            fee_bps,
+            global_config.arbitration_fee_bps,
+        )?;
         validate_total_fee_bps(
             global_config.protocol_fee_bps,
             fee_bps,
@@ -1978,8 +1998,12 @@ impl Escrow {
             return Err(ContractError::ProtocolFeeExceedsMax);
         }
         let mut config = read_fee_config(&env);
-        validate_combined_fees(fee, config.arbitration_fee_bps)?;
         let global_config = read_global_config(&env);
+        validate_global_fee_combo(
+            fee,
+            global_config.platform_fee_bps,
+            config.arbitration_fee_bps,
+        )?;
         validate_total_fee_bps(
             fee,
             global_config.platform_fee_bps,
@@ -2006,8 +2030,12 @@ impl Escrow {
             return Err(ContractError::ProtocolFeeExceedsMax);
         }
         let mut config = read_fee_config(&env);
-        validate_combined_fees(fee, config.arbitration_fee_bps)?;
         let global_config = read_global_config(&env);
+        validate_global_fee_combo(
+            fee,
+            global_config.platform_fee_bps,
+            config.arbitration_fee_bps,
+        )?;
         validate_total_fee_bps(
             fee,
             global_config.platform_fee_bps,

@@ -283,10 +283,13 @@ pub(crate) fn transfer_basket_split_with_fees(
     split_bps: u32,
     fee_bps: u32,
     platform_fee_bps: u32,
-    _fee_collector: &Address,
+    fee_collector: Option<&Address>,
     treasury: Option<&Address>,
 ) -> Result<(i128, i128), ContractError> {
     let protocol_fee = calculate_fee(amount, fee_bps)?;
+    if protocol_fee > 0 && fee_collector.is_none() {
+        crate::storage::require_fee_collector(env)?;
+    }
     let platform_fee = match treasury {
         Some(_) => calculate_fee(amount, platform_fee_bps)?,
         None => 0,
