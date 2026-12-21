@@ -1587,6 +1587,10 @@ pub(crate) fn read_counter_total(env: &Env, kind: u32, legacy_key: &DataKey) -> 
 #[cfg(any(test, feature = "testutils"))]
 pub(crate) fn assert_contract_invariants(env: &Env) {
     let created = read_counter_total(env, COUNTER_KIND_CREATED, &DataKey::TotalCreated);
+    let completed = read_counter_total(env, COUNTER_KIND_COMPLETED, &DataKey::TotalCompleted);
+    let refunded = read_counter_total(env, COUNTER_KIND_REFUNDED, &DataKey::TotalRefunded);
+    let disputed = read_counter_total(env, COUNTER_KIND_DISPUTED, &DataKey::TotalDisputed);
+
     let escrow_counter: u64 = env
         .storage()
         .instance()
@@ -1596,6 +1600,18 @@ pub(crate) fn assert_contract_invariants(env: &Env) {
         created,
         escrow_counter.saturating_sub(1),
         "TotalCreated must equal the number of escrows created"
+    );
+
+    let finalized = completed
+        .checked_add(refunded)
+        .expect("completed + refunded counter overflow");
+    assert!(
+        finalized <= created,
+        "TotalCompleted ({completed}) + TotalRefunded ({refunded}) must not exceed TotalCreated ({created})"
+    );
+    assert!(
+        disputed <= created,
+        "TotalDisputed ({disputed}) must not exceed TotalCreated ({created})"
     );
 }
 
