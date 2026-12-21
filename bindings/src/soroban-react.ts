@@ -15,6 +15,7 @@
  */
 
 import type { ContractTransport } from "./client.js";
+import { isReadOnlyMethod } from "./abi.js";
 import { encodeArgs } from "./encoding.js";
 
 // ---------------------------------------------------------------------------
@@ -55,6 +56,14 @@ export interface SorobanTransportOptions {
   rpcUrl?: string;
   /** Network passphrase. Falls back to `context.activeNetwork`. */
   networkPassphrase?: string;
+}
+
+/** A mutating contract call was attempted without a connected signing wallet. */
+export class WalletNotConnectedError extends Error {
+  constructor(method: string) {
+    super(`A connected wallet is required to invoke mutating method '${method}'.`);
+    this.name = "WalletNotConnectedError";
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -121,9 +130,9 @@ interface InvokeParams {
 /**
  * Simulate or sign-and-submit a contract call via Soroban RPC.
  *
- * For read-only contract methods (`get_*`) this performs a simulation and
- * returns the decoded result. For mutating methods it builds, signs, and
- * submits the transaction.
+ * For ABI-listed read-only contract methods this performs a simulation and
+ * returns the decoded result. Mutating methods require both a wallet address
+ * and a signing function.
  *
  * @internal
  */
@@ -136,6 +145,11 @@ async function invokeSoroban<TReturn>({
   callerAddress,
   signTransaction,
 }: InvokeParams): Promise<TReturn> {
+  const isReadOnly = isReadOnlyMethod(method);
+  if (!isReadOnly && (!callerAddress || !signTransaction)) {
+    throw new WalletNotConnectedError(method);
+  }
+
   // Dynamic import keeps Stellar SDK out of the module graph for consumers
   // that only use the type definitions.
   const {
@@ -172,9 +186,8 @@ async function invokeSoroban<TReturn>({
     .setTimeout(30)
     .build();
 
-  // Read-only path: simulate and decode
-  const isReadOnly = method.startsWith("get_");
-  if (isReadOnly || !signTransaction) {
+  // Read-only path: simulate and decode without requesting wallet approval.
+  if (isReadOnly) {
     const sim = await server.simulateTransaction(tx);
     if (rpc.Api.isSimulationError(sim)) {
       // Preserve the full Soroban diagnostic string so parseContractError
