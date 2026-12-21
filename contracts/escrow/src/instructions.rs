@@ -36,14 +36,47 @@ fn validate_basket_amount(
     Ok(())
 }
 
-/// Builds the persisted basket entry list for a resolver-configurable basket
-/// escrow: the explicit primary token/amount first, followed by every
-/// additional `tokens[i]`/`amounts[i]` pair.
-///
-/// Validates that `tokens` and `amounts` have equal length, that the resulting
-/// basket (primary included) fits within the configured maximum size, that no
-/// token address is repeated (including once as the primary), and that every
-/// amount satisfies the global MinAmount/MaxAmount limits.
+/// Validates and builds a complete basket, including its primary token.
+/// Structural errors take precedence over all per-entry amount errors.
+fn validate_and_build_basket(
+    env: &Env,
+    tokens: &Vec<Address>,
+    amounts: &Vec<i128>,
+) -> Result<Vec<TokenEntry>, ContractError> {
+    if tokens.is_empty()
+        || tokens.len() != amounts.len()
+        || tokens.len() > read_max_basket_size(env)
+        || tokens.len() > crate::MAX_BASKET_SIZE
+    {
+        return Err(ContractError::BasketTokenMismatch);
+    }
+
+    for i in 0..tokens.len() {
+        let token = tokens.get(i).ok_or(ContractError::IndexOutOfBounds)?;
+        for j in 0..i {
+            if tokens.get(j).ok_or(ContractError::IndexOutOfBounds)? == token {
+                return Err(ContractError::BasketTokenMismatch);
+            }
+        }
+    }
+
+    let config = read_global_config(env);
+    for amount in amounts.iter() {
+        validate_basket_amount(amount, config.min_amount, config.max_amount)?;
+    }
+
+    let mut entries = Vec::new(env);
+    for i in 0..tokens.len() {
+        let token = tokens.get(i).ok_or(ContractError::IndexOutOfBounds)?;
+        let amount = amounts.get(i).ok_or(ContractError::IndexOutOfBounds)?;
+        entries.push_back(TokenEntry { token, amount });
+    }
+
+    Ok(entries)
+}
+
+/// Builds the complete basket for the resolver-configurable constructors from
+/// an explicit primary token and a list of additional tokens.
 fn build_basket_entries(
     env: &Env,
     primary_token: &Address,
@@ -54,42 +87,25 @@ fn build_basket_entries(
     if tokens.len() != amounts.len() {
         return Err(ContractError::BasketTokenMismatch);
     }
-
     let total_len = tokens
         .len()
         .checked_add(1)
-        .ok_or(ContractError::ArithmeticOverflow)?;
-    if total_len > read_max_basket_size(env) {
+        .ok_or(ContractError::BasketTokenMismatch)?;
+    if total_len > read_max_basket_size(env) || total_len > crate::MAX_BASKET_SIZE {
         return Err(ContractError::BasketTokenMismatch);
     }
 
-    let config = read_global_config(env);
-    validate_basket_amount(primary_amount, config.min_amount, config.max_amount)?;
+    let mut all_tokens = Vec::new(env);
+    let mut all_amounts = Vec::new(env);
+    all_tokens.push_back(primary_token.clone());
+    all_amounts.push_back(primary_amount);
+    for token in tokens.iter() {
+        all_tokens.push_back(token);
+    }
     for amount in amounts.iter() {
-        validate_basket_amount(amount, config.min_amount, config.max_amount)?;
+        all_amounts.push_back(amount);
     }
-
-    let mut entries = Vec::new(env);
-    entries.push_back(TokenEntry {
-        token: primary_token.clone(),
-        amount: primary_amount,
-    });
-
-    for i in 0..tokens.len() {
-        let token = tokens.get(i).ok_or(ContractError::IndexOutOfBounds)?;
-        // The primary token is already entry 0; a repeat would make the
-        // funding/payout loops transfer the same token twice.
-        for j in 0..=i {
-            let existing = entries.get(j).ok_or(ContractError::IndexOutOfBounds)?;
-            if existing.token == token {
-                return Err(ContractError::BasketTokenMismatch);
-            }
-        }
-        let amount = amounts.get(i).ok_or(ContractError::IndexOutOfBounds)?;
-        entries.push_back(TokenEntry { token, amount });
-    }
-
-    Ok(entries)
+    validate_and_build_basket(env, &all_tokens, &all_amounts)
 }
 
 /// Rejects `resolver` when strict resolver mode is enabled and the address is
@@ -271,7 +287,7 @@ fn create_basket_escrow_core(
     if let Some(expiry) = expires_at {
         save_pending_expiry(env, escrow_id, expiry, grace_period);
     }
-    save_basket_tokens(env, escrow_id, &basket);
+    save_basket_tokens(env, escrow_id, &basket)?;
 
     storage::append_vendor_escrow_index(env, &seller, escrow_id);
     increment_sharded_counter(env, COUNTER_KIND_CREATED, escrow_id)?;
@@ -604,7 +620,7 @@ impl Escrow {
         // `is_transferable_basket_entry` is the same predicate
         // `payout_basket_tokens` uses to skip the primary token, so the funding
         // and payout legs can never drift apart (Issue #1053).
-        let basket_tokens = load_basket_tokens(&env, escrow_id);
+        let basket_tokens = load_basket_tokens(&env, escrow_id)?;
         for i in 0..basket_tokens.len() {
             let entry = basket_tokens
                 .get(i)
@@ -1627,8 +1643,10 @@ impl Escrow {
     /// `EscrowData` record tracks `tokens[0]`/`amounts[0]`; the full basket
     /// is stored separately and readable via `get_basket_tokens`. Must be
     /// funded with `fund_basket_escrow`. The basket is limited to
-    /// `MAX_BASKET_SIZE` entries; duplicate tokens are rejected by a bounded
-    /// pairwise scan. An optional expiry schedule prevents funding at or after
+    /// `MAX_BASKET_SIZE` entries, with the governance-configured maximum
+    /// counting all tokens including the primary; lowering it affects new
+    /// escrows only. Duplicate tokens are rejected by a bounded pairwise scan.
+    /// An optional expiry schedule prevents funding at or after
     /// `expires_at` and permits reclaim after the grace period. Emits
     /// `basket_escrow_created`.
     /// token must pass the allowlist check (if enabled). Every amount is
@@ -1667,58 +1685,7 @@ impl Escrow {
         auth!(seller);
         ensure_action_not_paused(&env, Symbol::new(&env, "create_basket_escrow"))?;
 
-        // `MAX_BASKET_SIZE` is the hard ceiling; the admin-configured value
-        // lets governance tighten it further without a contract upgrade.
-        let max_basket_size = crate::read_max_basket_size(&env);
-        if tokens.len() != amounts.len()
-            || tokens.is_empty()
-            || tokens.len() > max_basket_size
-            || tokens.len() > crate::MAX_BASKET_SIZE
-        {
-            return Err(ContractError::BasketTokenMismatch);
-        }
-
-        // The maximum length bounds this pairwise duplicate check to at most
-        // MAX_BASKET_SIZE * (MAX_BASKET_SIZE - 1) / 2 comparisons (190 at 20).
-        for i in 0..tokens.len() {
-            let token_i = tokens.get(i).ok_or(ContractError::IndexOutOfBounds)?;
-            for j in (i + 1)..tokens.len() {
-                let token_j = tokens.get(j).ok_or(ContractError::IndexOutOfBounds)?;
-                if token_i == token_j {
-                    return Err(ContractError::BasketTokenMismatch);
-                }
-            }
-        }
-
-        // Canonical amount bounds come from the stored global config. The
-        // MIN_ESCROW_AMOUNT/MAX_ESCROW_AMOUNT constants only seed the defaults
-        // (see storage::default_global_config); an admin can change the bounds
-        // with set_amount_limits, so validation must read the config. Every
-        // entry — primary and secondary — goes through this single pass.
-        let global_config = read_global_config(&env);
-        for amount in amounts.iter() {
-            // ERROR_CODES.md: a basket entry with amount <= 0 is an amount
-            // error (InvalidAmount), never a structural BasketTokenMismatch.
-            if amount <= 0 {
-                return Err(ContractError::InvalidAmount);
-            }
-            if amount > global_config.max_amount {
-                return Err(ContractError::AmountExceedsMaximum);
-            }
-            if amount < global_config.min_amount {
-                return Err(ContractError::AmountBelowMinimum);
-            }
-        }
-
-        // Fee caps, shipping window, grace period, expiry, notes, roles,
-        // strict-resolver and token-allowlist checks all live in the shared
-        // `create_basket_escrow_core` pipeline.
-        let mut entries: Vec<TokenEntry> = Vec::new(&env);
-        for i in 0..tokens.len() {
-            let token = tokens.get(i).ok_or(ContractError::IndexOutOfBounds)?;
-            let amount = amounts.get(i).ok_or(ContractError::IndexOutOfBounds)?;
-            entries.push_back(TokenEntry { token, amount });
-        }
+        let entries = validate_and_build_basket(&env, &tokens, &amounts)?;
 
         create_basket_escrow_core(
             &env,
@@ -1749,7 +1716,8 @@ impl Escrow {
     ///
     /// Validation matches `create_basket_escrow` (equal-length additional
     /// token/amount lists, which may be empty when the basket is just the
-    /// primary, no duplicate tokens, configured basket-size cap, per-token
+    /// primary, no duplicate tokens, configured total basket-size cap
+    /// (including the primary), per-token
     /// MinAmount/MaxAmount, token allowlist) plus `validate_resolvers` for the
     /// committee (non-empty, unique, `1 <= threshold <= resolvers.len()`, no
     /// seller/buyer overlap) and the strict-resolver registry check when
@@ -1986,7 +1954,7 @@ impl Escrow {
             }
         }
 
-        let basket_tokens = load_basket_tokens(&env, escrow_id);
+        let basket_tokens = load_basket_tokens(&env, escrow_id)?;
         if basket_tokens.is_empty() {
             return Err(ContractError::BasketTokenMismatch);
         }
@@ -2378,7 +2346,7 @@ impl Escrow {
             .ok_or(ContractError::InvalidStateTransition)?;
 
         // Build basket_tokens event data if this is a basket escrow
-        let basket_tokens = load_basket_tokens(&env, escrow_id);
+        let basket_tokens = load_basket_tokens(&env, escrow_id)?;
         let basket_event_data = if basket_tokens.len() > 1 {
             let mut tuples = soroban_sdk::Vec::new(&env);
             for i in 0..basket_tokens.len() {

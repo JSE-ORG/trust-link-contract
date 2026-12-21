@@ -254,6 +254,30 @@ mod tests {
     }
 
     #[test]
+    fn get_timelock_op_returns_pending_proposal() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let fee_collector = Address::generate(&env);
+        let next_admin = Address::generate(&env);
+        let contract_id = env.register(Escrow, ());
+        let client = crate::EscrowClient::new(&env, &contract_id);
+        client.initialize(&admin, &fee_collector, &0_u32);
+        client.queue_set_admin(&admin, &next_admin);
+
+        let proposal = client
+            .get_timelock_op(&(TimelockOperation::SetAdmin as u32))
+            .expect("queued admin proposal should be available");
+        assert_eq!(proposal.operation, TimelockOperation::SetAdmin);
+        assert_eq!(proposal.proposer, admin);
+        assert!(proposal.ready_at >= proposal.queued_at);
+        assert!(client
+            .get_timelock_op(&(TimelockOperation::Upgrade as u32))
+            .is_none());
+    }
+
+    #[test]
     fn set_timelock_delay_flow_and_validation() {
         let env = Env::default();
         env.mock_all_auths();
@@ -935,6 +959,7 @@ impl Escrow {
         let amount = escrow.amount;
         payout(&env, &escrow.token, &assigned_buyer, amount);
         payout_basket_tokens(&env, escrow_id, &assigned_buyer, None)?;
+        clear_basket_token_amounts(&env, escrow_id)?;
 
         emit_recovery_withdraw(&env, escrow_id, transition_index, assigned_buyer, amount);
         Ok(())
@@ -1093,6 +1118,13 @@ impl Escrow {
         storage::remove_timelock_proposal(&env, operation);
         emit_timelock_cancelled(&env, operation, proposal.proposer, caller);
         Ok(())
+    }
+
+    /// Returns the currently queued proposal for a timelocked operation.
+    /// Unknown operation IDs and operations without a pending proposal return
+    /// `None`. This is a read-only query and does not require authorization.
+    pub fn get_timelock_op(env: Env, operation: u32) -> Option<TimelockProposal> {
+        storage::read_timelock_proposal(&env, operation)
     }
 
     // 1. SetAdmin
@@ -1933,6 +1965,7 @@ impl Escrow {
         // ── INTERACTIONS (external token transfers) ──
         payout(&env, &escrow.token, &buyer, escrow.amount);
         payout_basket_tokens(&env, escrow_id, &buyer, None)?;
+        clear_basket_token_amounts(&env, escrow_id)?;
 
         crate::events::emit_emergency_drain(
             &env,
