@@ -1,6 +1,5 @@
 #![no_std]
 #![allow(clippy::too_many_arguments)]
-#![allow(dead_code)]
 #![allow(
     clippy::doc_markdown,
     clippy::single_match_else,
@@ -393,7 +392,21 @@ fn resolve_or_vote_internal(
         return Err(ContractError::NotAuthorized);
     }
 
-    let votes = add_or_update_vote(env, escrow_id, &caller, resolution.clone());
+    // Persist the voter's rationale on the vote itself (issue #1413) so
+    // pre-quorum reasons/memos survive until the resolution completes.
+    let vote_memo = if memo.is_empty() {
+        None
+    } else {
+        Some(memo.clone())
+    };
+    let votes = add_or_update_vote(
+        env,
+        escrow_id,
+        &caller,
+        resolution.clone(),
+        reason.clone(),
+        vote_memo,
+    );
     let threshold = escrow.resolvers.threshold();
 
     emit_resolver_vote_recorded(
@@ -405,7 +418,25 @@ fn resolve_or_vote_internal(
         threshold,
     );
 
+    // Emit the voter's rationale as a companion event only when present, so
+    // indexers capture every voter's reason/memo (issue #1413).
+    if let Some(vote) = votes.iter().find(|vote| vote.resolver == caller) {
+        if vote.reason.is_some() || vote.memo.is_some() {
+            emit_resolver_vote_rationale(
+                env,
+                escrow_id,
+                caller.clone(),
+                vote.resolution.clone(),
+                vote.reason.clone(),
+                vote.memo.clone(),
+            );
+        }
+    }
+
     if let Some(final_resolution) = tally_votes(&votes, threshold)? {
+        // When the quorum-completing vote carried no rationale, fall back to
+        // the earliest matching vote's reason/memo (issue #1413).
+        let (reason, memo) = quorum_rationale(env, &votes, &final_resolution, reason, memo);
         execute_resolution_transition(
             env,
             escrow_id,

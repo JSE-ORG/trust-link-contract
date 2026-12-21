@@ -4,8 +4,8 @@ use crate::test::has_event;
 use crate::test_helpers::{advance_time, mint_token, setup_contract};
 use crate::{ContractError, EscrowClient, EscrowCompleted, EscrowState, Payee};
 use soroban_sdk::{
-    testutils::{Address as _, MockAuth, MockAuthInvoke},
-    Address, BytesN, Env, IntoVal, String as SorobanString, Symbol, Vec,
+    testutils::{Address as _, Ledger as _, MockAuth, MockAuthInvoke},
+    token, Address, BytesN, Env, IntoVal, String as SorobanString, Symbol, Vec,
 };
 
 fn register_token(env: &Env) -> Address {
@@ -270,6 +270,84 @@ fn test_co_signed_release_multi_payee_all_authorised() {
         |ev| ev.escrow_id == id && ev.co_signed_payees == 3
     ));
     assert_eq!(client.get_escrow(&id).state, EscrowState::Completed);
+}
+
+#[test]
+fn co_signed_release_uses_snapshot_fee_accumulates_and_splits_multi_payees() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let token = register_token(&env);
+    let (_contract_id, client, admin, fee_collector) = setup_contract(&env);
+    let buyer = Address::generate(&env);
+    let resolver = Address::generate(&env);
+    let payee_0 = Address::generate(&env);
+    let payee_1 = Address::generate(&env);
+
+    mint_token(&env, &token, &buyer, 1_000);
+    let mut payees = Vec::new(&env);
+    payees.push_back(Payee {
+        address: payee_0.clone(),
+        bps: 6_000,
+    });
+    payees.push_back(Payee {
+        address: payee_1.clone(),
+        bps: 4_000,
+    });
+    let id = client.create_escrow_8(
+        &payees.into_val(&env),
+        &Some(buyer.clone()),
+        &resolver,
+        &token,
+        &1_000_i128,
+        &100_u32,
+        &3600_u64,
+    );
+    client.fund_escrow(&id, &buyer);
+
+    client.set_fee(&admin, &300_u32);
+    client.co_signed_release(&buyer, &id);
+
+    let token_client = token::Client::new(&env, &token);
+    assert_eq!(token_client.balance(&payee_0), 594);
+    assert_eq!(token_client.balance(&payee_1), 396);
+    assert_eq!(token_client.balance(&fee_collector), 0);
+    assert_eq!(client.get_accumulated_fees(&token), 10);
+    assert_eq!(client.get_escrow(&id).state, EscrowState::Completed);
+}
+
+#[test]
+fn co_signed_release_rejects_expired_escrow() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(1_000);
+
+    let token = register_token(&env);
+    let (_contract_id, client, _admin, _fee_collector) = setup_contract(&env);
+    let seller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let resolver = Address::generate(&env);
+    mint_token(&env, &token, &buyer, 1_000);
+
+    let expires_at = 1_100_u64;
+    let id = client.create_escrow_with_expiration(
+        &seller,
+        &Some(buyer.clone()),
+        &resolver,
+        &token,
+        &1_000_i128,
+        &0_u32,
+        &3600_u64,
+        &Some(expires_at),
+        &0_u64,
+    );
+    client.fund_escrow(&id, &buyer);
+    env.ledger().set_timestamp(expires_at + 1);
+
+    assert_eq!(
+        client.try_co_signed_release(&buyer, &id),
+        Err(Ok(ContractError::EscrowExpired))
+    );
 }
 
 /// #1267: omitting one payee's auth (here the third) rejects the release, so a

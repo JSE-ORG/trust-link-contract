@@ -18,6 +18,7 @@ import {
   type EscrowData,
   type DisputeData,
   type FeeConfig,
+  TimelockOperation,
 } from "./types.js";
 
 // ---------------------------------------------------------------------------
@@ -141,6 +142,61 @@ describe("unpause_contract", () => {
     client.unpause_contract(ADMIN);
     assert.equal(calls[0].method, "unpause_contract");
     assert.deepEqual(calls[0].args, [ADMIN]);
+  });
+});
+
+describe("timelock governance wrappers", () => {
+  it("invokes queue_set_admin and execute_set_admin with matching parameters", () => {
+    const { transport, calls } = makeMockTransport();
+    const client = new EscrowClient(transport);
+    client.queue_set_admin(ADMIN, BUYER);
+    client.execute_set_admin(ADMIN, BUYER);
+
+    assert.deepEqual(calls, [
+      { method: "queue_set_admin", args: [ADMIN, BUYER] },
+      { method: "execute_set_admin", args: [ADMIN, BUYER] },
+    ]);
+  });
+
+  it("invokes cancel_timelock_op with a typed operation", () => {
+    const { transport, calls } = makeMockTransport();
+    const client = new EscrowClient(transport);
+    client.cancel_timelock_op(ADMIN, TimelockOperation.SetAdmin);
+
+    assert.equal(calls[0].method, "cancel_timelock_op");
+    assert.deepEqual(calls[0].args, [ADMIN, TimelockOperation.SetAdmin]);
+  });
+
+  it("reads pending timelock proposals by operation", () => {
+    const { transport, calls } = makeMockTransport(null);
+    const client = new EscrowClient(transport);
+    const proposal = client.get_timelock_op(TimelockOperation.SetAdmin);
+
+    assert.equal(calls[0].method, "get_timelock_op");
+    assert.deepEqual(calls[0].args, [TimelockOperation.SetAdmin]);
+    assert.equal(proposal, null);
+  });
+
+  it("invokes the fee collector and treasury acceptance methods", () => {
+    const { transport, calls } = makeMockTransport();
+    const client = new EscrowClient(transport);
+    client.accept_fee_collector(FEE_COLLECTOR);
+    client.accept_treasury(FEE_COLLECTOR);
+
+    assert.deepEqual(calls, [
+      { method: "accept_fee_collector", args: [FEE_COLLECTOR] },
+      { method: "accept_treasury", args: [FEE_COLLECTOR] },
+    ]);
+  });
+
+  it("invokes claim_accumulated_fees and returns the collected amount", () => {
+    const { transport, calls } = makeMockTransport(123n);
+    const client = new EscrowClient(transport);
+    const claimed = client.claim_accumulated_fees(FEE_COLLECTOR, TOKEN);
+
+    assert.equal(calls[0].method, "claim_accumulated_fees");
+    assert.deepEqual(calls[0].args, [FEE_COLLECTOR, TOKEN]);
+    assert.equal(claimed, 123n);
   });
 });
 
