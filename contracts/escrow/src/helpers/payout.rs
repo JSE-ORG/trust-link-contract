@@ -322,6 +322,96 @@ pub struct TransferInstruction {
     pub amount: i128,
 }
 
+/// Shared calculation result for dispute settlement.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeSettlementAllocation {
+    pub protocol_fee: i128,
+    pub platform_fee: i128,
+    pub arbitration_fee: i128,
+    pub resolver_fee: i128,
+    pub payee_allocations: Vec<TransferInstruction>,
+    pub buyer_amount: i128,
+}
+
+/// Calculates every primary-token amount in a dispute settlement.
+///
+/// Refund resolutions are fee-free. Platform fees apply only when a treasury
+/// is configured, matching `finalize_dispute`.
+pub fn calculate_dispute_settlement_allocations(
+    env: &Env,
+    escrow: &Escrow,
+    resolution: &ResolutionType,
+    arbitration_fee: i128,
+    resolver_fee: i128,
+    treasury_is_configured: bool,
+) -> Result<DisputeSettlementAllocation, ContractError> {
+    if escrow.amount < 0 || arbitration_fee < 0 || resolver_fee < 0 {
+        return Err(ContractError::InvalidAmount);
+    }
+
+    let fee_basis = escrow
+        .amount
+        .checked_add(arbitration_fee)
+        .ok_or(ContractError::AmountCalculationOverflow)?
+        .checked_add(resolver_fee)
+        .ok_or(ContractError::AmountCalculationOverflow)?;
+
+    let is_refund = matches!(resolution, ResolutionType::Refund);
+    let protocol_fee = if is_refund {
+        0
+    } else {
+        calculate_fee(fee_basis, escrow.fee_bps)?
+    };
+    let platform_fee = if !is_refund && treasury_is_configured && escrow.platform_fee_bps > 0 {
+        calculate_fee(fee_basis, escrow.platform_fee_bps)?
+    } else {
+        0
+    };
+    let total_fees = protocol_fee
+        .checked_add(platform_fee)
+        .ok_or(ContractError::AmountCalculationOverflow)?;
+
+    if total_fees > escrow.amount {
+        return Err(ContractError::InsufficientBalance);
+    }
+
+    let mut payee_allocations = Vec::new(env);
+    let buyer_amount = match resolution {
+        ResolutionType::Refund => escrow.amount,
+        ResolutionType::Release => {
+            let payout_amount = escrow
+                .amount
+                .checked_sub(total_fees)
+                .ok_or(ContractError::InsufficientBalance)?;
+            payee_allocations =
+                calculate_multi_payee_allocations(env, &escrow.payees, payout_amount)?;
+            0
+        }
+        ResolutionType::Split(split_bps) => {
+            let (payee_gross, _) = split_net(escrow.amount, *split_bps)?;
+            let payee_net = payee_gross.saturating_sub(total_fees).max(0);
+            let buyer_net = escrow
+                .amount
+                .checked_sub(payee_net)
+                .ok_or(ContractError::AmountCalculationOverflow)?
+                .checked_sub(total_fees)
+                .ok_or(ContractError::AmountCalculationOverflow)?;
+            payee_allocations = calculate_multi_payee_allocations(env, &escrow.payees, payee_net)?;
+            buyer_net
+        }
+    };
+
+    Ok(DisputeSettlementAllocation {
+        protocol_fee,
+        platform_fee,
+        arbitration_fee,
+        resolver_fee,
+        payee_allocations,
+        buyer_amount,
+    })
+}
+
 /// Computes the transfer allocations for a resolved dispute.
 ///
 /// # Fee Basis Alignment (#1250)
@@ -348,106 +438,53 @@ pub fn calculate_dispute_allocations(
     resolver_fee: i128,
     fee_collector: &Address,
 ) -> Result<Vec<TransferInstruction>, ContractError> {
-    if escrow.amount < 0 {
-        return Err(ContractError::InvalidAmount);
-    }
+    let allocation = calculate_dispute_settlement_allocations(
+        env,
+        escrow,
+        resolution,
+        arbitration_fee,
+        resolver_fee,
+        escrow.platform_fee_bps > 0,
+    )?;
+    let mut transfers = allocation.payee_allocations;
 
-    // Reconstruct the full funded principal — matches finalize_dispute's fee_basis.
-    let fee_basis = escrow
-        .amount
-        .checked_add(arbitration_fee)
-        .ok_or(ContractError::AmountCalculationOverflow)?
-        .checked_add(resolver_fee)
-        .ok_or(ContractError::AmountCalculationOverflow)?;
-
-    let (protocol_fee, _) = calculate_protocol_fee(fee_basis, escrow.fee_bps)?;
-
-    let net_amount = escrow
-        .amount
-        .checked_sub(protocol_fee)
-        .ok_or(ContractError::AmountCalculationOverflow)?;
-    if protocol_fee > escrow.amount {
-        return Err(ContractError::InsufficientBalance);
-    }
-
-    let net_amount = escrow
-        .amount
-        .checked_sub(protocol_fee)
-        .ok_or(ContractError::InsufficientBalance)?;
-
-    if net_amount < 0 {
-        return Err(ContractError::InsufficientBalance);
-    }
-
-    let recipient = match resolution {
-        ResolutionType::Release => escrow
-            .payees
-            .get(0)
-            .ok_or(ContractError::PayeeIndexOutOfBounds)?
-            .address
-            .clone(),
-        ResolutionType::Refund => escrow
+    if matches!(resolution, ResolutionType::Refund)
+        || matches!(resolution, ResolutionType::Split(_))
+    {
+        let buyer = escrow
             .buyer
             .clone()
-            .ok_or(ContractError::EscrowHasNoBuyer)?,
-    };
-    let payee = escrow
-        .payees
-        .get(0)
-        .ok_or(ContractError::PayeeIndexOutOfBounds)?
-        .address
-        .clone();
-
-    let mut transfers = Vec::new(env);
-    match resolution {
-        ResolutionType::Release => transfers.push_back(TransferInstruction {
-            recipient: payee,
-            amount: net_amount,
-        }),
-        ResolutionType::Refund => transfers.push_back(TransferInstruction {
-            recipient: escrow
-                .buyer
-                .clone()
-                .ok_or(ContractError::EscrowHasNoBuyer)?,
-            amount: net_amount,
-        }),
-        ResolutionType::Split(split_bps) => {
-            // Seller-side fee precedence (issue #1416): the gross principal is
-            // split fee-free, then the protocol fee is deducted from the
-            // payee share first; the buyer absorbs only the shortfall the
-            // payee share cannot cover. `payee_net + buyer_net + protocol_fee
-            // == escrow.amount` always holds.
-            let (payee_gross, _) = split_net(escrow.amount, *split_bps)?;
-            let payee_net = payee_gross.saturating_sub(protocol_fee).max(0);
-            let buyer_net = escrow
-                .amount
-                .checked_sub(payee_net)
-                .ok_or(ContractError::AmountCalculationOverflow)?
-                .checked_sub(protocol_fee)
-                .ok_or(ContractError::AmountCalculationOverflow)?;
-            let buyer = escrow
-                .buyer
-                .clone()
-                .ok_or(ContractError::EscrowHasNoBuyer)?;
-            if payee_net > 0 {
-                transfers.push_back(TransferInstruction {
-                    recipient: payee,
-                    amount: payee_net,
-                });
-            }
-            if buyer_net > 0 {
-                transfers.push_back(TransferInstruction {
-                    recipient: buyer,
-                    amount: buyer_net,
-                });
-            }
+            .ok_or(ContractError::EscrowHasNoBuyer)?;
+        if allocation.buyer_amount > 0 {
+            transfers.push_back(TransferInstruction {
+                recipient: buyer,
+                amount: allocation.buyer_amount,
+            });
         }
     }
 
-    if protocol_fee > 0 {
+    if allocation.protocol_fee > 0 {
         transfers.push_back(TransferInstruction {
             recipient: fee_collector.clone(),
-            amount: protocol_fee,
+            amount: allocation.protocol_fee,
+        });
+    }
+    if allocation.platform_fee > 0 {
+        transfers.push_back(TransferInstruction {
+            recipient: fee_collector.clone(),
+            amount: allocation.platform_fee,
+        });
+    }
+    if allocation.arbitration_fee > 0 {
+        transfers.push_back(TransferInstruction {
+            recipient: fee_collector.clone(),
+            amount: allocation.arbitration_fee,
+        });
+    }
+    if allocation.resolver_fee > 0 {
+        transfers.push_back(TransferInstruction {
+            recipient: fee_collector.clone(),
+            amount: allocation.resolver_fee,
         });
     }
 
@@ -547,5 +584,105 @@ mod tests {
             &fee_collector,
         );
         assert_eq!(res, Err(ContractError::InsufficientBalance));
+    }
+
+    fn dispute_test_escrow(env: &Env, amount: i128, fee_bps: u32, platform_fee_bps: u32) -> Escrow {
+        let mut payees = Vec::new(env);
+        payees.push_back(crate::types::Payee {
+            address: Address::generate(env),
+            bps: 6_000,
+        });
+        payees.push_back(crate::types::Payee {
+            address: Address::generate(env),
+            bps: 4_000,
+        });
+        Escrow {
+            payees: crate::types::BoundedPayees { inner: payees },
+            buyer: Some(Address::generate(env)),
+            resolvers: crate::types::ResolverSet::Single(Address::generate(env)),
+            token: Address::generate(env),
+            amount,
+            fee_bps,
+            resolver_fee_bps: 0,
+            platform_fee_bps,
+            arbitration_fee_bps: 0,
+            shipping_window: 100,
+            packed_timestamps: 0,
+            shipped_at: 0,
+            delivered_at: None,
+            tracking_id: None,
+            state: crate::types::EscrowState::PendingFinalization,
+            notes: soroban_sdk::String::from_str(env, ""),
+            expires_at: None,
+            grace_period: 0,
+        }
+    }
+
+    #[test]
+    fn dispute_allocations_decompose_release_and_split_multi_payees() {
+        let env = Env::default();
+        let escrow = dispute_test_escrow(&env, 1_000_000, 100, 100);
+        let release = calculate_dispute_settlement_allocations(
+            &env,
+            &escrow,
+            &ResolutionType::Release,
+            50_000,
+            10_000,
+            true,
+        )
+        .unwrap();
+
+        let protocol = calculate_fee(1_060_000, 100).unwrap();
+        let platform = calculate_fee(1_060_000, 100).unwrap();
+        let net = 1_000_000 - protocol - platform;
+        assert_eq!(release.protocol_fee, protocol);
+        assert_eq!(release.platform_fee, platform);
+        assert_eq!(release.payee_allocations.len(), 2);
+        assert_eq!(
+            release
+                .payee_allocations
+                .iter()
+                .map(|transfer| transfer.amount)
+                .fold(0_i128, |sum, amount| sum + amount),
+            net
+        );
+
+        let split = calculate_dispute_settlement_allocations(
+            &env,
+            &escrow,
+            &ResolutionType::Split(3_000),
+            50_000,
+            10_000,
+            true,
+        )
+        .unwrap();
+        let payee_total = split
+            .payee_allocations
+            .iter()
+            .map(|transfer| transfer.amount)
+            .fold(0_i128, |sum, amount| sum + amount);
+        let total_fees = split.protocol_fee + split.platform_fee;
+        let expected_payee = 300_000_i128.saturating_sub(total_fees).max(0);
+        assert_eq!(payee_total, expected_payee);
+        assert!(split.buyer_amount >= 0);
+    }
+
+    #[test]
+    fn dispute_refund_has_zero_settlement_fees() {
+        let env = Env::default();
+        let escrow = dispute_test_escrow(&env, 1_000_000, 300, 200);
+        let allocation = calculate_dispute_settlement_allocations(
+            &env,
+            &escrow,
+            &ResolutionType::Refund,
+            50_000,
+            10_000,
+            true,
+        )
+        .unwrap();
+        assert_eq!(allocation.protocol_fee, 0);
+        assert_eq!(allocation.platform_fee, 0);
+        assert_eq!(allocation.buyer_amount, 1_000_000);
+        assert!(allocation.payee_allocations.is_empty());
     }
 }

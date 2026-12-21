@@ -1377,67 +1377,6 @@ pub(crate) fn payout_basket_tokens_split(
     Ok(())
 }
 
-/// Distributes every non-primary basket token across `payees` in proportion to
-/// their basis points.
-///
-/// This is the multi-payee counterpart to [`payout_basket_tokens`]: instead of
-/// sending 100% of each secondary token to one address, it reuses
-/// [`distribute_to_payees`] so every payee receives its configured share and
-/// any rounding dust is awarded to the primary payee. Used by the release
-/// paths (`confirm_delivery`, `auto_release`, `co_signed_release`, and a
-/// `Release` dispute resolution); refund paths keep the single-recipient
-/// behaviour.
-// shortcut: no release path calls this yet (they still use
-// payout_basket_tokens); add the call sites when multi-payee basket payouts
-// land. Kept rather than deleted because upstream added it for that migration.
-#[allow(dead_code)]
-pub(crate) fn distribute_basket_tokens(
-    env: &Env,
-    escrow_id: u64,
-    payees: &BoundedPayees,
-    fee_bps: u32,
-) -> Result<(), ContractError> {
-    let escrow = load_escrow(env, escrow_id)?;
-    let primary_token = &escrow.token;
-    let basket_tokens = load_basket_tokens(env, escrow_id);
-
-    let config = crate::storage::read_global_config(env);
-
-    for i in 0..basket_tokens.len() {
-        let entry = basket_tokens
-            .get(i)
-            .ok_or(ContractError::BasketIndexOutOfBounds)?;
-        if !is_transferable_basket_entry(&entry, primary_token) {
-            continue;
-        }
-        let protocol_fee = crate::helpers::payout::calculate_fee(entry.amount, fee_bps)?;
-        let platform_fee = match config.treasury.as_ref() {
-            Some(_) => {
-                crate::helpers::payout::calculate_fee(entry.amount, escrow.platform_fee_bps)?
-            }
-            None => 0,
-        };
-        let net_amount = entry
-            .amount
-            .checked_sub(protocol_fee)
-            .ok_or(ContractError::AmountCalculationOverflow)?
-            .checked_sub(platform_fee)
-            .ok_or(ContractError::AmountCalculationOverflow)?;
-        distribute_to_payees(env, &entry.token, payees, net_amount, Some(escrow_id))?;
-        crate::storage::add_accumulated_fee(env, &entry.token, protocol_fee)?;
-        if let Some(treasury_addr) = config.treasury.as_ref() {
-            crate::helpers::payout::payout_platform_fee(
-                env,
-                escrow_id,
-                &entry.token,
-                treasury_addr,
-                platform_fee,
-            );
-        }
-    }
-    Ok(())
-}
-
 /// Distributes all secondary basket tokens across the escrow's payees.
 pub(crate) fn distribute_basket_tokens(
     env: &Env,
@@ -1451,7 +1390,7 @@ pub(crate) fn distribute_basket_tokens(
             .get(i)
             .ok_or(ContractError::BasketIndexOutOfBounds)?;
         if is_transferable_basket_entry(&entry, &escrow.token) {
-            distribute_to_payees(env, &entry.token, payees, entry.amount)?;
+            distribute_to_payees(env, &entry.token, payees, entry.amount, None)?;
         }
     }
     Ok(())
@@ -1488,7 +1427,7 @@ pub(crate) fn distribute_split_basket_tokens(
             .amount
             .checked_sub(seller_amount)
             .ok_or(ContractError::ArithmeticError)?;
-        distribute_to_payees(env, &entry.token, payees, seller_amount)?;
+        distribute_to_payees(env, &entry.token, payees, seller_amount, None)?;
         if buyer_amount > 0 {
             payout(env, &entry.token, buyer, buyer_amount);
         }
