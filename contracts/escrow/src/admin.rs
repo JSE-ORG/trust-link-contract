@@ -676,6 +676,7 @@ impl Escrow {
     /// Reverts with `InvalidAddress` if `new_collector` is the zero address or
     /// the current admin, or `SameAddress` if it already is the active
     /// collector. Emits `emit_fee_collector_pending`.
+    #[cfg(any(test, feature = "testutils"))]
     pub fn set_fee_collector(env: Env, new_collector: Address) -> Result<(), ContractError> {
         let admin = require_admin(&env)?;
         admin.require_auth();
@@ -727,6 +728,7 @@ impl Escrow {
     /// as `PendingTreasury`. The active treasury stays unchanged until the
     /// proposed address calls `accept_treasury`, preventing accidental loss from
     /// typos or mistaken admin input.
+    #[cfg(any(test, feature = "testutils"))]
     pub fn set_treasury(env: Env, new_treasury: Address) -> Result<(), ContractError> {
         let admin = require_admin(&env)?;
         admin.require_auth();
@@ -769,6 +771,7 @@ impl Escrow {
     /// `ArbitrationFeeExceedsMax` if `fee_bps` exceeds `MAX_ARBITRATION_FEE_BPS`, or
     /// with the combined-fee cap if `protocol_fee_bps + fee_bps` would
     /// exceed `MAX_COMBINED_FEE_BPS`. Emits `arbitration_fee_updated`.
+    #[cfg(any(test, feature = "testutils"))]
     pub fn set_arbitration_fee(
         env: Env,
         caller: Address,
@@ -987,6 +990,7 @@ impl Escrow {
     /// While enabled, `create_escrow` and related entry points reject any
     /// `token` not present in `get_allowed_tokens`. Emits
     /// `allowlist_toggled`.
+    #[cfg(any(test, feature = "testutils"))]
     pub fn set_token_allowlist_enabled(
         env: Env,
         caller: Address,
@@ -1048,6 +1052,7 @@ impl Escrow {
     /// Adds `token` to the allowlist. Only callable by admin. A no-op
     /// (returns `Ok`) if the token is already present. Emits
     /// `token_allowlist_updated` with `allowed = true`.
+    #[cfg(any(test, feature = "testutils"))]
     pub fn add_allowed_token(
         env: Env,
         caller: Address,
@@ -1081,6 +1086,7 @@ impl Escrow {
     /// Removes `token` from the allowlist. Only callable by admin. Reverts
     /// with `TokenNotAllowed` if the token is not currently allowlisted.
     /// Emits `token_allowlist_updated` with `allowed = false`.
+    #[cfg(any(test, feature = "testutils"))]
     pub fn remove_allowed_token(
         env: Env,
         caller: Address,
@@ -2164,6 +2170,7 @@ impl Escrow {
     /// mandatory governance delay.
     ///
     /// Only callable by admin.
+    #[cfg(any(test, feature = "testutils"))]
     pub fn set_timelocked_unpause_only(
         env: Env,
         caller: Address,
@@ -2468,6 +2475,7 @@ impl Escrow {
     /// treasury is configured, settlement paths compute a zero platform fee
     /// and skip the treasury transfer entirely, so payouts never fail; the
     /// configured `fee` simply takes effect once a treasury is installed.
+    #[cfg(any(test, feature = "testutils"))]
     pub fn set_platform_fee(env: Env, caller: Address, fee: u32) -> Result<(), ContractError> {
         ensure_admin_action_not_paused(&env, "set_platform_fee")?;
         let admin = require_admin(&env)?;
