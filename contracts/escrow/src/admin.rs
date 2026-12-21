@@ -935,6 +935,7 @@ impl Escrow {
         let amount = escrow.amount;
         payout(&env, &escrow.token, &assigned_buyer, amount);
         payout_basket_tokens(&env, escrow_id, &assigned_buyer, None)?;
+        clear_basket_token_amounts(&env, escrow_id)?;
 
         emit_recovery_withdraw(&env, escrow_id, transition_index, assigned_buyer, amount);
         Ok(())
@@ -1933,6 +1934,7 @@ impl Escrow {
         // ── INTERACTIONS (external token transfers) ──
         payout(&env, &escrow.token, &buyer, escrow.amount);
         payout_basket_tokens(&env, escrow_id, &buyer, None)?;
+        clear_basket_token_amounts(&env, escrow_id)?;
 
         crate::events::emit_emergency_drain(
             &env,

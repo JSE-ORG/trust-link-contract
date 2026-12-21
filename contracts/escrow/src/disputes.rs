@@ -672,7 +672,13 @@ impl Escrow {
         }
         match resolution {
             ResolutionType::Release => {
-                distribute_to_payees(&env, &escrow.token, &escrow.payees, payout_amount)?;
+                distribute_to_payees(
+                    &env,
+                    &escrow.token,
+                    &escrow.payees,
+                    payout_amount,
+                    Some(escrow_id),
+                )?;
                 distribute_basket_tokens(&env, escrow_id, &escrow.payees)?;
             }
             ResolutionType::Refund => {
@@ -695,7 +701,13 @@ impl Escrow {
                 let buyer_amount = payout_amount
                     .checked_sub(seller_amount)
                     .ok_or(ContractError::ArithmeticError)?;
-                distribute_to_payees(&env, &escrow.token, &escrow.payees, seller_amount)?;
+                distribute_to_payees(
+                    &env,
+                    &escrow.token,
+                    &escrow.payees,
+                    seller_amount,
+                    Some(escrow_id),
+                )?;
                 if buyer_amount > 0 {
                     payout(&env, &escrow.token, &buyer, buyer_amount);
                 }

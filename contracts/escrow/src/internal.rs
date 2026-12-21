@@ -935,13 +935,21 @@ pub(crate) fn load_dispute(env: &Env, id: u64) -> Result<DisputeData, ContractEr
 /// Writes go to the V2 key so that existing deployments keep reading their
 /// legacy `BasketTokens(u64)` vectors unchanged until [`load_basket_tokens`]
 /// migrates them on first access.
-pub(crate) fn save_basket_tokens(env: &Env, escrow_id: u64, tokens: &BoundedBasket) {
+pub(crate) fn save_basket_tokens(
+    env: &Env,
+    escrow_id: u64,
+    tokens: &BoundedBasket,
+) -> Result<(), ContractError> {
+    if tokens.len() > crate::MAX_BASKET_SIZE {
+        return Err(ContractError::BasketIndexOutOfBounds);
+    }
     let key = DataKey::BasketTokensV2(escrow_id);
     let ext = get_ttl_extension(env);
     env.storage().persistent().set(&key, tokens);
     env.storage()
         .persistent()
         .extend_ttl(&key, ext / TTL_THRESHOLD_DIVISOR, ext);
+    Ok(())
 }
 
 /// Loads a basket, transparently migrating the legacy unbounded-vector layout.
@@ -949,37 +957,57 @@ pub(crate) fn save_basket_tokens(env: &Env, escrow_id: u64, tokens: &BoundedBask
 /// The V2 key takes precedence. When only the legacy key exists, its value is
 /// decoded as `Vec<TokenEntry>`, wrapped in a [`BoundedBasket`], written under
 /// V2 and the stale key removed. This keeps deployed state readable without an
-/// explicit migration transaction.
-pub(crate) fn load_basket_tokens(env: &Env, escrow_id: u64) -> BoundedBasket {
+/// explicit migration transaction. Storage exceeding the physical basket cap
+/// returns `BasketIndexOutOfBounds` without truncating entries or panicking.
+pub(crate) fn load_basket_tokens(
+    env: &Env,
+    escrow_id: u64,
+) -> Result<BoundedBasket, ContractError> {
     let key = DataKey::BasketTokensV2(escrow_id);
     let ext = get_ttl_extension(env);
     if let Some(basket) = env.storage().persistent().get(&key) {
+        let basket = BoundedBasket::try_new(basket.inner)
+            .map_err(|_| ContractError::BasketIndexOutOfBounds)?;
         env.storage()
             .persistent()
             .extend_ttl(&key, ext / TTL_THRESHOLD_DIVISOR, ext);
-        return basket;
+        return Ok(basket);
     }
 
     let legacy_key = DataKey::BasketTokens(escrow_id);
     if !env.storage().persistent().has(&legacy_key) {
         // No basket data at all (single-token escrow): do not write a V2
         // entry — that would add a storage write to every funding.
-        return BoundedBasket::new(soroban_sdk::Vec::new(env));
+        return Ok(BoundedBasket::new(soroban_sdk::Vec::new(env)));
     }
     let legacy: soroban_sdk::Vec<TokenEntry> = env
         .storage()
         .persistent()
         .get(&legacy_key)
-        .unwrap_or_else(|| soroban_sdk::Vec::new(env));
-    // `new` asserts capacity: a legacy basket larger than the hard ceiling
-    // cannot exist, and silently dropping entries would lose funds.
-    let basket = BoundedBasket::new(legacy);
+        .ok_or(ContractError::BasketIndexOutOfBounds)?;
+    let basket =
+        BoundedBasket::try_new(legacy).map_err(|_| ContractError::BasketIndexOutOfBounds)?;
     env.storage().persistent().set(&key, &basket);
     env.storage()
         .persistent()
         .extend_ttl(&key, ext / TTL_THRESHOLD_DIVISOR, ext);
     env.storage().persistent().remove(&legacy_key);
-    basket
+    Ok(basket)
+}
+
+/// Clears stored basket amounts after an administrative full refund while
+/// retaining token addresses for post-settlement accounting queries.
+pub(crate) fn clear_basket_token_amounts(env: &Env, escrow_id: u64) -> Result<(), ContractError> {
+    let mut basket = load_basket_tokens(env, escrow_id)?;
+    if basket.is_empty() {
+        return Ok(());
+    }
+    for i in 0..basket.len() {
+        let mut entry = basket.get(i).ok_or(ContractError::BasketIndexOutOfBounds)?;
+        entry.amount = 0;
+        basket.inner.set(i, entry);
+    }
+    save_basket_tokens(env, escrow_id, &basket)
 }
 
 /// Drops any pending admin delivery proposal (`propose_record_delivery`).
@@ -1108,7 +1136,7 @@ pub(crate) fn distribute_to_payees(
     payees: &BoundedPayees,
     amount: i128,
     escrow_id: Option<u64>,
-) -> Result<(), ContractError> {
+) -> Result<soroban_sdk::Vec<i128>, ContractError> {
     if amount < 0 {
         return Err(ContractError::InvalidAmount);
     }
@@ -1153,6 +1181,10 @@ pub(crate) fn distribute_to_payees(
     // - Keep `checked_*` arithmetic: A * b_i can overflow i128 for extreme
     //   amounts, and that must surface as `ArithmeticError`, not wrap.
     let mut remaining = amount;
+    let mut shares = soroban_sdk::Vec::new(env);
+    for _ in 0..payees.inner.len() {
+        shares.push_back(0_i128);
+    }
 
     // Pay payees 1..N their floored share (p_i above), tracking what's left.
     for i in 1..payees.inner.len() {
@@ -1161,6 +1193,7 @@ pub(crate) fn distribute_to_payees(
             .get(i)
             .ok_or(ContractError::PayeeIndexOutOfBounds)?;
         let payee_amount = crate::helpers::payout::floored_payee_share(amount, payee.bps)?;
+        shares.set(i, payee_amount);
 
         if payee_amount == 0 {
             if let Some(escrow_id) = escrow_id {
@@ -1175,8 +1208,6 @@ pub(crate) fn distribute_to_payees(
             continue;
         }
 
-        crate::helpers::payout::payout(env, token_addr, &payee.address, payee_amount);
-
         // By point 2 above this never underflows below zero; checked_sub is a
         // belt-and-braces guard against a violated bps-sum invariant.
         remaining = remaining
@@ -1187,15 +1218,23 @@ pub(crate) fn distribute_to_payees(
     // p_0 = A - sum(p_i, i>=1): the primary payee's exact share plus all the
     // truncation dust (< N-1 stroops). This line is what makes the payout sum
     // to exactly `amount`.
-    let first_payee = payees
+    let _first_payee = payees
         .inner
         .get(0)
         .ok_or(ContractError::PayeeIndexOutOfBounds)?;
-    if remaining > 0 {
-        crate::helpers::payout::payout(env, token_addr, &first_payee.address, remaining);
+    shares.set(0, remaining);
+    for i in 0..shares.len() {
+        let share = shares.get(i).ok_or(ContractError::PayeeIndexOutOfBounds)?;
+        if share > 0 {
+            let recipient = payees
+                .inner
+                .get(i)
+                .ok_or(ContractError::PayeeIndexOutOfBounds)?;
+            crate::helpers::payout::payout(env, token_addr, &recipient.address, share);
+        }
     }
 
-    Ok(())
+    Ok(shares)
 }
 
 /// Restores provisional dispute fees back onto the escrow principal.
@@ -1264,7 +1303,7 @@ pub(crate) fn payout_basket_tokens(
 ) -> Result<(), ContractError> {
     let escrow = load_escrow(env, escrow_id)?;
     let primary_token = &escrow.token;
-    let basket_tokens = load_basket_tokens(env, escrow_id);
+    let basket_tokens = load_basket_tokens(env, escrow_id)?;
 
     // Resolve the fee destinations once, only on fee-charging paths. `None`
     // means every entry is paid gross (refund path).
@@ -1340,7 +1379,7 @@ pub(crate) fn payout_basket_tokens_split(
 ) -> Result<(), ContractError> {
     let escrow = load_escrow(env, escrow_id)?;
     let primary_token = &escrow.token;
-    let basket_tokens = load_basket_tokens(env, escrow_id);
+    let basket_tokens = load_basket_tokens(env, escrow_id)?;
 
     let config = crate::storage::read_global_config(env);
     let fee_collector = crate::storage::require_fee_collector(env)?;
@@ -1399,7 +1438,7 @@ pub(crate) fn distribute_basket_tokens(
 ) -> Result<(), ContractError> {
     let escrow = load_escrow(env, escrow_id)?;
     let primary_token = &escrow.token;
-    let basket_tokens = load_basket_tokens(env, escrow_id);
+    let basket_tokens = load_basket_tokens(env, escrow_id)?;
 
     let config = crate::storage::read_global_config(env);
 
@@ -1423,7 +1462,29 @@ pub(crate) fn distribute_basket_tokens(
             .ok_or(ContractError::AmountCalculationOverflow)?
             .checked_sub(platform_fee)
             .ok_or(ContractError::AmountCalculationOverflow)?;
-        distribute_to_payees(env, &entry.token, payees, net_amount, Some(escrow_id))?;
+        let shares = distribute_to_payees(env, &entry.token, payees, net_amount, Some(escrow_id))?;
+        let total_fee = protocol_fee
+            .checked_add(platform_fee)
+            .ok_or(ContractError::AmountCalculationOverflow)?;
+        let mut fee_emitted = false;
+        for i in 0..shares.len() {
+            let amount = shares.get(i).ok_or(ContractError::PayeeIndexOutOfBounds)?;
+            let payee = payees
+                .inner
+                .get(i)
+                .ok_or(ContractError::PayeeIndexOutOfBounds)?;
+            if amount > 0 || !fee_emitted {
+                crate::events::emit_basket_token_payout(
+                    env,
+                    escrow_id,
+                    entry.token.clone(),
+                    payee.address.clone(),
+                    amount,
+                    if fee_emitted { 0 } else { total_fee },
+                );
+                fee_emitted = true;
+            }
+        }
         crate::storage::add_accumulated_fee(env, &entry.token, protocol_fee)?;
         if let Some(treasury_addr) = config.treasury.as_ref() {
             crate::helpers::payout::payout_platform_fee(
@@ -1445,13 +1506,39 @@ pub(crate) fn distribute_basket_tokens(
     payees: &BoundedPayees,
 ) -> Result<(), ContractError> {
     let escrow = load_escrow(env, escrow_id)?;
-    let basket_tokens = load_basket_tokens(env, escrow_id);
+    let basket_tokens = load_basket_tokens(env, escrow_id)?;
     for i in 0..basket_tokens.len() {
         let entry = basket_tokens
             .get(i)
             .ok_or(ContractError::BasketIndexOutOfBounds)?;
         if is_transferable_basket_entry(&entry, &escrow.token) {
-            distribute_to_payees(env, &entry.token, payees, entry.amount)?;
+            let shares =
+                distribute_to_payees(env, &entry.token, payees, entry.amount, Some(escrow_id))?;
+            for i in 0..shares.len() {
+                let amount = shares.get(i).ok_or(ContractError::PayeeIndexOutOfBounds)?;
+                if amount == 0 {
+                    continue;
+                }
+                let payee = payees
+                    .inner
+                    .get(i)
+                    .ok_or(ContractError::PayeeIndexOutOfBounds)?;
+                crate::events::emit_basket_token_payout(
+                    env,
+                    escrow_id,
+                    entry.token.clone(),
+                    payee.address.clone(),
+                    amount,
+                    0,
+                );
+                crate::events::emit_basket_token_settled(
+                    env,
+                    escrow_id,
+                    entry.token.clone(),
+                    payee.address,
+                    amount,
+                );
+            }
         }
     }
     Ok(())
@@ -1470,7 +1557,7 @@ pub(crate) fn distribute_split_basket_tokens(
         return Err(ContractError::InvalidAmount);
     }
     let escrow = load_escrow(env, escrow_id)?;
-    let basket_tokens = load_basket_tokens(env, escrow_id);
+    let basket_tokens = load_basket_tokens(env, escrow_id)?;
     for i in 0..basket_tokens.len() {
         let entry = basket_tokens
             .get(i)
@@ -1488,7 +1575,7 @@ pub(crate) fn distribute_split_basket_tokens(
             .amount
             .checked_sub(seller_amount)
             .ok_or(ContractError::ArithmeticError)?;
-        distribute_to_payees(env, &entry.token, payees, seller_amount)?;
+        distribute_to_payees(env, &entry.token, payees, seller_amount, Some(escrow_id))?;
         if buyer_amount > 0 {
             payout(env, &entry.token, buyer, buyer_amount);
         }
