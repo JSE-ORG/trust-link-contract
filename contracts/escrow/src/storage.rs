@@ -309,8 +309,28 @@ pub fn append_message(
 }
 
 // ── Dispute evidence log ────────────────────────────────────────────────────
+//
+// Evidence is namespaced per appeal round (issue #1417): round 0 lives under
+// the legacy `DataKey::EvidenceLog(escrow_id)` key so entries written before
+// the upgrade remain readable, and each later round `r >= 1` lives under
+// `DataKey::EvidenceLogRound(escrow_id, r)`. `MAX_EVIDENCE_ENTRIES` therefore
+// applies *per round*, so appealing a dispute always reopens the full evidence
+// budget for the new round while the total stays bounded by
+// `(appeal_count + 1) * MAX_EVIDENCE_ENTRIES`.
 
-/// Reads the evidence log for `escrow_id` (empty if nothing was submitted).
+/// Storage key holding the evidence log for `round`. Round 0 uses the
+/// pre-existing `EvidenceLog` key; rounds `>= 1` use `EvidenceLogRound`.
+fn evidence_key(escrow_id: u64, round: u32) -> DataKey {
+    if round == 0 {
+        DataKey::EvidenceLog(escrow_id)
+    } else {
+        DataKey::EvidenceLogRound(escrow_id, round)
+    }
+}
+
+/// Reads the evidence log for `escrow_id` round 0 (empty if nothing was
+/// submitted). Use [`read_evidence_round`] / the dispute queries for the
+/// multi-round view.
 pub fn read_evidence_log(env: &Env, escrow_id: u64) -> Vec<EvidenceEntry> {
     env.storage()
         .persistent()
@@ -318,24 +338,67 @@ pub fn read_evidence_log(env: &Env, escrow_id: u64) -> Vec<EvidenceEntry> {
         .unwrap_or(Vec::new(env))
 }
 
-/// Appends `entry` to the evidence log for `escrow_id`, rejecting with
-/// `EvidenceLimitReached` once `cap` entries already exist. Returns the new
-/// number of entries.
-pub fn append_evidence(
+/// Reads the evidence entries submitted during appeal `round` of the dispute
+/// on `escrow_id` (empty when the round has no entries or does not exist).
+pub fn read_evidence_round(env: &Env, escrow_id: u64, round: u32) -> Vec<EvidenceEntry> {
+    env.storage()
+        .persistent()
+        .get(&evidence_key(escrow_id, round))
+        .unwrap_or(Vec::new(env))
+}
+
+/// Appends `entry` to the evidence log of appeal `round` for `escrow_id`,
+/// rejecting with `EvidenceLimitReached` once that round already holds `cap`
+/// entries. Returns the new number of entries *in that round*.
+///
+/// `DataKey::EvidenceCount(escrow_id)` is maintained as the *total* entry
+/// count across all rounds: it is only missing for logs written before the
+/// count key existed, in which case no round `>= 1` log can exist either (every
+/// namespaced append writes the count), so the round-0 length is the correct
+/// total.
+pub fn append_evidence_round(
     env: &Env,
     escrow_id: u64,
+    round: u32,
     entry: &EvidenceEntry,
     cap: u32,
 ) -> Result<u32, ContractError> {
-    let key = DataKey::EvidenceLog(escrow_id);
-    let mut log = read_evidence_log(env, escrow_id);
+    let key = evidence_key(escrow_id, round);
+    let mut log = read_evidence_round(env, escrow_id, round);
     if log.len() >= cap {
         return Err(ContractError::EvidenceLimitReached);
     }
+
+    // Read the running total BEFORE writing the log: for round 0 the fallback
+    // is the round-0 vector length, which must still reflect the pre-append
+    // state or every append would count itself twice.
+    let count_key = DataKey::EvidenceCount(escrow_id);
+    let prior_total: u32 = env
+        .storage()
+        .persistent()
+        .get(&count_key)
+        .unwrap_or_else(|| read_evidence_log(env, escrow_id).len());
+
     log.push_back(entry.clone());
     env.storage().persistent().set(&key, &log);
     extend_ttl_for_key(env, &key);
-    Ok(log.len())
+    let round_count = log.len();
+
+    env.storage()
+        .persistent()
+        .set(&count_key, &(prior_total + 1));
+    extend_ttl_for_key(env, &count_key);
+    Ok(round_count)
+}
+
+/// Returns the total number of evidence entries across all appeal rounds.
+/// Older logs without the count key derive their count from the round-0 log
+/// (the only round that could exist before namespaced rounds were introduced).
+pub fn read_evidence_count(env: &Env, escrow_id: u64) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::EvidenceCount(escrow_id))
+        .unwrap_or_else(|| read_evidence_log(env, escrow_id).len())
 }
 
 /// One-time relocation of `escrow_id`'s messages from the pre-paging vector

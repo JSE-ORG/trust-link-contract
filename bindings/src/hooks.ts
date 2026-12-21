@@ -5,6 +5,16 @@
  * `ContractTransport` abstractions — they have zero wallet-library opinion.
  * Plug in any transport (Soroban React, Freighter direct, etc.).
  *
+ * ## Transport sync (#1502)
+ * Every hook creates/destroys its `EscrowClient` via `useMemo`, so a new
+ * transport prop (account switch, network switch, disconnect) is reflected
+ * immediately on the next render without a full page reload.
+ *
+ * ## Race-cancellation (#1502)
+ * Every query hook tracks a monotonically incrementing `requestSeqRef`. Each
+ * fetch captures the current sequence number and silently discards its result
+ * if a newer fetch has already started, preventing out-of-order writes to state.
+ *
  * @module hooks
  */
 
@@ -13,8 +23,13 @@
 // themselves. The hooks are written as plain functions that mirror the React
 // hooks API; TypeScript will resolve the types from the consumer's node_modules.
 
-import { useCallback, useEffect, useReducer, useRef } from "react";
-import type { EscrowData, DisputeData, TokenEntry } from "./types.js";
+import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
+import type {
+  DisputeData,
+  EscrowData,
+  ResolutionType,
+  TokenEntry,
+} from "./types.js";
 import type { ContractTransport } from "./client.js";
 import { EscrowClient } from "./client.js";
 import { parseContractError } from "./errors.js";
@@ -59,7 +74,10 @@ function normalizeError(err: unknown): Error {
 // ---------------------------------------------------------------------------
 
 /**
- * Fetch a single escrow by ID. Re-fetches whenever `escrowId` changes.
+ * Fetch a single escrow by ID. Re-fetches whenever `escrowId` or `transport`
+ * changes. Transport changes (account/network switch) always trigger a fresh
+ * fetch against the new transport — stale data from the old transport is never
+ * displayed.
  *
  * @example
  * ```tsx
@@ -74,23 +92,29 @@ export function useEscrow(
   escrowId: bigint | null,
 ): AsyncState<EscrowData> & { refetch: () => void } {
   const [state, dispatch] = useReducer(asyncReducer<EscrowData>, undefined, initial);
-  const clientRef = useRef<EscrowClient | null>(null);
 
-  // Keep client in sync with transport without creating a new one each render
-  if (transport && clientRef.current === null) {
-    clientRef.current = new EscrowClient(transport);
-  }
+  // Re-create client whenever transport changes (account/network switch).
+  const client = useMemo(
+    () => (transport ? new EscrowClient(transport) : null),
+    [transport],
+  );
+
+  // Monotonic counter — incremented on every fetch; stale responses are dropped.
+  const requestSeqRef = useRef(0);
 
   const fetch = useCallback(async () => {
-    if (!clientRef.current || escrowId === null) return;
+    if (!client || escrowId === null) return;
+    const seq = ++requestSeqRef.current;
     dispatch({ type: "loading" });
     try {
-      const data = await clientRef.current.get_escrow(escrowId);
+      const data = await client.get_escrow(escrowId);
+      if (seq !== requestSeqRef.current) return; // superseded
       dispatch({ type: "success", payload: data });
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
       dispatch({ type: "error", payload: normalizeError(err) });
     }
-  }, [escrowId]);
+  }, [client, escrowId]);
 
   useEffect(() => {
     void fetch();
@@ -105,7 +129,7 @@ export function useEscrow(
 
 /**
  * Fetch the dispute record for an escrow. Returns `null` data when no
- * dispute has been raised yet.
+ * dispute has been raised yet. Re-fetches on `escrowId` or `transport` change.
  *
  * @example
  * ```tsx
@@ -117,22 +141,27 @@ export function useDispute(
   escrowId: bigint | null,
 ): AsyncState<DisputeData | null> & { refetch: () => void } {
   const [state, dispatch] = useReducer(asyncReducer<DisputeData | null>, undefined, initial);
-  const clientRef = useRef<EscrowClient | null>(null);
 
-  if (transport && clientRef.current === null) {
-    clientRef.current = new EscrowClient(transport);
-  }
+  const client = useMemo(
+    () => (transport ? new EscrowClient(transport) : null),
+    [transport],
+  );
+
+  const requestSeqRef = useRef(0);
 
   const fetch = useCallback(async () => {
-    if (!clientRef.current || escrowId === null) return;
+    if (!client || escrowId === null) return;
+    const seq = ++requestSeqRef.current;
     dispatch({ type: "loading" });
     try {
-      const data = await clientRef.current.get_dispute(escrowId);
+      const data = await client.get_dispute(escrowId);
+      if (seq !== requestSeqRef.current) return;
       dispatch({ type: "success", payload: data });
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
       dispatch({ type: "error", payload: normalizeError(err) });
     }
-  }, [escrowId]);
+  }, [client, escrowId]);
 
   useEffect(() => {
     void fetch();
@@ -147,13 +176,12 @@ export function useDispute(
 
 /**
  * Fetch the token/amount entries of a basket (multi-token) escrow. Resolves
- * to an empty array for a non-basket escrow. Re-fetches whenever `escrowId`
- * changes.
+ * to an empty array for a non-basket escrow. Re-fetches on `escrowId` or
+ * `transport` change.
  *
  * @example
  * ```tsx
  * const { data: tokens, loading } = useBasketTokens(transport, escrowId);
- * if (!loading) tokens?.map((t) => <li key={t.token}>{t.token}: {t.amount.toString()}</li>);
  * ```
  */
 export function useBasketTokens(
@@ -161,22 +189,74 @@ export function useBasketTokens(
   escrowId: bigint | null,
 ): AsyncState<TokenEntry[]> & { refetch: () => void } {
   const [state, dispatch] = useReducer(asyncReducer<TokenEntry[]>, undefined, initial);
-  const clientRef = useRef<EscrowClient | null>(null);
 
-  if (transport && clientRef.current === null) {
-    clientRef.current = new EscrowClient(transport);
-  }
+  const client = useMemo(
+    () => (transport ? new EscrowClient(transport) : null),
+    [transport],
+  );
+
+  const requestSeqRef = useRef(0);
 
   const fetch = useCallback(async () => {
-    if (!clientRef.current || escrowId === null) return;
+    if (!client || escrowId === null) return;
+    const seq = ++requestSeqRef.current;
     dispatch({ type: "loading" });
     try {
-      const data = await clientRef.current.get_basket_tokens(escrowId);
+      const data = await client.get_basket_tokens(escrowId);
+      if (seq !== requestSeqRef.current) return;
       dispatch({ type: "success", payload: data });
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
       dispatch({ type: "error", payload: normalizeError(err) });
     }
-  }, [escrowId]);
+  }, [client, escrowId]);
+
+  useEffect(() => {
+    void fetch();
+  }, [fetch]);
+
+  return { ...state, refetch: fetch };
+}
+
+// ---------------------------------------------------------------------------
+// useResolverVotes — Phase 2 (#1503)
+// ---------------------------------------------------------------------------
+
+/**
+ * Fetch the current resolver vote tally for a multi-resolver escrow dispute.
+ * Returns an empty array when no votes have been cast.
+ *
+ * @example
+ * ```tsx
+ * const { data: votes, loading } = useResolverVotes(transport, escrowId);
+ * ```
+ */
+export function useResolverVotes(
+  transport: ContractTransport | null,
+  escrowId: bigint | null,
+): AsyncState<unknown[]> & { refetch: () => void } {
+  const [state, dispatch] = useReducer(asyncReducer<unknown[]>, undefined, initial);
+
+  const client = useMemo(
+    () => (transport ? new EscrowClient(transport) : null),
+    [transport],
+  );
+
+  const requestSeqRef = useRef(0);
+
+  const fetch = useCallback(async () => {
+    if (!client || escrowId === null) return;
+    const seq = ++requestSeqRef.current;
+    dispatch({ type: "loading" });
+    try {
+      const data = await client.get_resolver_votes(escrowId);
+      if (seq !== requestSeqRef.current) return;
+      dispatch({ type: "success", payload: data });
+    } catch (err) {
+      if (seq !== requestSeqRef.current) return;
+      dispatch({ type: "error", payload: normalizeError(err) });
+    }
+  }, [client, escrowId]);
 
   useEffect(() => {
     void fetch();
@@ -238,24 +318,24 @@ export function useFundEscrow(transport: ContractTransport | null): {
   reset: () => void;
 } {
   const [state, dispatch] = useReducer(mutationReducer, initialMutation);
-  const clientRef = useRef<EscrowClient | null>(null);
 
-  if (transport && clientRef.current === null) {
-    clientRef.current = new EscrowClient(transport);
-  }
+  const client = useMemo(
+    () => (transport ? new EscrowClient(transport) : null),
+    [transport],
+  );
 
   const fund = useCallback(
     async (escrowId: bigint, buyer: string) => {
-      if (!clientRef.current) return;
+      if (!client) return;
       dispatch({ type: "loading" });
       try {
-        await clientRef.current.fund_escrow(escrowId, buyer);
+        await client.fund_escrow(escrowId, buyer);
         dispatch({ type: "success" });
       } catch (err) {
         dispatch({ type: "error", payload: normalizeError(err) });
       }
     },
-    [],
+    [client],
   );
 
   const reset = useCallback(() => dispatch({ type: "reset" }), []);
@@ -269,40 +349,43 @@ export function useFundEscrow(transport: ContractTransport | null): {
 
 /**
  * Mutation hook for confirming delivery (buyer releases funds to seller).
+ * Optionally waive the shipping window via the `waiveShippingWindow` parameter.
  *
  * @example
  * ```tsx
  * const { confirm, loading, error } = useConfirmDelivery(transport);
  *
  * const handleConfirm = () => confirm("G...BUYER", 42n);
+ * // To waive the shipping window:
+ * const handleConfirmWaive = () => confirm("G...BUYER", 42n, true);
  * ```
  */
 export function useConfirmDelivery(transport: ContractTransport | null): {
-  confirm: (caller: string, escrowId: bigint) => Promise<void>;
+  confirm: (caller: string, escrowId: bigint, waiveShippingWindow?: boolean) => Promise<void>;
   loading: boolean;
   error: Error | null;
   success: boolean;
   reset: () => void;
 } {
   const [state, dispatch] = useReducer(mutationReducer, initialMutation);
-  const clientRef = useRef<EscrowClient | null>(null);
 
-  if (transport && clientRef.current === null) {
-    clientRef.current = new EscrowClient(transport);
-  }
+  const client = useMemo(
+    () => (transport ? new EscrowClient(transport) : null),
+    [transport],
+  );
 
   const confirm = useCallback(
-    async (caller: string, escrowId: bigint) => {
-      if (!clientRef.current) return;
+    async (caller: string, escrowId: bigint, waiveShippingWindow = false) => {
+      if (!client) return;
       dispatch({ type: "loading" });
       try {
-        await clientRef.current.confirm_delivery(caller, escrowId);
+        await client.confirm_delivery(caller, escrowId, waiveShippingWindow);
         dispatch({ type: "success" });
       } catch (err) {
         dispatch({ type: "error", payload: normalizeError(err) });
       }
     },
-    [],
+    [client],
   );
 
   const reset = useCallback(() => dispatch({ type: "reset" }), []);
@@ -338,11 +421,11 @@ export function useRaiseDispute(transport: ContractTransport | null): {
   reset: () => void;
 } {
   const [state, dispatch] = useReducer(mutationReducer, initialMutation);
-  const clientRef = useRef<EscrowClient | null>(null);
 
-  if (transport && clientRef.current === null) {
-    clientRef.current = new EscrowClient(transport);
-  }
+  const client = useMemo(
+    () => (transport ? new EscrowClient(transport) : null),
+    [transport],
+  );
 
   const raise = useCallback(
     async (
@@ -352,16 +435,16 @@ export function useRaiseDispute(transport: ContractTransport | null): {
       description: string,
       evidenceHash: Uint8Array,
     ) => {
-      if (!clientRef.current) return;
+      if (!client) return;
       dispatch({ type: "loading" });
       try {
-        await clientRef.current.raise_dispute(caller, escrowId, reason, description, evidenceHash);
+        await client.raise_dispute(caller, escrowId, reason, description, evidenceHash);
         dispatch({ type: "success" });
       } catch (err) {
         dispatch({ type: "error", payload: normalizeError(err) });
       }
     },
-    [],
+    [client],
   );
 
   const reset = useCallback(() => dispatch({ type: "reset" }), []);
@@ -393,27 +476,172 @@ export function useFundBasketEscrow(transport: ContractTransport | null): {
   reset: () => void;
 } {
   const [state, dispatch] = useReducer(mutationReducer, initialMutation);
-  const clientRef = useRef<EscrowClient | null>(null);
 
-  if (transport && clientRef.current === null) {
-    clientRef.current = new EscrowClient(transport);
-  }
+  const client = useMemo(
+    () => (transport ? new EscrowClient(transport) : null),
+    [transport],
+  );
 
   const fund = useCallback(
     async (escrowId: bigint, buyer: string) => {
-      if (!clientRef.current) return;
+      if (!client) return;
       dispatch({ type: "loading" });
       try {
-        await clientRef.current.fund_basket_escrow(escrowId, buyer);
+        await client.fund_basket_escrow(escrowId, buyer);
         dispatch({ type: "success" });
       } catch (err) {
         dispatch({ type: "error", payload: normalizeError(err) });
       }
     },
-    [],
+    [client],
   );
 
   const reset = useCallback(() => dispatch({ type: "reset" }), []);
 
   return { fund, loading: state.loading, error: state.error, success: state.success, reset };
+}
+
+// ---------------------------------------------------------------------------
+// useVote — Phase 2 multi-resolver voting (#1503)
+// ---------------------------------------------------------------------------
+
+/**
+ * Mutation hook for casting a resolver vote in a multi-resolver dispute.
+ * Automatically transitions to `PendingFinalization` when the threshold is met.
+ *
+ * @example
+ * ```tsx
+ * const { vote, loading, error } = useVote(transport);
+ *
+ * vote("G...RESOLVER", 42n, ResolutionType.Release);
+ * ```
+ */
+export function useVote(transport: ContractTransport | null): {
+  vote: (caller: string, escrowId: bigint, resolution: ResolutionType) => Promise<void>;
+  loading: boolean;
+  error: Error | null;
+  success: boolean;
+  reset: () => void;
+} {
+  const [state, dispatch] = useReducer(mutationReducer, initialMutation);
+
+  const client = useMemo(
+    () => (transport ? new EscrowClient(transport) : null),
+    [transport],
+  );
+
+  const vote = useCallback(
+    async (caller: string, escrowId: bigint, resolution: ResolutionType) => {
+      if (!client) return;
+      dispatch({ type: "loading" });
+      try {
+        await client.vote(caller, escrowId, resolution);
+        dispatch({ type: "success" });
+      } catch (err) {
+        dispatch({ type: "error", payload: normalizeError(err) });
+      }
+    },
+    [client],
+  );
+
+  const reset = useCallback(() => dispatch({ type: "reset" }), []);
+
+  return { vote, loading: state.loading, error: state.error, success: state.success, reset };
+}
+
+// ---------------------------------------------------------------------------
+// useFinalizeDispute — Phase 2 (#1503)
+// ---------------------------------------------------------------------------
+
+/**
+ * Mutation hook for finalizing a dispute that is in the `PendingFinalization`
+ * state and whose appeal window has elapsed.
+ *
+ * @example
+ * ```tsx
+ * const { finalize, loading, error } = useFinalizeDispute(transport);
+ *
+ * finalize("G...RESOLVER", 42n);
+ * ```
+ */
+export function useFinalizeDispute(transport: ContractTransport | null): {
+  finalize: (caller: string, escrowId: bigint) => Promise<void>;
+  loading: boolean;
+  error: Error | null;
+  success: boolean;
+  reset: () => void;
+} {
+  const [state, dispatch] = useReducer(mutationReducer, initialMutation);
+
+  const client = useMemo(
+    () => (transport ? new EscrowClient(transport) : null),
+    [transport],
+  );
+
+  const finalize = useCallback(
+    async (caller: string, escrowId: bigint) => {
+      if (!client) return;
+      dispatch({ type: "loading" });
+      try {
+        await client.finalize_dispute(caller, escrowId);
+        dispatch({ type: "success" });
+      } catch (err) {
+        dispatch({ type: "error", payload: normalizeError(err) });
+      }
+    },
+    [client],
+  );
+
+  const reset = useCallback(() => dispatch({ type: "reset" }), []);
+
+  return { finalize, loading: state.loading, error: state.error, success: state.success, reset };
+}
+
+// ---------------------------------------------------------------------------
+// useAppealDispute — Phase 2 (#1503)
+// ---------------------------------------------------------------------------
+
+/**
+ * Mutation hook for appealing a dispute pending finalization. Clears the
+ * current resolution, increments the appeal counter, and resets multi-resolver
+ * votes so the dispute re-enters active review.
+ *
+ * @example
+ * ```tsx
+ * const { appeal, loading, error } = useAppealDispute(transport);
+ *
+ * appeal("G...BUYER", 42n);
+ * ```
+ */
+export function useAppealDispute(transport: ContractTransport | null): {
+  appeal: (caller: string, escrowId: bigint) => Promise<void>;
+  loading: boolean;
+  error: Error | null;
+  success: boolean;
+  reset: () => void;
+} {
+  const [state, dispatch] = useReducer(mutationReducer, initialMutation);
+
+  const client = useMemo(
+    () => (transport ? new EscrowClient(transport) : null),
+    [transport],
+  );
+
+  const appeal = useCallback(
+    async (caller: string, escrowId: bigint) => {
+      if (!client) return;
+      dispatch({ type: "loading" });
+      try {
+        await client.appeal_dispute(caller, escrowId);
+        dispatch({ type: "success" });
+      } catch (err) {
+        dispatch({ type: "error", payload: normalizeError(err) });
+      }
+    },
+    [client],
+  );
+
+  const reset = useCallback(() => dispatch({ type: "reset" }), []);
+
+  return { appeal, loading: state.loading, error: state.error, success: state.success, reset };
 }

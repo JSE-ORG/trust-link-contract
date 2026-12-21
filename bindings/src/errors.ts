@@ -88,7 +88,11 @@ export const enum ErrorCode {
   InvalidWasmHash = 78,
   NoPendingTreasury = 79,
   DuplicateResolver = 80,
+  DirectUnpauseBlocked = 81,
   EvidenceLimitReached = 81,
+  DirectUnpauseBlocked = 82,
+  InvalidSplitBps = 83,
+  StorageDecodeError = 84,
 }
 
 /** Human-readable message for every contract error code. */
@@ -237,8 +241,15 @@ export const ERROR_MESSAGES: Readonly<Record<ErrorCode, string>> = {
     "No pending treasury is set for accept_treasury.",
   [ErrorCode.DuplicateResolver]:
     "The same address appears more than once in the resolver configuration.",
+  [ErrorCode.DirectUnpauseBlocked]:
+    "Direct unpause is blocked; use the timelocked governance path to unpause.",
+    "Unpausing requires the timelocked queue_unpause_contract and execute_unpause_contract flow.",
+  [ErrorCode.InvalidSplitBps]:
+    "The payee share in a split resolution must be between 0 and 10,000 basis points.",
   [ErrorCode.EvidenceLimitReached]:
     "The escrow's dispute evidence log has reached its maximum number of entries.",
+  [ErrorCode.StorageDecodeError]:
+    "A stored escrow or dispute record exists but could not be deserialized; the data may be corrupt or written by an incompatible layout.",
 };
 
 /**
@@ -271,40 +282,105 @@ export class ContractInvokeError extends Error {
  * Horizon) into a `ContractInvokeError`.
  *
  * Returns `null` when the raw error is not a recognised contract error code.
+ *
+ * ### Formats handled (#1506)
+ * 1. Already a `ContractInvokeError` — returned as-is.
+ * 2. `{ code: number }` — Stellar SDK numeric code shape.
+ * 3. `{ contractErrorCode: number }` — Soroban SDK v12+ shape.
+ * 4. `Error(Contract, #N)` regex — in `message`, `toString()`, or top-level string.
+ * 5. `{ result: { error: string } }` — JSON-RPC simulation error envelope.
+ * 6. `{ diagnosticEvents: [...] }` — Soroban RPC diagnostic event array; the
+ *    first event whose `event` string contains `Error(Contract, #N)` is used.
+ * 7. Nested `cause` chain — recursively walks `err.cause` up to 5 levels deep.
  */
 export function parseContractError(raw: unknown): ContractInvokeError | null {
+  return _parseContractError(raw, 0);
+}
+
+/** @internal — depth-limited recursive helper */
+function _parseContractError(raw: unknown, depth: number): ContractInvokeError | null {
+  if (depth > 5) return null;
   if (raw instanceof ContractInvokeError) return raw;
 
-  // Soroban SDK surfaces errors as objects with a `code` field or as strings
-  // like "Error(Contract, #3)".
-  if (raw && typeof raw === "object") {
-    const obj = raw as Record<string, unknown>;
+  // ── string ──────────────────────────────────────────────────────────────
+  if (typeof raw === "string") {
+    const m = extractCodeFromString(raw);
+    if (m !== null) return new ContractInvokeError(m);
+    return null;
+  }
 
-    // Stellar SDK: { code: number } shape
-    if (typeof obj["code"] === "number") {
-      const code = obj["code"] as ErrorCode;
-      if (code in ERROR_MESSAGES) return new ContractInvokeError(code);
+  if (!raw || typeof raw !== "object") return null;
+
+  const obj = raw as Record<string, unknown>;
+
+  // ── { code: number } — Stellar SDK shape ──────────────────────────────
+  if (typeof obj["code"] === "number") {
+    const code = obj["code"] as ErrorCode;
+    if (code in ERROR_MESSAGES) return new ContractInvokeError(code);
+  }
+
+  // ── { contractErrorCode: number } — Soroban SDK v12+ ──────────────────
+  if (typeof obj["contractErrorCode"] === "number") {
+    const code = obj["contractErrorCode"] as ErrorCode;
+    if (code in ERROR_MESSAGES) return new ContractInvokeError(code);
+  }
+
+  // ── message / toString strings ─────────────────────────────────────────
+  if (typeof obj["message"] === "string") {
+    const m = extractCodeFromString(obj["message"] as string);
+    if (m !== null) return new ContractInvokeError(m);
+  }
+
+  // obj.toString() may carry the diagnostic string on some SDK wrappers
+  try {
+    const str = String(raw);
+    const m = extractCodeFromString(str);
+    if (m !== null) return new ContractInvokeError(m);
+  } catch {
+    // ignore
+  }
+
+  // ── { result: { error: string } } — JSON-RPC simulation envelope ───────
+  if (obj["result"] && typeof obj["result"] === "object") {
+    const result = obj["result"] as Record<string, unknown>;
+    if (typeof result["error"] === "string") {
+      const m = extractCodeFromString(result["error"] as string);
+      if (m !== null) return new ContractInvokeError(m);
     }
+  }
 
-    // Some adapters wrap the message in `message` string
-    if (typeof obj["message"] === "string") {
-      const match = (obj["message"] as string).match(
-        /Error\(Contract,\s*#(\d+)\)/
-      );
-      if (match) {
-        const code = Number(match[1]) as ErrorCode;
-        if (code in ERROR_MESSAGES) return new ContractInvokeError(code);
+  // ── { diagnosticEvents: [...] } — Soroban RPC diagnostic events ────────
+  if (Array.isArray(obj["diagnosticEvents"])) {
+    for (const ev of obj["diagnosticEvents"] as unknown[]) {
+      if (!ev || typeof ev !== "object") continue;
+      const evObj = ev as Record<string, unknown>;
+      // Event shape: { event: string } or { event: { body: string } }
+      const evStr =
+        typeof evObj["event"] === "string"
+          ? (evObj["event"] as string)
+          : typeof evObj["body"] === "string"
+            ? (evObj["body"] as string)
+            : null;
+      if (evStr) {
+        const m = extractCodeFromString(evStr);
+        if (m !== null) return new ContractInvokeError(m);
       }
     }
   }
 
-  if (typeof raw === "string") {
-    const match = raw.match(/Error\(Contract,\s*#(\d+)\)/);
-    if (match) {
-      const code = Number(match[1]) as ErrorCode;
-      if (code in ERROR_MESSAGES) return new ContractInvokeError(code);
-    }
+  // ── nested cause chain ─────────────────────────────────────────────────
+  if (obj["cause"] !== undefined && obj["cause"] !== null) {
+    const fromCause = _parseContractError(obj["cause"], depth + 1);
+    if (fromCause) return fromCause;
   }
 
   return null;
+}
+
+/** Extract the numeric code from an `Error(Contract, #N)` string. */
+function extractCodeFromString(s: string): ErrorCode | null {
+  const match = s.match(/Error\(Contract,\s*#(\d+)\)/);
+  if (!match) return null;
+  const code = Number(match[1]) as ErrorCode;
+  return code in ERROR_MESSAGES ? code : null;
 }

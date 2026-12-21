@@ -697,6 +697,19 @@ fn seller_can_submit_rebuttal_evidence() {
     fx.client
         .submit_dispute_evidence(&fx.seller, &fx.id, &hash, &description);
 
+    let event: crate::events::DisputeEvidenceSubmitted = crate::test_state_history::event_payload(
+        &fx.env,
+        &fx.client.address,
+        soroban_sdk::symbol_short!("Dispute"),
+        soroban_sdk::symbol_short!("Evidence"),
+    );
+    assert_eq!(event.schema_version, crate::EVENT_SCHEMA_VERSION);
+    assert_eq!(event.escrow_id, fx.id);
+    assert_eq!(event.submitter, fx.seller);
+    assert_eq!(event.evidence_hash, hash);
+    assert_eq!(event.description, description);
+    assert_eq!(event.timestamp, fx.env.ledger().timestamp());
+
     let log = fx.client.get_dispute_evidence(&fx.id);
     assert_eq!(log.len(), 1);
     let entry = log.get(0).unwrap();
@@ -726,6 +739,45 @@ fn buyer_and_resolver_can_submit_evidence() {
     assert_eq!(log.len(), 2);
     assert_eq!(log.get(0).unwrap().submitter, fx.buyer);
     assert_eq!(log.get(1).unwrap().submitter, fx.resolver);
+}
+
+#[test]
+fn evidence_pages_and_count_match_the_log() {
+    let fx = disputed_fixture();
+    for i in 0_u8..2 {
+        fx.client.submit_dispute_evidence(
+            &fx.seller,
+            &fx.id,
+            &BytesN::from_array(&fx.env, &[i + 1; 32]),
+            &soroban_sdk::Bytes::from_slice(&fx.env, &[b'a' + i]),
+        );
+    }
+
+    fx.client
+        .resolve_dispute(&fx.resolver, &fx.id, &crate::ResolutionType::Release);
+    fx.client.appeal_dispute(&fx.buyer, &fx.id);
+    fx.client.submit_dispute_evidence(
+        &fx.seller,
+        &fx.id,
+        &BytesN::from_array(&fx.env, &[3; 32]),
+        &soroban_sdk::Bytes::from_slice(&fx.env, b"c"),
+    );
+
+    assert_eq!(fx.client.get_dispute_evidence_count(&fx.id), 3);
+    let page = fx.client.get_dispute_evidence_page(&fx.id, &1, &2);
+    assert_eq!(page.len(), 2);
+    assert_eq!(
+        page.get(0).unwrap().description,
+        soroban_sdk::Bytes::from_slice(&fx.env, b"b"),
+    );
+    assert_eq!(
+        page.get(1).unwrap().description,
+        soroban_sdk::Bytes::from_slice(&fx.env, b"c"),
+    );
+    assert!(fx
+        .client
+        .get_dispute_evidence_page(&fx.id, &u32::MAX, &u32::MAX)
+        .is_empty());
 }
 
 #[test]
@@ -797,6 +849,59 @@ fn evidence_log_is_capped() {
         fx.client.get_dispute_evidence(&fx.id).len(),
         crate::MAX_EVIDENCE_ENTRIES
     );
+}
+
+/// Issue #1417: evidence submissions are namespaced per appeal round, so a
+/// saturated round-0 log does not blind the parties during an appeal.
+#[test]
+fn evidence_log_is_namespaced_per_appeal_round() {
+    let fx = disputed_fixture();
+    let hash = |b: u8| BytesN::from_array(&fx.env, &[b; 32]);
+    let desc = |b: u8| soroban_sdk::Bytes::from_slice(&fx.env, &[b]);
+
+    // Round 0: fill the cap, then the next submission is rejected.
+    for i in 0..crate::MAX_EVIDENCE_ENTRIES {
+        fx.client.submit_dispute_evidence(
+            &fx.seller,
+            &fx.id,
+            &hash(i as u8 + 1),
+            &desc(i as u8 + 1),
+        );
+    }
+    assert_eq!(
+        fx.client
+            .try_submit_dispute_evidence(&fx.seller, &fx.id, &hash(9), &desc(9)),
+        Err(Ok(crate::ContractError::EvidenceLimitReached))
+    );
+
+    // Resolve and appeal: the appeal reopens a fresh evidence budget.
+    fx.client
+        .resolve_dispute(&fx.resolver, &fx.id, &crate::ResolutionType::Refund);
+    fx.client.appeal_dispute(&fx.buyer, &fx.id);
+    assert_eq!(fx.client.get_dispute(&fx.id).unwrap().appeal_count, 1);
+
+    for i in 0..crate::MAX_EVIDENCE_ENTRIES {
+        fx.client.submit_dispute_evidence(
+            &fx.seller,
+            &fx.id,
+            &hash(10 + i as u8),
+            &desc(10 + i as u8),
+        );
+    }
+    assert_eq!(
+        fx.client
+            .try_submit_dispute_evidence(&fx.seller, &fx.id, &hash(20), &desc(20)),
+        Err(Ok(crate::ContractError::EvidenceLimitReached))
+    );
+
+    // The query returns every round in chronological order: 5 + 5 entries.
+    let log = fx.client.get_dispute_evidence(&fx.id);
+    assert_eq!(log.len(), crate::MAX_EVIDENCE_ENTRIES * 2);
+    assert_eq!(log.get(0).unwrap().description, desc(1));
+    assert_eq!(log.get(4).unwrap().description, desc(5));
+    assert_eq!(log.get(5).unwrap().description, desc(10));
+    assert_eq!(log.get(9).unwrap().description, desc(14));
+    assert_eq!(fx.client.get_dispute_evidence_count(&fx.id), 10);
 }
 
 /// Issue #1206: an all-zero evidence hash is rejected; non-zero digests pass.
@@ -907,20 +1012,35 @@ fn test_split_resolution_50_50_pays_both_sides_with_no_stranded_funds() {
     let fee_bal = tc.balance(&fee_collector);
     let contract_bal = tc.balance(&contract_id);
 
-    // Net principal = everything that is not a fee.
-    let net = amount - fee_bal;
-    assert_eq!(seller_bal, net * 5_000 / 10_000, "payee gets 50% of net");
-    assert_eq!(buyer_bal, net - seller_bal, "buyer gets the remainder");
+    // The 1% protocol fee is accrued in the contract; the collector holds 0.
+    let protocol_fee = amount * 100 / 10_000;
+    let payee_gross = amount * 5_000 / 10_000;
+    // Issue #1416: the principal is split fee-free first, then the protocol
+    // fee comes out of the seller (payee) share; the buyer's share is
+    // refunded untaxed.
+    assert_eq!(fee_bal, 0);
+    assert_eq!(
+        seller_bal,
+        payee_gross - protocol_fee,
+        "payee share is taxed"
+    );
+    assert_eq!(
+        buyer_bal,
+        amount - payee_gross,
+        "buyer share stays fee-free"
+    );
 
-    // Invariants: payee_net + buyer_net == net, and zero stroops stranded.
-    assert_eq!(seller_bal + buyer_bal, net);
-    assert_eq!(seller_bal + buyer_bal + fee_bal, amount);
-    assert_eq!(contract_bal, 0);
+    // Invariants: payee_net + buyer_net + protocol_fee == amount, zero stranded.
+    assert_eq!(seller_bal + buyer_bal + protocol_fee, amount);
+    assert_eq!(seller_bal + buyer_bal + contract_bal, amount);
+    assert_eq!(contract_bal, protocol_fee);
 }
 
 #[test]
-fn test_split_resolution_extremes_match_release_and_refund() {
-    for (bps, payee_gets_all) in [(10_000_u32, true), (0_u32, false)] {
+fn test_split_resolution_rejects_boundary_bps() {
+    // `Split(0)` and `Split(10_000)` duplicate `Refund`/`Release`; the strict
+    // `1..=9_999` range rejects them with `InvalidSplitBps` (#1423).
+    for bps in [0_u32, 10_000] {
         let (env, admin, seller, buyer, resolver, token, fee_collector) = setup_env();
         let contract_id = env.register(Escrow, ());
         let client = EscrowClient::new(&env, &contract_id);
@@ -928,20 +1048,12 @@ fn test_split_resolution_extremes_match_release_and_refund() {
 
         let id =
             disputed_escrow_for_split(&env, &client, &seller, &buyer, &resolver, &token, 10_001);
-        client.resolve_dispute(&resolver, &id, &crate::ResolutionType::Split(bps));
-        env.ledger()
-            .set_timestamp(env.ledger().timestamp() + crate::APPEAL_WINDOW + 1);
-        client.finalize_dispute(&resolver, &id);
-
-        let tc = token::Client::new(&env, &token);
-        if payee_gets_all {
-            assert_eq!(tc.balance(&buyer), 0);
-            assert!(tc.balance(&seller) > 0);
-        } else {
-            assert_eq!(tc.balance(&seller), 0);
-            assert!(tc.balance(&buyer) > 0);
-        }
-        assert_eq!(tc.balance(&contract_id), 0);
+        assert_eq!(
+            client.try_resolve_dispute(&resolver, &id, &crate::ResolutionType::Split(bps)),
+            Err(Ok(crate::ContractError::InvalidSplitBps)),
+            "bps={bps}"
+        );
+        assert_eq!(client.get_escrow(&id).state, crate::EscrowState::Disputed);
     }
 }
 
@@ -1128,10 +1240,12 @@ fn test_legacy_dispute_entry_without_reason_fields_still_loads() {
     let id = disputed_escrow_for_reason(&env, &client, &seller, &buyer, &resolver, &token);
 
     // Rewrite the stored dispute in its pre-upgrade shape: no
-    // `resolution_reason` / `resolution_memo` keys.
+    // `compensated_resolvers` / `resolution_reason` / `resolution_memo` keys
+    // (issue #1410).
     env.as_contract(&contract_id, || {
         let key = crate::DataKey::Dispute(id);
         let mut raw: Map<Symbol, Val> = env.storage().persistent().get(&key).unwrap();
+        raw.remove(Symbol::new(&env, "compensated_resolvers"));
         raw.remove(Symbol::new(&env, "resolution_reason"));
         raw.remove(Symbol::new(&env, "resolution_memo"));
         env.storage().persistent().set(&key, &raw);
@@ -1139,10 +1253,11 @@ fn test_legacy_dispute_entry_without_reason_fields_still_loads() {
 
     let dispute = client.get_dispute(&id).expect("legacy entry must decode");
     assert_eq!(dispute.status, DisputeStatus::Active);
+    assert_eq!(dispute.compensated_resolvers.len(), 0);
     assert_eq!(dispute.get_resolution_reason(), None);
     assert_eq!(dispute.get_resolution_memo().len(), 0);
 
-    // And it can still be resolved and re-saved in the new shape.
+    // And it can still be resolved, finalized, and re-saved in the new shape.
     client.resolve_dispute_with_reason(
         &resolver,
         &id,
@@ -1154,4 +1269,181 @@ fn test_legacy_dispute_entry_without_reason_fields_still_loads() {
         client.get_dispute(&id).unwrap().get_resolution_reason(),
         Some(Symbol::new(&env, "MUTUAL"))
     );
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + crate::APPEAL_WINDOW + 1);
+    client.finalize_dispute(&resolver, &id);
+    assert_eq!(client.get_escrow(&id).state, crate::EscrowState::Completed);
+}
+
+/// Issue #1410: a present-but-undecodable dispute payload must surface
+/// `StorageDecodeError`, not `DisputeNotFound` — the record exists, it is
+/// just corrupt. `claim_dispute_timeout` is used because it returns the
+/// `load_dispute` error to the caller (`get_dispute` is `Option`-returning).
+#[test]
+fn malformed_dispute_payload_surfaces_storage_decode_error() {
+    let fx = disputed_fixture();
+
+    // Overwrite the dispute key with a non-map payload.
+    fx.env.as_contract(&fx.client.address, || {
+        fx.env
+            .storage()
+            .persistent()
+            .set(&crate::DataKey::Dispute(fx.id), &12345_u32);
+    });
+
+    assert_eq!(
+        fx.client.try_claim_dispute_timeout(&fx.buyer, &fx.id),
+        Err(Ok(crate::ContractError::StorageDecodeError))
+    );
+}
+
+/// Issue #1410: a genuinely absent dispute record still reports
+/// `DisputeNotFound` — `None` storage lookups are the only source of that
+/// code now.
+#[test]
+fn absent_dispute_record_still_reports_dispute_not_found() {
+    let fx = disputed_fixture();
+
+    fx.env.as_contract(&fx.client.address, || {
+        fx.env
+            .storage()
+            .persistent()
+            .remove(&crate::DataKey::Dispute(fx.id));
+    });
+
+    assert_eq!(
+        fx.client.try_claim_dispute_timeout(&fx.buyer, &fx.id),
+        Err(Ok(crate::ContractError::DisputeNotFound))
+    );
+}
+
+/// Issue #1410: same guarantee for escrow records — malformed payloads are
+/// `StorageDecodeError`, missing keys remain `EscrowNotFound`.
+#[test]
+fn malformed_escrow_payload_surfaces_storage_decode_error() {
+    let (env, admin, seller, buyer, resolver, token, fee_collector) = setup_env();
+    let contract_id = env.register(Escrow, ());
+    let client = EscrowClient::new(&env, &contract_id);
+    client.initialize(&admin, &fee_collector, &0_u32);
+
+    let mut payees = soroban_sdk::Vec::new(&env);
+    payees.push_back(crate::Payee {
+        address: seller.clone(),
+        bps: 10_000,
+    });
+    let id = client.create_escrow_8(
+        &payees.into_val(&env),
+        &None::<Address>,
+        &resolver,
+        &token,
+        &100_i128,
+        &0_u32,
+        &3600_u64,
+    );
+    let _ = buyer;
+
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().set(
+            &crate::DataKey::Escrow(id),
+            &soroban_sdk::String::from_str(&env, "not-a-map"),
+        );
+    });
+
+    assert_eq!(
+        client.try_get_escrow(&id),
+        Err(Ok(crate::ContractError::StorageDecodeError))
+    );
+    assert_eq!(
+        client.try_get_escrow(&9_999_999),
+        Err(Ok(crate::ContractError::EscrowNotFound))
+    );
+}
+
+#[test]
+fn dispute_event_indexes_follow_the_appeal_cycle() {
+    use crate::{test_state_history::transition_index, ResolutionType};
+    use soroban_sdk::symbol_short;
+
+    let fx = disputed_fixture();
+    let index = |action| {
+        transition_index(
+            &fx.env,
+            &fx.client.address,
+            symbol_short!("Dispute"),
+            action,
+        )
+    };
+    assert_eq!(index(symbol_short!("Raised")), 3);
+
+    fx.client
+        .resolve_dispute(&fx.resolver, &fx.id, &ResolutionType::Release);
+    assert_eq!(index(symbol_short!("Pending")), 4);
+    fx.client.appeal_dispute(&fx.buyer, &fx.id);
+    assert_eq!(index(symbol_short!("Appealed")), 5);
+
+    fx.client
+        .resolve_dispute(&fx.resolver, &fx.id, &ResolutionType::Release);
+    assert_eq!(index(symbol_short!("Pending")), 6);
+    fx.env
+        .ledger()
+        .set_timestamp(fx.env.ledger().timestamp() + crate::APPEAL_WINDOW + 1);
+    fx.client.finalize_dispute(&fx.resolver, &fx.id);
+    assert_eq!(index(symbol_short!("Resolved")), 7);
+}
+
+/// Issue #1409: `finalize_dispute` with a `Refund` resolution charges no
+/// protocol or platform fee — the buyer receives the full remaining
+/// principal (net only of arbitration/resolver fees, which are zero here).
+#[test]
+fn finalize_refund_charges_no_protocol_or_platform_fees() {
+    let (env, admin, seller, buyer, resolver, token, fee_collector) = setup_env();
+    let contract_id = env.register(Escrow, ());
+    let client = EscrowClient::new(&env, &contract_id);
+    client.initialize(&admin, &fee_collector, &0_u32);
+
+    // 2% platform fee + treasury, 3% per-escrow protocol fee.
+    let treasury = Address::generate(&env);
+    client.set_platform_fee(&admin, &200_u32);
+    client.set_treasury(&treasury);
+    client.accept_treasury(&treasury);
+
+    token::StellarAssetClient::new(&env, &token).mint(&buyer, &1000);
+    let mut payees = Vec::new(&env);
+    payees.push_back(Payee {
+        address: seller.clone(),
+        bps: 10_000,
+    });
+    let id = client.create_escrow(
+        &payees.into_val(&env),
+        &None::<Address>,
+        &resolver,
+        &token,
+        &1000_i128,
+        &300_u32,
+        &0_u32,
+        &3600_u64,
+        &None::<String>,
+    );
+    client.fund_escrow(&id, &buyer);
+    client.raise_dispute(
+        &buyer,
+        &id,
+        &Symbol::new(&env, "OTHER"),
+        &soroban_sdk::Bytes::from_slice(&env, b"desc"),
+        &BytesN::from_array(&env, &[1u8; 32]),
+    );
+    client.resolve_dispute(&resolver, &id, &crate::ResolutionType::Refund);
+    env.ledger().set_timestamp(env.ledger().timestamp() + 86401);
+    client.finalize_dispute(&resolver, &id);
+
+    assert_eq!(client.get_escrow(&id).state, crate::EscrowState::Refunded);
+    assert_eq!(
+        token::StellarAssetClient::new(&env, &token).balance(&buyer),
+        1000
+    );
+    assert_eq!(
+        token::StellarAssetClient::new(&env, &token).balance(&treasury),
+        0
+    );
+    assert_eq!(client.get_accumulated_fees(&token), 0);
 }

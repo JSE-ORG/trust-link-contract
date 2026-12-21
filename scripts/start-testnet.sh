@@ -15,7 +15,7 @@
 #
 # Options:
 #   --reset             Destroy the container and all cached local state first
-#   --rebuild           Force a fresh `cargo build` of the contract wasm
+#   --rebuild           Force a fresh `stellar contract build` of the contract wasm
 #   --no-seed           Deploy and initialize, but do not create test escrows
 #   --seed-count <n>    Number of escrows to seed (default: 4)
 #   --stop              Stop and remove the devnet container, then exit
@@ -171,7 +171,7 @@ ensure_identity() {
 build_wasm() {
     if [ "$REBUILD" -eq 1 ] || [ ! -f "$WASM_PATH" ]; then
         log "building contract wasm"
-        (cd "$REPO_ROOT" && cargo build --target wasm32v1-none --release -p trustlink-escrow)
+        (cd "$REPO_ROOT" && stellar contract build --package trustlink-escrow)
     else
         ok "reusing existing wasm at ${WASM_PATH}"
     fi
