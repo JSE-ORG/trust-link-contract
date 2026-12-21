@@ -614,6 +614,8 @@ impl Escrow {
                 escrow_id,
                 &escrow.token,
                 treasury_addr,
+                fee_basis,
+                platform_fee_bps,
                 platform_fee,
             );
         }

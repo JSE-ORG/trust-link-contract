@@ -30,6 +30,10 @@ non-user-facing repository maintenance.
 - Added formal escrow lifecycle state-machine specification in
   `docs/state-machine.md`.
 - Added this Keep a Changelog file.
+- Added the `fee_basis`, `platform_fee_bps`, and `amount` breakdown to the
+  `PlatformFeeCollected` event and emit it for every non-zero platform fee
+  disbursed to the treasury, including dispute finalization, timeout claims,
+  and basket-token settlement paths (#1259).
 
 ### Changed
 
