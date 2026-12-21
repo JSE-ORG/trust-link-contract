@@ -138,6 +138,36 @@ pub fn take_accumulated_fees(env: &Env, token: &Address) -> i128 {
     amount
 }
 
+pub fn add_arbitration_fee(
+    env: &Env,
+    token: &Address,
+    amount: i128,
+    escrow_id: u64,
+) -> Result<(), ContractError> {
+    if amount <= 0 {
+        return Ok(());
+    }
+    let bucket = u32::try_from(escrow_id % u64::from(crate::COUNTER_SHARDS)).unwrap_or(0);
+    let key = DataKey::ArbitrationFeeShard(token.clone(), bucket);
+    let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+    let updated = current
+        .checked_add(amount)
+        .ok_or(ContractError::FeeCalculationOverflow)?;
+    env.storage().persistent().set(&key, &updated);
+    extend_ttl_for_key(env, &key);
+    Ok(())
+}
+
+pub fn read_arbitration_fees(env: &Env, token: &Address) -> i128 {
+    let mut total = 0i128;
+    for bucket in 0..crate::COUNTER_SHARDS {
+        let key = DataKey::ArbitrationFeeShard(token.clone(), bucket);
+        let amount: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        total = total.checked_add(amount).unwrap_or(i128::MAX);
+    }
+    total
+}
+
 /// Pre-v2 keys whose values now live in [`GlobalConfig`].
 fn legacy_global_config_keys() -> [DataKey; 13] {
     [

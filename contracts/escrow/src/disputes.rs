@@ -478,8 +478,6 @@ impl Escrow {
             None
         };
 
-        let fee_collector = crate::storage::require_fee_collector(&env)?;
-
         // Arbitration and resolver fees were only recorded provisionally by
         // `execute_resolution_transition`; they are paid here, atomically with
         // the principal payout, so an appeal can never leak them.
@@ -546,17 +544,17 @@ impl Escrow {
         dispute_data.fees_charged = true;
         save_dispute(&env, escrow_id, &dispute_data);
 
-        // Arbitration-fee accounting is bumped only when the fee is settled.
+        // Arbitration fee telemetry is recorded only when finalization settles.
         let arbitration_fee = dispute_data.arbitration_fee;
         if arbitration_fee > 0 {
-            let total_key = DataKey::TotalArbitrationFees(escrow.token.clone());
-            let current_total: i128 = env.storage().instance().get(&total_key).unwrap_or(0);
-            env.storage().instance().set(
-                &total_key,
-                &current_total
-                    .checked_add(arbitration_fee)
-                    .ok_or(ContractError::ArithmeticError)?,
-            );
+            crate::storage::add_arbitration_fee(&env, &escrow.token, arbitration_fee, escrow_id)?;
+        }
+
+        let protocol_arbitration_fee = arbitration_fee
+            .checked_sub(dispute_data.resolver_fee)
+            .unwrap_or(0);
+        if protocol_arbitration_fee > 0 {
+            crate::storage::add_accumulated_fee(&env, &escrow.token, protocol_arbitration_fee)?;
         }
 
         if protocol_fee > 0 {
@@ -576,12 +574,6 @@ impl Escrow {
         }
 
         // ── INTERACTIONS (external token transfers) ──
-        payout(
-            &env,
-            &escrow.token,
-            &fee_collector,
-            dispute_data.arbitration_fee,
-        );
 
         // Resolver fee: split equally among every resolver whose vote matches
         // the final resolution (issue #1203). Dust from the integer division
@@ -657,17 +649,6 @@ impl Escrow {
                 payout_basket_tokens(&env, escrow_id, &recipient, Some(escrow.fee_bps))?;
             }
         }
-        if dispute_data.arbitration_fee > 0 {
-            payout(
-                &env,
-                &escrow.token,
-                &fee_collector,
-                dispute_data.arbitration_fee,
-            );
-        }
-        if dispute_data.resolver_fee > 0 {
-            payout(&env, &escrow.token, &resolved_by, dispute_data.resolver_fee);
-        }
         match resolution {
             ResolutionType::Release => {
                 distribute_to_payees(&env, &escrow.token, &escrow.payees, payout_amount)?;
@@ -706,8 +687,6 @@ impl Escrow {
                 )?;
             }
         }
-        payout(&env, &escrow.token, &fee_collector, protocol_fee);
-
         emit_dispute_resolved(
             &env,
             escrow_id,

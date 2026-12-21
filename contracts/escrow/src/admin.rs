@@ -744,10 +744,7 @@ impl Escrow {
     }
 
     pub fn get_total_arbitration_fees(env: Env, token: Address) -> i128 {
-        env.storage()
-            .instance()
-            .get(&DataKey::TotalArbitrationFees(token))
-            .unwrap_or(0)
+        storage::read_arbitration_fees(&env, &token)
     }
 
     /// Returns the appeal fee in basis points charged to the appellant on
@@ -1184,8 +1181,12 @@ impl Escrow {
                 version: next_version,
             });
             let ext = storage::get_ttl_extension(&env);
-            env.storage().persistent().set(&DataKey::UpgradeHistory, &history);
-            env.storage().persistent().extend_ttl(&DataKey::UpgradeHistory, ext / 2, ext);
+            env.storage()
+                .persistent()
+                .set(&DataKey::UpgradeHistory, &history);
+            env.storage()
+                .persistent()
+                .extend_ttl(&DataKey::UpgradeHistory, ext / 2, ext);
             env.storage()
                 .persistent()
                 .set(&DataKey::UpgradeHistory, &history);
@@ -1197,7 +1198,6 @@ impl Escrow {
 
         env.deployer()
             .update_current_contract(soroban_sdk::ContractExecutable::Wasm(new_wasm_hash.clone()));
-            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash.clone()));
         emit_contract_upgraded(&env, admin, new_wasm_hash);
         let _ = version; // version is embedded in the history record
         Ok(())
@@ -2367,7 +2367,6 @@ impl Escrow {
         }
         env.deployer()
             .update_current_contract(soroban_sdk::ContractExecutable::Wasm(new_wasm_hash));
-            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
         Ok(())
     }
 
