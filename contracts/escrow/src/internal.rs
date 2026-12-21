@@ -1412,11 +1412,15 @@ pub(crate) fn distribute_basket_tokens(
                         platform_fee,
                     );
                 }
+                let total_fees = protocol_fee
+                    .checked_add(platform_fee)
+                    .ok_or(ContractError::FeeCalculationOverflow)?;
+                if total_fees > entry.amount {
+                    return Err(ContractError::InsufficientBalance);
+                }
                 entry
                     .amount
-                    .checked_sub(protocol_fee)
-                    .ok_or(ContractError::InsufficientBalance)?
-                    .checked_sub(platform_fee)
+                    .checked_sub(total_fees)
                     .ok_or(ContractError::InsufficientBalance)?
             } else {
                 entry.amount
@@ -1571,16 +1575,22 @@ pub(crate) fn settle_escrow_to_payees(
     // completion transition must drop it or the entry is orphaned in storage.
     clear_delivery_proposal(env, escrow_id);
 
-    let (protocol_fee, net_before_platform) =
-        crate::helpers::payout::calculate_protocol_fee(escrow.amount, fee_bps)?;
+    let (protocol_fee, _) = crate::helpers::payout::calculate_protocol_fee(escrow.amount, fee_bps)?;
     let treasury = crate::storage::get_treasury_address(env);
     let platform_fee = if treasury.is_some() {
         crate::helpers::payout::calculate_fee(escrow.amount, escrow.platform_fee_bps)?
     } else {
         0
     };
-    let net_amount = net_before_platform
-        .checked_sub(platform_fee)
+    let total_fees = protocol_fee
+        .checked_add(platform_fee)
+        .ok_or(ContractError::FeeCalculationOverflow)?;
+    if total_fees > escrow.amount {
+        return Err(ContractError::InsufficientBalance);
+    }
+    let net_amount = escrow
+        .amount
+        .checked_sub(total_fees)
         .ok_or(ContractError::InsufficientBalance)?;
 
     // ── INTERACTIONS (external token transfers) ──

@@ -1922,8 +1922,7 @@ fn confirm_delivery_collects_protocol_and_platform_fees_on_basket_tokens() {
         |event| event.token == a.address,
     ));
 
-    // Primary token keeps its existing treatment: only the protocol fee is
-    // taken (no platform fee is charged on the primary on this path).
+    // Primary token is charged the same protocol and platform percentages.
     assert_eq!(
         a.token.balance(&fx.fee_collector),
         0,
@@ -1934,12 +1933,29 @@ fn confirm_delivery_collects_protocol_and_platform_fees_on_basket_tokens() {
         fee(a_amount, 100),
         "primary protocol fee accrued in the contract"
     );
-    assert_eq!(a.token.balance(&treasury), 0, "no platform fee on primary");
+    assert_eq!(
+        a.token.balance(&treasury),
+        fee(a_amount, 200),
+        "primary platform fee"
+    );
     assert_eq!(
         a.token.balance(&fx.seller),
-        a_amount - fee(a_amount, 100),
+        a_amount - fee(a_amount, 100) - fee(a_amount, 200),
         "primary net to seller"
     );
+    assert!(crate::test::has_event_with_topics::<
+        crate::PlatformFeeCollected,
+        _,
+    >(
+        &fx.env,
+        &fx.contract_id,
+        &["Treasury", "Fee"],
+        |event| event.schema_version == crate::EVENT_SCHEMA_VERSION
+            && event.escrow_id == escrow_id
+            && event.token == a.address
+            && event.treasury == treasury
+            && event.fee_amount == fee(a_amount, 200),
+    ));
 
     // Secondary tokens are charged both protocol (1%) and platform (2%) fees.
     for (tk, amount) in [(&b, b_amount), (&c, c_amount)] {
@@ -1969,6 +1985,103 @@ fn confirm_delivery_collects_protocol_and_platform_fees_on_basket_tokens() {
             "only the accrued protocol fee remains"
         );
     }
+}
+
+#[test]
+fn confirm_delivery_skips_platform_fee_when_treasury_is_unset() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let primary = make_token(&fx.env);
+    let secondary = make_token(&fx.env);
+
+    client.set_platform_fee(&fx.admin, &150_u32);
+
+    let primary_amount = 1_000_i128;
+    let secondary_amount = 1_000_i128;
+    let escrow_id = client.create_basket_escrow(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&primary.address, &secondary.address]),
+        &vec_i128(&fx.env, &[primary_amount, secondary_amount]),
+        &250_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+
+    primary.admin.mint(&fx.buyer, &primary_amount);
+    secondary.admin.mint(&fx.buyer, &secondary_amount);
+    client.fund_basket_escrow(&escrow_id, &fx.buyer);
+    client.mark_shipped(
+        &fx.seller,
+        &escrow_id,
+        &soroban_sdk::String::from_str(&fx.env, "TRACK-NO-TREASURY"),
+    );
+    client.confirm_delivery(&fx.buyer, &escrow_id, &true);
+
+    assert_eq!(
+        primary.token.balance(&fx.seller),
+        primary_amount - fee(primary_amount, 250)
+    );
+    assert_eq!(
+        secondary.token.balance(&fx.seller),
+        secondary_amount - fee(secondary_amount, 250)
+    );
+    assert_eq!(client.get_accumulated_fees(&primary.address), 25);
+    assert_eq!(client.get_accumulated_fees(&secondary.address), 25);
+}
+
+#[test]
+fn auto_release_matches_primary_and_secondary_fee_rates() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let primary = make_token(&fx.env);
+    let secondary = make_token(&fx.env);
+    let treasury = Address::generate(&fx.env);
+
+    client.set_platform_fee(&fx.admin, &150_u32);
+    client.set_fee(&fx.admin, &250_u32);
+    set_treasury(&fx, &treasury);
+
+    let primary_amount = 10_000_i128;
+    let secondary_amount = 5_000_i128;
+    let escrow_id = client.create_basket_escrow(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&primary.address, &secondary.address]),
+        &vec_i128(&fx.env, &[primary_amount, secondary_amount]),
+        &250_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+    primary.admin.mint(&fx.buyer, &primary_amount);
+    secondary.admin.mint(&fx.buyer, &secondary_amount);
+    client.fund_basket_escrow(&escrow_id, &fx.buyer);
+
+    let escrow = client.get_escrow(&escrow_id);
+    fx.env
+        .ledger()
+        .set_timestamp(escrow.dispute_deadline() + SHIPPING_WINDOW + 1);
+    client.auto_release(&escrow_id);
+
+    assert_eq!(
+        primary.token.balance(&fx.seller),
+        primary_amount - fee(primary_amount, 250) - fee(primary_amount, 150)
+    );
+    assert_eq!(
+        secondary.token.balance(&fx.seller),
+        secondary_amount - fee(secondary_amount, 250) - fee(secondary_amount, 150)
+    );
+    assert_eq!(primary.token.balance(&treasury), fee(primary_amount, 150));
+    assert_eq!(
+        secondary.token.balance(&treasury),
+        fee(secondary_amount, 150)
+    );
 }
 
 #[test]
