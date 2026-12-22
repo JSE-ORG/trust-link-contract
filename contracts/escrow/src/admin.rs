@@ -1945,24 +1945,19 @@ impl Escrow {
 
         // ── EFFECTS (state mutations) — must precede all external calls (CEI) ──
         let prev_state = escrow.state.clone();
+        let primary_amount = escrow.amount;
         escrow.state = EscrowState::Refunded;
+        escrow.amount = 0;
         let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
             .ok_or(ContractError::InvalidStateTransition)?;
         crate::internal::clear_delivery_proposal(&env, escrow_id);
 
-        // Issue #814 / #1057: when emergency_drain runs on a disputed escrow,
-        // escrow.amount has already been reduced by the arbitration fee in
-        // execute_resolution_transition, and that fee is tracked separately in
-        // DataKey::TotalArbitrationFees(token). The drained principal is
-        // therefore refunded to the buyer and counted through the single
-        // `record_escrow_refunded` helper exactly once per drain — the sharded
-        // TotalRefunded counter is a *count* of refunded escrows, not a sum of
-        // amounts, so it must not be incremented again for the fee portion.
-        // Fee volume lives in TotalArbitrationFees.
         record_escrow_refunded(&env, escrow_id)?;
 
         // ── INTERACTIONS (external token transfers) ──
-        payout(&env, &escrow.token, &buyer, escrow.amount);
+        if primary_amount > 0 {
+            payout(&env, &escrow.token, &buyer, primary_amount);
+        }
         payout_basket_tokens(&env, escrow_id, &buyer, None)?;
         clear_basket_token_amounts(&env, escrow_id)?;
 
@@ -1971,7 +1966,7 @@ impl Escrow {
             escrow_id,
             transition_index,
             escrow.token.clone(),
-            escrow.amount,
+            primary_amount,
         );
         Ok(())
     }
