@@ -59,7 +59,7 @@ get_storage_version() == STORAGE_VERSION  →  migrate() succeeds as a no-op
 Before upgrading, record `get_storage_version()` for the deployed contract.
 After `upgrade` and before `migrate`, query it again to confirm the previous
 schema version is still present. Then run `migrate` and query once more; the
-result must equal the release's `STORAGE_VERSION` (currently `2`). The
+result must equal the release's `STORAGE_VERSION` (currently `3`). The
 `scripts/migrate.sh` flow invokes `migrate` automatically, so run the final
 query after the script completes as well.
 
@@ -139,6 +139,7 @@ When a release does change the layout:
 |---|---|
 | Legacy -> v1 | Initialized contracts without a version marker are read as v1; no data is rewritten. |
 | v1 -> v2 | Folds the per-setting admin keys (`FeeCollector`, `Treasury`, `FeeConfig`, `PlatformFeeBps`, `AppealFeeBps`, `MinAmount`, `MaxAmount`, `DisputeTimeout`, `TtlExtensionLedgers`, `Paused`, `TokenAllowlistEnabled`, `ResolverStrict`, `RecoveryMode`) into one `DataKey::GlobalConfig` entry and deletes them. Until `migrate` runs, `read_global_config` falls back to the old keys, so an upgraded-but-unmigrated contract keeps working. |
+| v2 -> v3 | Drains the legacy instance-storage `TokenAllowlist` / `ApprovedResolvers` vectors into per-address persistent keys plus paged enumeration (O(1) membership lookups), removes any stale `DataKey::FeeCollector` instance key, and trims `UpgradeHistory` to the bounded ring buffer. The registry drains also run lazily on first allowlist/resolver access, so an upgraded-but-unmigrated contract keeps working. |
 
 ## What the tests cover
 

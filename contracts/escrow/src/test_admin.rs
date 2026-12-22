@@ -195,7 +195,7 @@ fn test_recovery_withdraw_blocked_on_pending_finalization() {
         EscrowState::PendingFinalization
     );
 
-    client.enable_recovery_mode(&admin);
+    crate::test_helpers::enable_recovery_mode_and_pause(&env, &client, &admin);
 
     let result = client.try_recovery_withdraw(&buyer, &pending_id);
     assert_eq!(result, Err(Ok(ContractError::InvalidState)));
@@ -918,7 +918,7 @@ fn test_recovery_withdraw_rejects_unassigned_buyer_and_unauthorized_caller() {
         3_600,
     );
 
-    client.enable_recovery_mode(&admin);
+    crate::test_helpers::enable_recovery_mode_and_pause(&env, &client, &admin);
 
     // Both unassigned escrows reject arbitrary callers (and even seller) with `EscrowHasNoBuyer`.
     assert_eq!(
@@ -1007,9 +1007,9 @@ fn test_seller_recovery_fallback_cancels_unassigned_escrow_while_paused() {
             .set(&DataKey::Escrow(custodied_id), &esc);
     });
 
-    // Pause contract AND activate recovery mode.
+    // Pause contract AND activate recovery mode (timelocked, issue #1460).
     client.pause_contract(&admin);
-    client.enable_recovery_mode(&admin);
+    crate::test_helpers::enable_recovery_mode_and_pause(&env, &client, &admin);
 
     // Intruder cannot cancel while paused (`ContractPaused`).
     assert_eq!(

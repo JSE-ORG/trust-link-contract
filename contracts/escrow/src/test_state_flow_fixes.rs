@@ -505,6 +505,7 @@ fn is_explicit_state_rejection(error: &ContractError) -> bool {
             | ContractError::DeliveryNotRecorded
             | ContractError::DisputeWindowStillOpen
             | ContractError::AppealWindowActive
+            | ContractError::AppealWindowClosed
     )
 }
 

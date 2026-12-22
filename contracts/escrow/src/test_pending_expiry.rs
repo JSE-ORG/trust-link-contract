@@ -259,7 +259,6 @@ fn test_ensure_funding_not_expired_helper_exercised_via_both_fund_paths() {
         &3600_u64,
         &None,
         &None, // expires_at
-        &None,
         &0_u64,
     );
 
@@ -302,7 +301,6 @@ fn test_ensure_funding_not_expired_helper_exercised_via_both_fund_paths() {
         &3600_u64,
         &None,
         &None, // expires_at
-        &None,
         &0_u64,
     );
 
@@ -358,7 +356,6 @@ fn test_ensure_funding_not_expired_helper_exercised_via_both_fund_paths() {
         &3600_u64,
         &None,
         &None, // expires_at
-        &None,
         &0_u64,
     );
 
@@ -424,7 +421,6 @@ fn test_ensure_funding_not_expired_helper_exercised_via_both_fund_paths() {
         &3600_u64,
         &None,
         &None, // expires_at
-        &None,
         &0_u64,
     );
 

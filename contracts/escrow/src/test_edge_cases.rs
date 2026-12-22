@@ -120,8 +120,8 @@ fn test_buyer_index_populated_on_cancel_by_buyer() {
 // (`fee = floor(amount * fee_bps / 10_000)`) and the payout is derived as
 // `net = amount - fee`. The truncated sub-stroop remainder therefore accrues to
 // the payout recipient rather than being stranded, so `net + fee == amount`
-// holds for every amount — divisible or not. The fee is forwarded directly to
-// the configured fee collector at payout time; the contract never retains it.
+// holds for every amount — divisible or not. The fee is accumulated for the
+// configured fee collector to claim; it is not lost as rounding dust.
 // ---------------------------------------------------------------------------
 
 /// Amounts where `amount * fee_bps` is NOT divisible by 10_000, so naive

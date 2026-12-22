@@ -33,7 +33,7 @@ fn read_timelock_delay(env: &Env) -> u64 {
     env.storage()
         .instance()
         .get(&DataKey::AdminTimelockDelay)
-        .unwrap_or(ADMIN_TIMELOCK_DELAY_SECONDS)
+        .unwrap_or_else(|| storage::read_global_config(env).timelock_delay)
 }
 
 /// Computes the domain-separated hash that binds a timelock proposal to its
@@ -94,7 +94,9 @@ fn queue_timelock_op_with_min_delay(
 
     let now = env.ledger().timestamp();
     let delay = read_timelock_delay(env).max(min_delay);
-    let ready_at = now + delay;
+    let ready_at = now
+        .checked_add(delay)
+        .ok_or(ContractError::ArithmeticOverflow)?;
 
     let params_hash = compute_proposal_hash(env, operation, &params);
     let proposal = TimelockProposal {
@@ -162,9 +164,11 @@ fn execute_timelock_op(
 }
 
 /// Purges every queued timelock proposal when the admin key rotates (#1234).
+/// This is the sole rotation invalidation mechanism alongside the
+/// `proposal.proposer == current_admin` check in `execute_timelock_op`.
 ///
 /// The numeric discriminants are append-only (see [`TimelockOperation`]), so
-/// iterating `1..=SetTimelockDelay` covers all currently queued operations;
+/// iterating `1..=EnableRecoveryMode` covers all currently queued operations;
 /// bump the upper bound when a new variant is appended. A `TimelockCancelled`
 /// event is emitted for each removed proposal so indexers can immediately
 /// update governance status for the old key.
@@ -175,7 +179,9 @@ fn execute_timelock_op(
 /// make the cancellation observable. `canceller` is the incoming admin (the
 /// party whose rotation causes the purge).
 fn clear_all_timelock_proposals(env: &Env, canceller: &Address) {
-    for operation in 1..=(TimelockOperation::SetTimelockDelay as u32) {
+    // `EnableRecoveryMode` is the highest discriminant; bump this bound when
+    // appending further `TimelockOperation` variants.
+    for operation in 1..=(TimelockOperation::EnableRecoveryMode as u32) {
         if let Some(proposal) = storage::read_timelock_proposal(env, operation) {
             storage::remove_timelock_proposal(env, operation);
             env.storage()
@@ -251,6 +257,46 @@ mod tests {
             queue_timelock_op(&env, &admin, 999, params)
         });
         assert_eq!(res_invalid, Err(ContractError::InvalidOperation));
+    }
+
+    #[test]
+    fn get_timelock_op_returns_pending_proposal() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let fee_collector = Address::generate(&env);
+        let next_admin = Address::generate(&env);
+        let contract_id = env.register(Escrow, ());
+        let client = crate::EscrowClient::new(&env, &contract_id);
+        client.initialize(&admin, &fee_collector, &0_u32);
+        client.queue_set_admin(&admin, &next_admin);
+
+        let proposal = client
+            .get_timelock_op(&(TimelockOperation::SetAdmin as u32))
+            .expect("queued admin proposal should be available");
+        assert_eq!(proposal.operation, TimelockOperation::SetAdmin);
+        assert_eq!(proposal.proposer, admin);
+        assert!(proposal.ready_at >= proposal.queued_at);
+        assert!(client
+            .get_timelock_op(&(TimelockOperation::Upgrade as u32))
+            .is_none());
+    }
+
+    #[test]
+    fn queue_timelock_op_returns_overflow_when_ready_at_wraps() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let fee_collector = Address::generate(&env);
+        let contract_id = env.register(Escrow, ());
+        let client = crate::EscrowClient::new(&env, &contract_id);
+        client.initialize(&admin, &fee_collector, &0_u32);
+
+        env.ledger().set_timestamp(u64::MAX - 10);
+        let res = client.try_queue_set_platform_fee(&admin, &50_u32);
+        assert_eq!(res, Err(Ok(ContractError::ArithmeticOverflow)));
     }
 
     #[test]
@@ -557,13 +603,16 @@ impl Escrow {
                 ..defaults
             },
         );
-        env.storage()
-            .instance()
-            .set(&DataKey::TokenAllowlist, &deduped_tokens);
         env.storage().instance().set(&DataKey::EscrowCounter, &1u64);
         env.storage()
             .instance()
             .set(&DataKey::StorageVersion, &STORAGE_VERSION);
+
+        // Issue #1463: genesis allowlist entries go straight into the
+        // per-address membership keys + paged enumeration.
+        for token in deduped_tokens.iter() {
+            storage::set_token_allowlisted(&env, &token, true);
+        }
 
         emit_contract_initialized(&env, admin, fee_collector, fee_bps);
         emit_allowlist_toggled(&env, true);
@@ -603,6 +652,13 @@ impl Escrow {
                     // fall back to the legacy keys.
                     storage::migrate_legacy_global_config(&env);
                 }
+                2 => {
+                    // v2 -> v3 (issues #1458, #1463): drain the legacy
+                    // instance-storage allowlist/resolver vectors into the
+                    // per-address membership keys + paged enumeration, and
+                    // trim `UpgradeHistory` to the ring-buffer bound.
+                    storage::migrate_legacy_registries(&env);
+                }
                 _ => return Err(ContractError::InvalidOperation),
             }
             version += 1;
@@ -634,6 +690,7 @@ impl Escrow {
     /// Reverts with `InvalidAddress` if `new_collector` is the zero address or
     /// the current admin, or `SameAddress` if it already is the active
     /// collector. Emits `emit_fee_collector_pending`.
+    #[cfg(any(test, feature = "testutils"))]
     pub fn set_fee_collector(env: Env, new_collector: Address) -> Result<(), ContractError> {
         let admin = require_admin(&env)?;
         admin.require_auth();
@@ -669,9 +726,11 @@ impl Escrow {
             .fee_collector
             .ok_or(ContractError::NotAuthorized)?;
 
-        env.storage()
-            .instance()
-            .set(&DataKey::FeeCollector, &pending);
+        // #1457: `GlobalConfig.fee_collector` is the single source of truth.
+        // The legacy `DataKey::FeeCollector` instance key is obsolete —
+        // `migrate` deletes it — so clear any stale copy instead of writing it
+        // back, and drop the consumed pending slot.
+        env.storage().instance().remove(&DataKey::FeeCollector);
         env.storage()
             .instance()
             .remove(&DataKey::PendingFeeCollector);
@@ -685,6 +744,7 @@ impl Escrow {
     /// as `PendingTreasury`. The active treasury stays unchanged until the
     /// proposed address calls `accept_treasury`, preventing accidental loss from
     /// typos or mistaken admin input.
+    #[cfg(any(test, feature = "testutils"))]
     pub fn set_treasury(env: Env, new_treasury: Address) -> Result<(), ContractError> {
         let admin = require_admin(&env)?;
         admin.require_auth();
@@ -727,6 +787,7 @@ impl Escrow {
     /// `ArbitrationFeeExceedsMax` if `fee_bps` exceeds `MAX_ARBITRATION_FEE_BPS`, or
     /// with the combined-fee cap if `protocol_fee_bps + fee_bps` would
     /// exceed `MAX_COMBINED_FEE_BPS`. Emits `arbitration_fee_updated`.
+    #[cfg(any(test, feature = "testutils"))]
     pub fn set_arbitration_fee(
         env: Env,
         caller: Address,
@@ -777,6 +838,7 @@ impl Escrow {
         caller: Address,
         fee_bps: u32,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_appeal_fee")?;
         let mut params = Vec::new(&env);
         params.push_back(fee_bps.into_val(&env));
         queue_timelock_op(
@@ -792,6 +854,7 @@ impl Escrow {
         caller: Address,
         fee_bps: u32,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_appeal_fee")?;
         let mut params = Vec::new(&env);
         params.push_back(fee_bps.into_val(&env));
         let _proposal =
@@ -809,31 +872,52 @@ impl Escrow {
         is_recovery_mode(&env)
     }
 
-    /// Enables recovery mode: graceful-shutdown flag that opens the
-    /// `recovery_withdraw` escape hatch so buyers can reclaim custodied funds
-    /// without going through the standard state machine — e.g. after a
-    /// protocol sunset or an unpatchable vulnerability where a plain `Paused`
-    /// state would trap funds indefinitely.
+    /// Queues enabling recovery mode behind the standard admin timelock
+    /// (issue #1460). Recovery mode opens the `recovery_withdraw` escape hatch
+    /// so buyers can reclaim custodied funds without going through the
+    /// standard state machine — e.g. after a protocol sunset or an
+    /// unpatchable vulnerability where a plain `Paused` state would trap
+    /// funds indefinitely.
     ///
-    /// Immediate (not timelocked) and admin-only: recovery is an emergency
-    /// path, so it must be usable the moment the admin decides the protocol
-    /// cannot continue safely. Pair with `queue_pause_contract` /
-    /// `execute_pause_contract` to halt new escrows while users exit.
-    /// Emits `recovery_mode_updated` with `enabled = true`.
-    pub fn enable_recovery_mode(env: Env, caller: Address) -> Result<(), ContractError> {
-        caller.require_auth();
-        let admin = require_admin(&env)?;
-        if caller != admin {
-            return Err(ContractError::NotAuthorized);
-        }
+    /// Because `recovery_withdraw` moves custodied funds, activation is no
+    /// longer instantaneous: the admin must queue this operation and let the
+    /// configured timelock delay elapse before calling
+    /// `execute_enable_recovery_mode`, giving users advance warning. The
+    /// contract must additionally be globally paused before any withdrawal
+    /// can run. `disable_recovery_mode` stays immediate so the escape hatch
+    /// can always be closed quickly. Emits the standard timelock events.
+    pub fn queue_enable_recovery_mode(env: Env, caller: Address) -> Result<(), ContractError> {
+        let params = Vec::new(&env);
+        queue_timelock_op(
+            &env,
+            &caller,
+            TimelockOperation::EnableRecoveryMode as u32,
+            params,
+        )
+    }
+
+    /// Executes a matured `queue_enable_recovery_mode` proposal, flipping the
+    /// recovery-mode flag on. Callable by any keeper once `ready_at` has
+    /// passed, exactly like every other timelocked admin operation. Emits
+    /// `recovery_mode_updated` with `enabled = true`, attributed to the
+    /// proposing admin.
+    pub fn execute_enable_recovery_mode(env: Env, caller: Address) -> Result<(), ContractError> {
+        let proposal = execute_timelock_op(
+            &env,
+            &caller,
+            TimelockOperation::EnableRecoveryMode,
+            Vec::new(&env),
+        )?;
         write_recovery_mode(&env, true);
-        emit_recovery_mode_updated(&env, true, caller);
+        emit_recovery_mode_updated(&env, true, proposal.proposer);
         Ok(())
     }
 
     /// Disables recovery mode, closing the `recovery_withdraw` escape hatch
     /// and restoring the standard state machine as the only exit path.
-    /// Admin-only. Emits `recovery_mode_updated` with `enabled = false`.
+    /// Admin-only and deliberately *not* timelocked (issue #1460): closing the
+    /// escape hatch is always safe, so it must remain fast even mid-incident.
+    /// Emits `recovery_mode_updated` with `enabled = false`.
     pub fn disable_recovery_mode(env: Env, caller: Address) -> Result<(), ContractError> {
         caller.require_auth();
         let admin = require_admin(&env)?;
@@ -846,22 +930,27 @@ impl Escrow {
     }
 
     /// Buyer reclaims escrowed funds while recovery mode is enabled (issue
-    /// #914). Deliberately bypasses the contract pause flag and the standard
-    /// state machine: any escrow holding buyer funds (`Funded`, `Shipped`,
-    /// `Disputed`, or `RefundRequested`) transitions to `Refunded` and pays
-    /// the principal plus any basket tokens to the buyer.
+    /// #914). Bypasses the standard state machine — any escrow holding buyer
+    /// funds (`Funded`, `Shipped`, `Disputed`, or `RefundRequested`)
+    /// transitions to `Refunded` and pays the principal plus any basket
+    /// tokens to the buyer — but since issue #1460 it requires the contract
+    /// to be **globally paused** first, so a compromised admin key cannot
+    /// drain live escrows without the pause having been publicly queued and
+    /// executed through the timelock as well.
     ///
     /// `PendingFinalization` is explicitly excluded (issue #1204): a resolver
     /// has already ruled and the appeal window is open, so the dispute must
     /// run through `finalize_dispute` / `appeal_dispute`.
     ///
-    /// Reverts with `NotInRecoveryMode` unless the admin has called
-    /// `enable_recovery_mode`, with `EscrowHasNoBuyer` if the escrow has no
+    /// Reverts with `NotInRecoveryMode` unless the admin has executed
+    /// `execute_enable_recovery_mode`, with `ContractNotPaused` while the
+    /// contract is not paused, with `EscrowHasNoBuyer` if the escrow has no
     /// assigned buyer (`buyer: None`, issue #1298), with `NotAuthorizedBuyer`
     /// if `caller` is not the assigned buyer, or with `InvalidState` (or the
     /// matching terminal-state error) for `PendingFinalization` and for escrows
     /// holding no buyer funds (`Pending`, `Completed`, `Refunded`, `Canceled`,
-    /// `Expired`).
+    /// `Expired`). A second withdrawal on the same escrow fails with the
+    /// terminal-state error, so funds cannot be pulled twice.
     /// Emits `recovery_withdraw`.
     pub fn recovery_withdraw(
         env: Env,
@@ -871,6 +960,16 @@ impl Escrow {
         caller.require_auth();
         if !is_recovery_mode(&env) {
             return Err(ContractError::NotInRecoveryMode);
+        }
+        // Issue #1460: recovery withdrawals are only available while the
+        // contract is globally paused, mirroring `emergency_drain`. This makes
+        // a rug-pull require both the timelocked recovery-mode activation and
+        // a paused contract — two publicly visible governance steps.
+        let paused = storage::read_global_config(&env).state_flags
+            & crate::types::GLOBAL_CONFIG_FLAG_PAUSED
+            != 0;
+        if !paused {
+            return Err(ContractError::ContractNotPaused);
         }
 
         let mut escrow = load_escrow(&env, escrow_id)?;
@@ -932,6 +1031,7 @@ impl Escrow {
         let amount = escrow.amount;
         payout(&env, &escrow.token, &assigned_buyer, amount);
         payout_basket_tokens(&env, escrow_id, &assigned_buyer, None)?;
+        clear_basket_token_amounts(&env, escrow_id)?;
 
         emit_recovery_withdraw(&env, escrow_id, transition_index, assigned_buyer, amount);
         Ok(())
@@ -941,6 +1041,7 @@ impl Escrow {
     /// While enabled, `create_escrow` and related entry points reject any
     /// `token` not present in `get_allowed_tokens`. Emits
     /// `allowlist_toggled`.
+    #[cfg(any(test, feature = "testutils"))]
     pub fn set_token_allowlist_enabled(
         env: Env,
         caller: Address,
@@ -963,12 +1064,10 @@ impl Escrow {
         Ok(())
     }
 
-    /// Returns the full list of allowlisted tokens.
+    /// Returns the full list of allowlisted tokens in insertion order,
+    /// reassembled from the paged persistent registry (issue #1463).
     pub fn get_allowed_tokens(env: Env) -> soroban_sdk::Vec<Address> {
-        env.storage()
-            .instance()
-            .get(&DataKey::TokenAllowlist)
-            .unwrap_or(soroban_sdk::Vec::new(&env))
+        storage::read_allowed_tokens(&env)
     }
 
     pub fn get_platform_fee_bps(env: Env) -> u32 {
@@ -1002,6 +1101,7 @@ impl Escrow {
     /// Adds `token` to the allowlist. Only callable by admin. A no-op
     /// (returns `Ok`) if the token is already present. Emits
     /// `token_allowlist_updated` with `allowed = true`.
+    #[cfg(any(test, feature = "testutils"))]
     pub fn add_allowed_token(
         env: Env,
         caller: Address,
@@ -1013,20 +1113,12 @@ impl Escrow {
             return Err(ContractError::NotAuthorized);
         }
 
-        let mut allowlist: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::TokenAllowlist)
-            .unwrap_or(soroban_sdk::Vec::new(&env));
-
-        if crate::internal::contains(&allowlist, &token) {
+        // Issue #1463: membership lives in per-address persistent keys with a
+        // paged enumeration; no instance-storage vector is rebuilt.
+        if storage::is_token_allowlisted(&env, &token) {
             return Ok(());
         }
-
-        allowlist.push_back(token.clone());
-        env.storage()
-            .instance()
-            .set(&DataKey::TokenAllowlist, &allowlist);
+        storage::set_token_allowlisted(&env, &token, true);
 
         emit_token_allowlist_updated(&env, token, true);
         Ok(())
@@ -1035,6 +1127,7 @@ impl Escrow {
     /// Removes `token` from the allowlist. Only callable by admin. Reverts
     /// with `TokenNotAllowed` if the token is not currently allowlisted.
     /// Emits `token_allowlist_updated` with `allowed = false`.
+    #[cfg(any(test, feature = "testutils"))]
     pub fn remove_allowed_token(
         env: Env,
         caller: Address,
@@ -1046,25 +1139,10 @@ impl Escrow {
             return Err(ContractError::NotAuthorized);
         }
 
-        let allowlist: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::TokenAllowlist)
-            .unwrap_or(soroban_sdk::Vec::new(&env));
-
-        if !crate::internal::contains(&allowlist, &token) {
+        if !storage::is_token_allowlisted(&env, &token) {
             return Err(ContractError::TokenNotAllowed);
         }
-
-        let mut new_allowlist = soroban_sdk::Vec::new(&env);
-        for allowed_token in allowlist.iter() {
-            if allowed_token != token {
-                new_allowlist.push_back(allowed_token);
-            }
-        }
-        env.storage()
-            .instance()
-            .set(&DataKey::TokenAllowlist, &new_allowlist);
+        storage::set_token_allowlisted(&env, &token, false);
 
         emit_token_allowlist_updated(&env, token, false);
         Ok(())
@@ -1092,12 +1170,20 @@ impl Escrow {
         Ok(())
     }
 
+    /// Returns the currently queued proposal for a timelocked operation.
+    /// Unknown operation IDs and operations without a pending proposal return
+    /// `None`. This is a read-only query and does not require authorization.
+    pub fn get_timelock_op(env: Env, operation: u32) -> Option<TimelockProposal> {
+        storage::read_timelock_proposal(&env, operation)
+    }
+
     // 1. SetAdmin
     pub fn queue_set_admin(
         env: Env,
         caller: Address,
         new_admin: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_admin")?;
         // #1246: Reject self-assignment before consuming the timelock slot.
         let current_admin = require_admin(&env)?;
         if new_admin == current_admin {
@@ -1113,6 +1199,7 @@ impl Escrow {
         caller: Address,
         new_admin: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_admin")?;
         let mut params = Vec::new(&env);
         params.push_back(new_admin.into_val(&env));
         let _proposal = execute_timelock_op(&env, &caller, TimelockOperation::SetAdmin, params)?;
@@ -1163,6 +1250,11 @@ impl Escrow {
 
         // #1245: Append an immutable upgrade record to the on-chain audit ledger
         // before executing the upgrade so the record reflects the state that
+        // is about to become active. #1458: the history is a bounded ring
+        // buffer (`MAX_UPGRADE_HISTORY_RECORDS`), so appends stay O(1) and can
+        // never outgrow Soroban's per-entry serialization budget; TTL is
+        // extended inside the helper so the log does not silently expire.
+        storage::append_upgrade_record(&env, &new_wasm_hash, &admin);
         // is about to become active.
         let version = {
             let mut history: soroban_sdk::Vec<crate::types::UpgradeRecord> = env
@@ -1199,7 +1291,6 @@ impl Escrow {
         env.deployer()
             .update_current_contract(soroban_sdk::ContractExecutable::Wasm(new_wasm_hash.clone()));
         emit_contract_upgraded(&env, admin, new_wasm_hash);
-        let _ = version; // version is embedded in the history record
         Ok(())
     }
 
@@ -1306,6 +1397,8 @@ impl Escrow {
         caller: Address,
         treasury: Address,
     ) -> Result<(), ContractError> {
+        let _ = validate_treasury_change(&env, &treasury)?;
+        ensure_admin_action_not_paused(&env, "queue_set_treasury")?;
         let mut params = Vec::new(&env);
         params.push_back(treasury.into_val(&env));
         queue_timelock_op(&env, &caller, TimelockOperation::SetTreasury as u32, params)
@@ -1316,6 +1409,7 @@ impl Escrow {
         caller: Address,
         treasury: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_treasury")?;
         let mut params = Vec::new(&env);
         params.push_back(treasury.into_val(&env));
         let _proposal = execute_timelock_op(&env, &caller, TimelockOperation::SetTreasury, params)?;
@@ -1341,6 +1435,7 @@ impl Escrow {
         caller: Address,
         new_collector: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_fee_collector")?;
         let mut params = Vec::new(&env);
         params.push_back(new_collector.into_val(&env));
         queue_timelock_op(
@@ -1356,6 +1451,7 @@ impl Escrow {
         caller: Address,
         new_collector: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_fee_collector")?;
         let mut params = Vec::new(&env);
         params.push_back(new_collector.into_val(&env));
         let _proposal =
@@ -1376,6 +1472,7 @@ impl Escrow {
         caller: Address,
         ledgers: u32,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_ttl_extension")?;
         let mut params = Vec::new(&env);
         params.push_back(ledgers.into_val(&env));
         queue_timelock_op(
@@ -1391,6 +1488,7 @@ impl Escrow {
         caller: Address,
         ledgers: u32,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_ttl_extension")?;
         let mut params = Vec::new(&env);
         params.push_back(ledgers.into_val(&env));
         let proposal =
@@ -1413,6 +1511,7 @@ impl Escrow {
         min_amount: i128,
         max_amount: i128,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_amount_limits")?;
         let mut params = Vec::new(&env);
         params.push_back(min_amount.into_val(&env));
         params.push_back(max_amount.into_val(&env));
@@ -1421,7 +1520,8 @@ impl Escrow {
             &caller,
             TimelockOperation::SetAmountLimits as u32,
             params,
-        )
+        )?;
+        validate_amount_limits(min_amount, max_amount)
     }
 
     pub fn execute_set_amount_limits(
@@ -1430,15 +1530,14 @@ impl Escrow {
         min_amount: i128,
         max_amount: i128,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_amount_limits")?;
         let mut params = Vec::new(&env);
         params.push_back(min_amount.into_val(&env));
         params.push_back(max_amount.into_val(&env));
         let proposal =
             execute_timelock_op(&env, &caller, TimelockOperation::SetAmountLimits, params)?;
 
-        if min_amount <= 0 || max_amount <= min_amount {
-            return Err(ContractError::InvalidAmount);
-        }
+        validate_amount_limits(min_amount, max_amount)?;
         let config = storage::read_global_config(&env);
         let (old_min_amount, old_max_amount) = (config.min_amount, config.max_amount);
 
@@ -1467,6 +1566,7 @@ impl Escrow {
         caller: Address,
         resolver: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_add_approved_resolver")?;
         let mut params = Vec::new(&env);
         params.push_back(resolver.into_val(&env));
         queue_timelock_op(
@@ -1482,6 +1582,7 @@ impl Escrow {
         caller: Address,
         resolver: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_add_approved_resolver")?;
         let mut params = Vec::new(&env);
         params.push_back(resolver.into_val(&env));
         let proposal = execute_timelock_op(
@@ -1491,18 +1592,11 @@ impl Escrow {
             params,
         )?;
 
-        let mut approved: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::ApprovedResolvers)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-        if crate::internal::contains(&approved, &resolver) {
+        // Issue #1463: O(1) per-address membership keys + paged enumeration.
+        if storage::is_resolver_approved(&env, &resolver) {
             return Ok(());
         }
-        approved.push_back(resolver.clone());
-        env.storage()
-            .instance()
-            .set(&DataKey::ApprovedResolvers, &approved);
+        storage::set_resolver_approved(&env, &resolver, true);
         emit_resolver_approved(&env, resolver, proposal.proposer);
         Ok(())
     }
@@ -1513,6 +1607,7 @@ impl Escrow {
         caller: Address,
         resolver: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_remove_approved_resolver")?;
         let mut params = Vec::new(&env);
         params.push_back(resolver.into_val(&env));
         queue_timelock_op(
@@ -1528,6 +1623,7 @@ impl Escrow {
         caller: Address,
         resolver: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_remove_approved_resolver")?;
         let mut params = Vec::new(&env);
         params.push_back(resolver.into_val(&env));
         let proposal = execute_timelock_op(
@@ -1537,23 +1633,11 @@ impl Escrow {
             params,
         )?;
 
-        let approved: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::ApprovedResolvers)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-        if !crate::internal::contains(&approved, &resolver) {
+        // Issue #1463: O(1) per-address membership keys + paged enumeration.
+        if !storage::is_resolver_approved(&env, &resolver) {
             return Err(ContractError::InvalidAddress);
         }
-        let mut new_approved = soroban_sdk::Vec::new(&env);
-        for existing in approved.iter() {
-            if existing != resolver {
-                new_approved.push_back(existing);
-            }
-        }
-        env.storage()
-            .instance()
-            .set(&DataKey::ApprovedResolvers, &new_approved);
+        storage::set_resolver_approved(&env, &resolver, false);
         emit_resolver_removed(&env, resolver, proposal.proposer);
         Ok(())
     }
@@ -1564,6 +1648,7 @@ impl Escrow {
         caller: Address,
         strict: bool,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_resolver_strict")?;
         let mut params = Vec::new(&env);
         params.push_back(strict.into_val(&env));
         queue_timelock_op(
@@ -1579,6 +1664,7 @@ impl Escrow {
         caller: Address,
         strict: bool,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_resolver_strict")?;
         let mut params = Vec::new(&env);
         params.push_back(strict.into_val(&env));
         let proposal =
@@ -1604,6 +1690,7 @@ impl Escrow {
         caller: Address,
         enabled: bool,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_allowlist_enabled")?;
         let mut params = Vec::new(&env);
         params.push_back(enabled.into_val(&env));
         queue_timelock_op(
@@ -1619,6 +1706,7 @@ impl Escrow {
         caller: Address,
         enabled: bool,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_allowlist_enabled")?;
         let mut params = Vec::new(&env);
         params.push_back(enabled.into_val(&env));
         let _proposal = execute_timelock_op(
@@ -1645,6 +1733,7 @@ impl Escrow {
         caller: Address,
         token: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_add_allowed_token")?;
         let mut params = Vec::new(&env);
         params.push_back(token.into_val(&env));
         queue_timelock_op(
@@ -1660,23 +1749,17 @@ impl Escrow {
         caller: Address,
         token: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_add_allowed_token")?;
         let mut params = Vec::new(&env);
         params.push_back(token.into_val(&env));
         let _proposal =
             execute_timelock_op(&env, &caller, TimelockOperation::AddAllowedToken, params)?;
 
-        let mut allowlist: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::TokenAllowlist)
-            .unwrap_or(soroban_sdk::Vec::new(&env));
-        if crate::internal::contains(&allowlist, &token) {
+        // Issue #1463: O(1) per-address membership keys + paged enumeration.
+        if storage::is_token_allowlisted(&env, &token) {
             return Ok(());
         }
-        allowlist.push_back(token.clone());
-        env.storage()
-            .instance()
-            .set(&DataKey::TokenAllowlist, &allowlist);
+        storage::set_token_allowlisted(&env, &token, true);
         emit_token_allowlist_updated(&env, token, true);
         Ok(())
     }
@@ -1687,6 +1770,7 @@ impl Escrow {
         caller: Address,
         token: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_remove_allowed_token")?;
         let mut params = Vec::new(&env);
         params.push_back(token.into_val(&env));
         queue_timelock_op(
@@ -1702,34 +1786,24 @@ impl Escrow {
         caller: Address,
         token: Address,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_remove_allowed_token")?;
         let mut params = Vec::new(&env);
         params.push_back(token.into_val(&env));
         let _proposal =
             execute_timelock_op(&env, &caller, TimelockOperation::RemoveAllowedToken, params)?;
 
-        let allowlist: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::TokenAllowlist)
-            .unwrap_or(soroban_sdk::Vec::new(&env));
-        if !crate::internal::contains(&allowlist, &token) {
+        // Issue #1463: O(1) per-address membership keys + paged enumeration.
+        if !storage::is_token_allowlisted(&env, &token) {
             return Err(ContractError::TokenNotAllowed);
         }
-        let mut new_allowlist = soroban_sdk::Vec::new(&env);
-        for allowed_token in allowlist.iter() {
-            if allowed_token != token {
-                new_allowlist.push_back(allowed_token);
-            }
-        }
-        env.storage()
-            .instance()
-            .set(&DataKey::TokenAllowlist, &new_allowlist);
+        storage::set_token_allowlisted(&env, &token, false);
         emit_token_allowlist_updated(&env, token, false);
         Ok(())
     }
 
     // 16. PauseContract
     pub fn queue_pause_contract(env: Env, caller: Address) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_pause_contract")?;
         let params = Vec::new(&env);
         queue_timelock_op(
             &env,
@@ -1740,6 +1814,7 @@ impl Escrow {
     }
 
     pub fn execute_pause_contract(env: Env, caller: Address) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_pause_contract")?;
         execute_timelock_op(
             &env,
             &caller,
@@ -1757,6 +1832,7 @@ impl Escrow {
 
     // 17. UnpauseContract
     pub fn queue_unpause_contract(env: Env, caller: Address) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_unpause_contract")?;
         let params = Vec::new(&env);
         queue_timelock_op(
             &env,
@@ -1767,6 +1843,7 @@ impl Escrow {
     }
 
     pub fn execute_unpause_contract(env: Env, caller: Address) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_unpause_contract")?;
         execute_timelock_op(
             &env,
             &caller,
@@ -1788,6 +1865,7 @@ impl Escrow {
         caller: Address,
         max_appeals: u32,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_max_appeals")?;
         let mut params = Vec::new(&env);
         params.push_back(max_appeals.into_val(&env));
         queue_timelock_op(
@@ -1803,6 +1881,7 @@ impl Escrow {
         caller: Address,
         max_appeals: u32,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_max_appeals")?;
         let mut params = Vec::new(&env);
         params.push_back(max_appeals.into_val(&env));
         let _proposal =
@@ -1830,6 +1909,7 @@ impl Escrow {
         caller: Address,
         max_basket_size: u32,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_max_basket_size")?;
         let mut params = Vec::new(&env);
         params.push_back(max_basket_size.into_val(&env));
         queue_timelock_op(
@@ -1845,6 +1925,7 @@ impl Escrow {
         caller: Address,
         max_basket_size: u32,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_max_basket_size")?;
         let mut params = Vec::new(&env);
         params.push_back(max_basket_size.into_val(&env));
         let _proposal =
@@ -1934,32 +2015,28 @@ impl Escrow {
 
         // ── EFFECTS (state mutations) — must precede all external calls (CEI) ──
         let prev_state = escrow.state.clone();
+        let primary_amount = escrow.amount;
         escrow.state = EscrowState::Refunded;
+        escrow.amount = 0;
         let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
             .ok_or(ContractError::InvalidStateTransition)?;
         crate::internal::clear_delivery_proposal(&env, escrow_id);
 
-        // Issue #814 / #1057: when emergency_drain runs on a disputed escrow,
-        // escrow.amount has already been reduced by the arbitration fee in
-        // execute_resolution_transition, and that fee is tracked separately in
-        // DataKey::TotalArbitrationFees(token). The drained principal is
-        // therefore refunded to the buyer and counted through the single
-        // `record_escrow_refunded` helper exactly once per drain — the sharded
-        // TotalRefunded counter is a *count* of refunded escrows, not a sum of
-        // amounts, so it must not be incremented again for the fee portion.
-        // Fee volume lives in TotalArbitrationFees.
         record_escrow_refunded(&env, escrow_id)?;
 
         // ── INTERACTIONS (external token transfers) ──
-        payout(&env, &escrow.token, &buyer, escrow.amount);
+        if primary_amount > 0 {
+            payout(&env, &escrow.token, &buyer, primary_amount);
+        }
         payout_basket_tokens(&env, escrow_id, &buyer, None)?;
+        clear_basket_token_amounts(&env, escrow_id)?;
 
         crate::events::emit_emergency_drain(
             &env,
             escrow_id,
             transition_index,
             escrow.token.clone(),
-            escrow.amount,
+            primary_amount,
         );
         Ok(())
     }
@@ -2142,6 +2219,7 @@ impl Escrow {
     /// mandatory governance delay.
     ///
     /// Only callable by admin.
+    #[cfg(any(test, feature = "testutils"))]
     pub fn set_timelocked_unpause_only(
         env: Env,
         caller: Address,
@@ -2174,6 +2252,7 @@ impl Escrow {
         if caller != admin {
             return Err(ContractError::NotAuthorized);
         }
+        validate_amount_limits(min, max)?;
         let config = storage::read_global_config(&env);
         let (old_min_amount, old_max_amount) = (config.min_amount, config.max_amount);
         storage::write_global_config(
@@ -2224,16 +2303,9 @@ impl Escrow {
         if caller != admin {
             return Err(ContractError::NotAuthorized);
         }
-        let mut approved: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::ApprovedResolvers)
-            .unwrap_or(soroban_sdk::Vec::new(&env));
-        if !crate::internal::contains(&approved, &resolver) {
-            approved.push_back(resolver.clone());
-            env.storage()
-                .instance()
-                .set(&DataKey::ApprovedResolvers, &approved);
+        // Issue #1463: O(1) per-address membership keys + paged enumeration.
+        if !storage::is_resolver_approved(&env, &resolver) {
+            storage::set_resolver_approved(&env, &resolver, true);
             emit_resolver_approved(&env, resolver, caller);
         }
         Ok(())
@@ -2250,29 +2322,12 @@ impl Escrow {
         if caller != admin {
             return Err(ContractError::NotAuthorized);
         }
-        let approved: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::ApprovedResolvers)
-            .unwrap_or(soroban_sdk::Vec::new(&env));
-        if !crate::internal::contains(&approved, &resolver) {
+        // Issue #1463: O(1) per-address membership keys + paged enumeration.
+        if !storage::is_resolver_approved(&env, &resolver) {
             return Err(ContractError::InvalidAddress);
         }
-        let mut new_approved = soroban_sdk::Vec::new(&env);
-        let mut removed = false;
-        for a in approved.iter() {
-            if a != resolver {
-                new_approved.push_back(a);
-            } else {
-                removed = true;
-            }
-        }
-        env.storage()
-            .instance()
-            .set(&DataKey::ApprovedResolvers, &new_approved);
-        if removed {
-            emit_resolver_removed(&env, resolver, caller);
-        }
+        storage::set_resolver_approved(&env, &resolver, false);
+        emit_resolver_removed(&env, resolver, caller);
         Ok(())
     }
 
@@ -2319,12 +2374,8 @@ impl Escrow {
             ));
         }
 
-        let approved: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::ApprovedResolvers)
-            .unwrap_or(soroban_sdk::Vec::new(&env));
-        if !crate::internal::contains(&approved, &replacement_resolver) {
+        // Issue #1463: O(1) per-address membership check.
+        if !storage::is_resolver_approved(&env, &replacement_resolver) {
             return Err(ContractError::UnauthorizedResolver);
         }
 
@@ -2369,10 +2420,7 @@ impl Escrow {
 
     #[cfg(any(test, feature = "testutils"))]
     pub fn get_approved_resolvers(env: Env) -> soroban_sdk::Vec<Address> {
-        env.storage()
-            .instance()
-            .get(&DataKey::ApprovedResolvers)
-            .unwrap_or(soroban_sdk::Vec::new(&env))
+        storage::read_approved_resolvers(&env)
     }
 
     #[cfg(any(test, feature = "testutils"))]
@@ -2444,6 +2492,7 @@ impl Escrow {
     /// treasury is configured, settlement paths compute a zero platform fee
     /// and skip the treasury transfer entirely, so payouts never fail; the
     /// configured `fee` simply takes effect once a treasury is installed.
+    #[cfg(any(test, feature = "testutils"))]
     pub fn set_platform_fee(env: Env, caller: Address, fee: u32) -> Result<(), ContractError> {
         ensure_admin_action_not_paused(&env, "set_platform_fee")?;
         let admin = require_admin(&env)?;
@@ -2476,6 +2525,7 @@ impl Escrow {
         caller: Address,
         delay_seconds: u64,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "queue_set_timelock_delay")?;
         if !(MIN_TIMELOCK_DELAY_SECONDS..=MAX_TIMELOCK_DELAY_SECONDS).contains(&delay_seconds) {
             return Err(ContractError::InvalidTimelockDelay);
         }
@@ -2502,6 +2552,7 @@ impl Escrow {
         caller: Address,
         delay_seconds: u64,
     ) -> Result<(), ContractError> {
+        ensure_admin_action_not_paused(&env, "execute_set_timelock_delay")?;
         let mut params = Vec::new(&env);
         params.push_back(delay_seconds.into_val(&env));
         let proposal =

@@ -163,8 +163,12 @@ from `GlobalConfig` at creation time. A secondary token below the minimum
 returns `AmountBelowMinimum`; above the maximum returns `AmountExceedsMaximum`;
 a non-positive amount returns `InvalidAmount`. Changing the limits with
 `set_amount_limits` applies to basket creation immediately. The canonical
-source for these bounds is the stored `GlobalConfig` (`MinAmount` / `MaxAmount`);
-the `MIN_ESCROW_AMOUNT` / `MAX_ESCROW_AMOUNT` constants are only their defaults.
+source for the active bounds is the stored `GlobalConfig` (`MinAmount` /
+`MaxAmount`); the constants seed those defaults and remain the safety floor and
+ceiling.
+Admin changes must still keep the minimum at or above `MIN_ESCROW_AMOUNT` and
+the maximum at or below `MAX_ESCROW_AMOUNT`; immediate and timelocked updates
+reject values outside those safety bounds.
 
 ### Reading basket balances
 

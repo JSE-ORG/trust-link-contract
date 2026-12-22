@@ -222,7 +222,7 @@ Key rules (`finalize_dispute` / `appeal_dispute` in `lib.rs`):
 
 - The appeal window is `APPEAL_WINDOW` (86,400 seconds / 24 hours), measured from `DisputeData.resolved_at`.
 - `finalize_dispute` reverts with `AppealWindowActive` if called before `appeal_deadline`. It is permissionless (any caller may trigger it) once the window has elapsed, and pays out the previously-recorded resolution (minus platform and protocol fees) to the seller (`Release`) or buyer (`Refund`).
-- `appeal_dispute` reverts with `NotPendingFinalization` if the escrow isn't in `PendingFinalization`, and with `DisputeWindowStillOpen` if called after `appeal_deadline`. Only the escrow's buyer or (first) seller payee may call it.
+- `appeal_dispute` reverts with `NotPendingFinalization` if the escrow isn't in `PendingFinalization`, and with `AppealWindowClosed` (84) if called at or after `appeal_deadline` — distinct from `DisputeWindowStillOpen` (24), which covers dispute-window timing on `raise_dispute`/`confirm_delivery`. Only the escrow's buyer or (first) seller payee may call it.
 - A successful appeal clears the stored resolution and, for `Multi` resolver sets, deletes all recorded votes — resolvers must vote again from a clean slate. `DisputeData.appeal_count` is incremented so the number of appeal rounds is queryable via `get_dispute`.
 - Appeals are limited by the admin-configured maximum (`MAX_APPEALS`, default 3;
   configurable within the contract's allowed 1–10 range). Each permitted appeal

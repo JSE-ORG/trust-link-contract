@@ -58,16 +58,20 @@ impl Escrow {
     /// Returns the full list of tokens and amounts for a basket escrow.
     /// Returns `None` if the escrow does not exist. Returns `Some(empty Vec)`
     /// for single-token escrows (created via `create_escrow`). Returns
-    /// `Some(Vec<TokenEntry>)` for basket escrows with additional tokens.
-    pub fn get_basket_tokens(env: Env, escrow_id: u64) -> Option<Vec<TokenEntry>> {
+    /// `Some(Vec<TokenEntry>)` for basket escrows. Returns
+    /// `BasketIndexOutOfBounds` if stored basket data exceeds the physical cap.
+    pub fn get_basket_tokens(
+        env: Env,
+        escrow_id: u64,
+    ) -> Result<Option<Vec<TokenEntry>>, ContractError> {
         // Check if escrow exists first
         if load_escrow(&env, escrow_id).is_err() {
-            return None;
+            return Ok(None);
         }
         // Return Some(Vec) - empty for single-token, populated for basket.
         // The query ABI stays `Vec<TokenEntry>`; the bounded wrapper is an
         // internal storage representation only.
-        Some(load_basket_tokens(&env, escrow_id).into_inner())
+        Ok(Some(load_basket_tokens(&env, escrow_id)?.into_inner()))
     }
 
     /// Returns pledged versus custodied balances for every token in a basket
@@ -86,7 +90,7 @@ impl Escrow {
     ) -> Result<Vec<TokenBalanceInfo>, ContractError> {
         load_escrow(&env, escrow_id)?;
 
-        let basket_tokens = load_basket_tokens(&env, escrow_id);
+        let basket_tokens = load_basket_tokens(&env, escrow_id)?;
         let contract = env.current_contract_address();
         let mut balances = Vec::new(&env);
         for i in 0..basket_tokens.len() {
@@ -412,15 +416,16 @@ impl Escrow {
         })
     }
 
-    /// Returns the complete chronological list of on-chain upgrade records.
+    /// Returns the retained on-chain upgrade records, oldest first.
     ///
     /// Each entry is an [`UpgradeRecord`] appended by `execute_upgrade` and
-    /// is immutable after insertion — the list forms a tamper-evident audit
-    /// ledger. Returns an empty `Vec` if the contract has never been upgraded.
+    /// is immutable after insertion. The history is a bounded ring buffer of
+    /// `MAX_UPGRADE_HISTORY_RECORDS` entries (issue #1458): once full, the
+    /// oldest record is evicted on each upgrade, so this view returns the most
+    /// recent upgrades rather than the complete history. Returns an empty
+    /// `Vec` if the contract has never been upgraded. Reading extends the
+    /// entry's TTL so the audit log does not silently expire.
     pub fn get_upgrade_history(env: Env) -> soroban_sdk::Vec<crate::types::UpgradeRecord> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::UpgradeHistory)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env))
+        storage::read_upgrade_history(&env)
     }
 }
