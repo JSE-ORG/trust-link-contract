@@ -511,6 +511,27 @@ impl Escrow {
         // the principal payout, so an appeal can never leak them.
 
         let treasury = crate::storage::get_treasury_address(&env);
+        let fees = crate::helpers::payout::compute_fee_breakdown(
+            fee_basis,
+            if is_refund { 0 } else { escrow.fee_bps },
+            if !is_refund && treasury.is_some() {
+                platform_fee_bps
+            } else {
+                0
+            },
+        )?;
+        let platform_fee = fees.platform_fee;
+        let protocol_fee = fees.protocol_fee;
+
+        // Net payout: the principal minus the provisional arbitration and
+        // resolver fees (`escrow.amount` is already net of them), minus the
+        // platform and protocol fees settled here.
+        let total_fees = platform_fee
+            .checked_add(protocol_fee)
+            .ok_or(ContractError::FeeCalculationOverflow)?;
+        if total_fees > escrow.amount {
+            return Err(ContractError::InsufficientBalance);
+        }
         let allocation = crate::helpers::payout::calculate_dispute_settlement_allocations(
             &env,
             &escrow,

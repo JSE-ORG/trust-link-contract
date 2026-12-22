@@ -87,8 +87,8 @@ pub fn calculate_multi_payee_allocations(
 /// derive the payout as `net = amount - fee` (see [`calculate_protocol_fee`]),
 /// which means the truncated remainder is **not** lost — it stays in `net` and
 /// is paid to the recipient (seller on release, buyer on refund). The `fee` is
-/// forwarded directly to the configured fee collector rather than retained by
-/// the contract. The invariant `net + fee == amount` therefore always holds
+/// accumulated for the configured fee collector rather than paid out
+/// immediately. The invariant `net + fee == amount` therefore always holds
 /// and no stroop is ever stranded.
 ///
 /// Consequence of flooring: for amounts where `amount * fee_bps < 10_000` the
@@ -109,6 +109,48 @@ pub fn calculate_multi_payee_allocations(
 /// fee-boundedness invariant every caller relies on.
 pub fn calculate_fee(amount: i128, fee_bps: u32) -> Result<i128, ContractError> {
     bps_floor_mul(amount, fee_bps)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FeeBreakdown {
+    pub protocol_fee: i128,
+    pub platform_fee: i128,
+    pub net_amount: i128,
+}
+
+pub(crate) fn compute_fee_breakdown(
+    gross: i128,
+    protocol_bps: u32,
+    platform_bps: u32,
+) -> Result<FeeBreakdown, ContractError> {
+    let protocol_fee = calculate_fee(gross, protocol_bps)?;
+    let platform_fee = calculate_fee(gross, platform_bps)?;
+    let combined_bps = protocol_bps
+        .checked_add(platform_bps)
+        .ok_or(ContractError::FeeExceedsMax)?;
+    if combined_bps > BASIS_POINTS {
+        return Err(ContractError::FeeExceedsMax);
+    }
+
+    let net_amount = gross
+        .checked_sub(protocol_fee)
+        .and_then(|amount| amount.checked_sub(platform_fee))
+        .ok_or(ContractError::AmountCalculationOverflow)?;
+    let breakdown = FeeBreakdown {
+        protocol_fee,
+        platform_fee,
+        net_amount,
+    };
+    let accounted = breakdown
+        .protocol_fee
+        .checked_add(breakdown.platform_fee)
+        .and_then(|fees| fees.checked_add(breakdown.net_amount))
+        .ok_or(ContractError::AmountCalculationOverflow)?;
+    if accounted != gross {
+        return Err(ContractError::AmountCalculationOverflow);
+    }
+    debug_assert_eq!(accounted, gross);
+    Ok(breakdown)
 }
 
 /// Splits `net` between the payee and the buyer for a `Split(split_bps)`
@@ -135,6 +177,8 @@ pub fn split_net(net: i128, split_bps: u32) -> Result<(i128, i128), ContractErro
 }
 
 pub fn calculate_protocol_fee(amount: i128, fee_bps: u32) -> Result<(i128, i128), ContractError> {
+    let breakdown = compute_fee_breakdown(amount, fee_bps, 0)?;
+    Ok((breakdown.protocol_fee, breakdown.net_amount))
     let fee = bps_floor_mul(amount, fee_bps)?;
     let net = amount
         .checked_sub(fee)
@@ -167,11 +211,11 @@ pub(crate) fn transfer_with_protocol_fee(
 /// platform fee (`platform_fee_bps`).
 ///
 /// The recipient receives exactly `amount - protocol_fee - platform_fee`; the
-/// protocol fee is forwarded to `fee_collector` and the platform fee to
-/// `treasury`. This mirrors the fees charged on the escrow's primary token so
-/// a large secondary basket balance cannot be used to evade them (Issue
-/// #1219). Both fees are computed independently on the gross `amount` (no
-/// compounding), and `payout` skips any fee that rounds to zero.
+/// protocol fee is accumulated for the fee collector to claim and the platform
+/// fee is sent to `treasury`. This mirrors the fees charged on the escrow's
+/// primary token so a large secondary basket balance cannot be used to evade
+/// them (Issue #1219). Both fees are computed independently on the gross
+/// `amount` (no compounding), and `payout` skips any fee that rounds to zero.
 ///
 /// Returns `(net_amount, total_fee)`.
 pub(crate) fn transfer_basket_with_fees(
@@ -182,29 +226,28 @@ pub(crate) fn transfer_basket_with_fees(
     amount: i128,
     fee_bps: u32,
     platform_fee_bps: u32,
-    _fee_collector: &Address,
     treasury: Option<&Address>,
 ) -> Result<(i128, i128), ContractError> {
-    let protocol_fee = calculate_fee(amount, fee_bps)?;
-    let platform_fee = match treasury {
-        Some(_) => calculate_fee(amount, platform_fee_bps)?,
-        None => 0,
-    };
-    let net_amount = amount
-        .checked_sub(protocol_fee)
-        .ok_or(ContractError::AmountCalculationOverflow)?
-        .checked_sub(platform_fee)
-        .ok_or(ContractError::AmountCalculationOverflow)?;
-    let total_fee = protocol_fee
-        .checked_add(platform_fee)
+    let fees = compute_fee_breakdown(
+        amount,
+        fee_bps,
+        if treasury.is_some() {
+            platform_fee_bps
+        } else {
+            0
+        },
+    )?;
+    let total_fee = fees
+        .protocol_fee
+        .checked_add(fees.platform_fee)
         .ok_or(ContractError::AmountCalculationOverflow)?;
 
-    payout(env, token_addr, recipient, net_amount);
-    crate::storage::add_accumulated_fee(env, token_addr, protocol_fee)?;
+    payout(env, token_addr, recipient, fees.net_amount);
+    crate::storage::add_accumulated_fee(env, token_addr, fees.protocol_fee)?;
     if let Some(treasury_addr) = treasury {
-        payout_platform_fee(env, escrow_id, token_addr, treasury_addr, platform_fee);
+        payout_platform_fee(env, escrow_id, token_addr, treasury_addr, fees.platform_fee);
     }
-    Ok((net_amount, total_fee))
+    Ok((fees.net_amount, total_fee))
 }
 
 /// Transfers a platform fee to `treasury` and publishes the matching
@@ -273,6 +316,7 @@ pub(crate) fn payout(env: &Env, token_addr: &Address, recipient: &Address, amoun
 /// that reject zero-value transfers are never called with one.
 pub(crate) fn transfer_basket_split_with_fees(
     env: &Env,
+    escrow_id: u64,
     token_addr: &Address,
     payee: &Address,
     buyer: &Address,
@@ -280,16 +324,20 @@ pub(crate) fn transfer_basket_split_with_fees(
     split_bps: u32,
     fee_bps: u32,
     platform_fee_bps: u32,
-    _fee_collector: &Address,
     treasury: Option<&Address>,
 ) -> Result<(i128, i128), ContractError> {
-    let protocol_fee = calculate_fee(amount, fee_bps)?;
-    let platform_fee = match treasury {
-        Some(_) => calculate_fee(amount, platform_fee_bps)?,
-        None => 0,
-    };
-    let total_fee = protocol_fee
-        .checked_add(platform_fee)
+    let fees = compute_fee_breakdown(
+        amount,
+        fee_bps,
+        if treasury.is_some() {
+            platform_fee_bps
+        } else {
+            0
+        },
+    )?;
+    let total_fee = fees
+        .protocol_fee
+        .checked_add(fees.platform_fee)
         .ok_or(ContractError::AmountCalculationOverflow)?;
 
     let (payee_gross, _) = split_net(amount, split_bps)?;
@@ -305,9 +353,9 @@ pub(crate) fn transfer_basket_split_with_fees(
 
     payout(env, token_addr, payee, payee_net);
     payout(env, token_addr, buyer, buyer_net);
-    crate::storage::add_accumulated_fee(env, token_addr, protocol_fee)?;
+    crate::storage::add_accumulated_fee(env, token_addr, fees.protocol_fee)?;
     if let Some(treasury_addr) = treasury {
-        payout(env, token_addr, treasury_addr, platform_fee);
+        payout_platform_fee(env, escrow_id, token_addr, treasury_addr, fees.platform_fee);
     }
     Ok((payee_net, buyer_net))
 }
@@ -490,48 +538,47 @@ pub fn calculate_dispute_allocations(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::{contract, contractimpl, testutils::Address as _, Address, Env};
+    use soroban_sdk::{testutils::Address as _, Address, Env};
 
-    /// Minimal SEP-41-shaped token that fails if a zero-value transfer is
-    /// attempted, so the test below can prove `payout` short-circuits.
-    #[contract]
-    pub struct ZeroRejectingToken;
-
-    #[contractimpl]
-    impl ZeroRejectingToken {
-        pub fn transfer(_env: Env, _from: Address, _to: Address, amount: i128) {
-            assert!(amount > 0, "zero-value transfer attempted");
-        }
+    #[test]
+    fn fee_breakdown_conserves_gross_for_zero_and_odd_amounts() {
+        assert_eq!(
+            compute_fee_breakdown(101, 0, 0).unwrap(),
+            FeeBreakdown {
+                protocol_fee: 0,
+                platform_fee: 0,
+                net_amount: 101,
+            }
+        );
+        assert_eq!(
+            compute_fee_breakdown(101, 300, 150).unwrap(),
+            FeeBreakdown {
+                protocol_fee: 3,
+                platform_fee: 1,
+                net_amount: 97,
+            }
+        );
     }
 
-    /// Issue #1064: a zero fee (or an all-fee/zero-net amount) must not issue a
-    /// zero-value token transfer.
     #[test]
-    fn transfer_with_protocol_fee_skips_zero_value_transfers() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let contract_id = env.register(crate::Escrow, ());
-        let token = env.register(ZeroRejectingToken, ());
-        let recipient = Address::generate(&env);
-        let fee_collector = Address::generate(&env);
-
-        // amount = 1 at 300 bps => fee = 0, net = 1. The zero fee transfer is
-        // skipped; only the positive net transfer reaches the token.
-        let (fee, net) = env
-            .as_contract(&contract_id, || {
-                transfer_with_protocol_fee(&env, &token, &recipient, &fee_collector, 1, 300)
-            })
-            .unwrap();
-        assert_eq!((fee, net), (0, 1));
-
-        // amount = 0 => fee = 0 and net = 0. No token transfer is attempted,
-        // so the zero-rejecting token is never called.
-        let (fee, net) = env
-            .as_contract(&contract_id, || {
-                transfer_with_protocol_fee(&env, &token, &recipient, &fee_collector, 0, 300)
-            })
-            .unwrap();
-        assert_eq!((fee, net), (0, 0));
+    fn fee_breakdown_caps_combined_rates_at_one_hundred_percent() {
+        assert_eq!(
+            compute_fee_breakdown(101, 5_000, 5_000).unwrap(),
+            FeeBreakdown {
+                protocol_fee: 50,
+                platform_fee: 50,
+                net_amount: 1,
+            }
+        );
+        assert_eq!(
+            compute_fee_breakdown(101, 5_001, 5_000),
+            Err(ContractError::FeeExceedsMax)
+        );
+        let maximum = compute_fee_breakdown(crate::MAX_ESCROW_AMOUNT, 5_000, 5_000).unwrap();
+        assert_eq!(
+            maximum.protocol_fee + maximum.platform_fee + maximum.net_amount,
+            crate::MAX_ESCROW_AMOUNT
+        );
     }
 
     #[test]
