@@ -504,7 +504,16 @@ impl Escrow {
                 .clone()
                 .ok_or(ContractError::EscrowHasNoBuyer)?,
         };
-        let fee_collector = crate::storage::require_fee_collector(&env)?;
+        let buyer_split = if matches!(resolution, ResolutionType::Split(_)) {
+            Some(
+                escrow
+                    .buyer
+                    .clone()
+                    .ok_or(ContractError::EscrowHasNoBuyer)?,
+            )
+        } else {
+            None
+        };
 
         // Arbitration and resolver fees were only recorded provisionally by
         // `execute_resolution_transition`; they are paid here, atomically with
@@ -562,17 +571,17 @@ impl Escrow {
         dispute_data.fees_charged = true;
         save_dispute(&env, escrow_id, &dispute_data);
 
-        // Arbitration-fee accounting is bumped only when the fee is settled.
+        // Arbitration fee telemetry is recorded only when finalization settles.
         let arbitration_fee = dispute_data.arbitration_fee;
         if arbitration_fee > 0 {
-            let total_key = DataKey::TotalArbitrationFees(escrow.token.clone());
-            let current_total: i128 = env.storage().instance().get(&total_key).unwrap_or(0);
-            env.storage().instance().set(
-                &total_key,
-                &current_total
-                    .checked_add(arbitration_fee)
-                    .ok_or(ContractError::ArithmeticError)?,
-            );
+            crate::storage::add_arbitration_fee(&env, &escrow.token, arbitration_fee, escrow_id)?;
+        }
+
+        let protocol_arbitration_fee = arbitration_fee
+            .checked_sub(dispute_data.resolver_fee)
+            .unwrap_or(0);
+        if protocol_arbitration_fee > 0 {
+            crate::storage::add_accumulated_fee(&env, &escrow.token, protocol_arbitration_fee)?;
         }
 
         if protocol_fee > 0 {
@@ -589,12 +598,6 @@ impl Escrow {
         }
 
         // ── INTERACTIONS (external token transfers) ──
-        payout(
-            &env,
-            &escrow.token,
-            &fee_collector,
-            dispute_data.arbitration_fee,
-        );
 
         // Resolver fee: split equally among every resolver whose vote matches
         // the final resolution (issue #1203). Dust from the integer division
@@ -628,74 +631,56 @@ impl Escrow {
                 platform_fee,
             );
         }
-        match resolution {
-            ResolutionType::Release => {
-                for instruction in allocation.payee_allocations.iter() {
-                    payout(
-                        &env,
-                        &escrow.token,
-                        &instruction.recipient,
-                        instruction.amount,
-                    );
+        match (&resolution, &buyer_split) {
+            (ResolutionType::Split(split_bps), Some(buyer)) => {
+                // Seller-side fee precedence (issue #1416): the principal is
+                // split fee-free first, then `total_fees` (platform + protocol)
+                // is deducted from the payee share. The buyer's share is
+                // refunded untaxed whenever the payee share can cover the
+                // fees; only an unavoidable shortfall (`payee_gross <
+                // total_fees`, e.g. `Split(0)`) spills onto the buyer so that
+                // `payee_net + buyer_net + total_fees == escrow.amount` holds
+                // exactly. `payout` skips zero shares, so strict tokens that
+                // reject 0-amount transfers are never called.
+                let (payee_gross, buyer_gross) =
+                    crate::helpers::payout::split_net(escrow.amount, *split_bps)?;
+                let payee_fee = total_fees.min(payee_gross);
+                let buyer_fee = total_fees
+                    .checked_sub(payee_fee)
+                    .ok_or(ContractError::AmountCalculationOverflow)?;
+                let payee_net = payee_gross
+                    .checked_sub(payee_fee)
+                    .ok_or(ContractError::AmountCalculationOverflow)?;
+                let buyer_net = buyer_gross
+                    .checked_sub(buyer_fee)
+                    .ok_or(ContractError::AmountCalculationOverflow)?;
+                let accounted = payee_net
+                    .checked_add(buyer_net)
+                    .and_then(|value| value.checked_add(total_fees))
+                    .ok_or(ContractError::AmountCalculationOverflow)?;
+                if accounted != escrow.amount {
+                    return Err(ContractError::AmountCalculationOverflow);
                 }
-                payout_basket_tokens(&env, escrow_id, &recipient, Some(escrow.fee_bps))?;
-                distribute_to_payees(
+                payout(&env, &escrow.token, &recipient, payee_net);
+                payout(&env, &escrow.token, buyer, buyer_net);
+                crate::internal::payout_basket_tokens_split(
                     &env,
-                    &escrow.token,
-                    &escrow.payees,
-                    payout_amount,
-                    Some(escrow_id),
+                    escrow_id,
+                    &recipient,
+                    buyer,
+                    *split_bps,
+                    escrow.fee_bps,
                 )?;
-                distribute_basket_tokens(&env, escrow_id, &escrow.payees)?;
             }
-            ResolutionType::Refund => {
+            (ResolutionType::Refund, _) => {
                 payout(&env, &escrow.token, &recipient, payout_amount);
                 payout_basket_tokens(&env, escrow_id, &recipient, None)?;
             }
-            ResolutionType::Split(_) => {
-                let buyer = escrow
-                    .buyer
-                    .clone()
-                    .ok_or(ContractError::EscrowHasNoBuyer)?;
-                for instruction in allocation.payee_allocations.iter() {
-                    payout(
-                        &env,
-                        &escrow.token,
-                        &instruction.recipient,
-                        instruction.amount,
-                    );
-                }
-                if allocation.buyer_amount > 0 {
-                    payout(&env, &escrow.token, &buyer, allocation.buyer_amount);
-                let seller_amount = payout_amount
-                    .checked_mul(i128::from(seller_bps))
-                    .ok_or(ContractError::ArithmeticError)?
-                    .checked_div(i128::from(BASIS_POINTS))
-                    .ok_or(ContractError::ArithmeticError)?;
-                let buyer_amount = payout_amount
-                    .checked_sub(seller_amount)
-                    .ok_or(ContractError::ArithmeticError)?;
-                distribute_to_payees(
-                    &env,
-                    &escrow.token,
-                    &escrow.payees,
-                    seller_amount,
-                    Some(escrow_id),
-                )?;
-                if buyer_amount > 0 {
-                    payout(&env, &escrow.token, &buyer, buyer_amount);
-                }
-                distribute_split_basket_tokens(
-                    &env,
-                    escrow_id,
-                    &escrow.payees,
-                    &buyer,
-                    seller_bps,
-                )?;
+            _ => {
+                payout(&env, &escrow.token, &recipient, payout_amount);
+                payout_basket_tokens(&env, escrow_id, &recipient, Some(escrow.fee_bps))?;
             }
         }
-        payout(&env, &escrow.token, &fee_collector, protocol_fee);
-
         emit_dispute_resolved(
             &env,
             escrow_id,

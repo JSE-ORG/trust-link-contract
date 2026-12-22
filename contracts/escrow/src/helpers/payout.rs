@@ -339,16 +339,26 @@ pub(crate) fn transfer_basket_split_with_fees(
         .checked_add(fees.platform_fee)
         .ok_or(ContractError::AmountCalculationOverflow)?;
 
-    let (payee_gross, _) = split_net(amount, split_bps)?;
-    // Fees come out of the seller share first; the buyer only absorbs the
-    // part the seller share cannot cover (see doc comment). `max(0)` floors
-    // the share — `saturating_sub` alone can still go negative.
-    let payee_net = payee_gross.saturating_sub(total_fee).max(0);
-    let buyer_net = amount
-        .checked_sub(payee_net)
-        .ok_or(ContractError::AmountCalculationOverflow)?
-        .checked_sub(total_fee)
+    let (payee_gross, buyer_gross) = split_net(amount, split_bps)?;
+
+    let payee_fee = total_fee.min(payee_gross);
+    let buyer_fee = total_fee
+        .checked_sub(payee_fee)
         .ok_or(ContractError::AmountCalculationOverflow)?;
+    let payee_net = payee_gross
+        .checked_sub(payee_fee)
+        .ok_or(ContractError::AmountCalculationOverflow)?;
+    let buyer_net = buyer_gross
+        .checked_sub(buyer_fee)
+        .ok_or(ContractError::AmountCalculationOverflow)?;
+
+    let accounted = payee_net
+        .checked_add(buyer_net)
+        .and_then(|v| v.checked_add(total_fee))
+        .ok_or(ContractError::AmountCalculationOverflow)?;
+    if accounted != amount {
+        return Err(ContractError::AmountCalculationOverflow);
+    }
 
     payout(env, token_addr, payee, payee_net);
     payout(env, token_addr, buyer, buyer_net);
