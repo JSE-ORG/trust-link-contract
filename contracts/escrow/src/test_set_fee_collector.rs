@@ -186,3 +186,30 @@ fn set_fee_collector_rejects_when_collector_unset() {
     let res = client.try_set_fee_collector(&new_collector);
     assert_eq!(res, Err(Ok(ContractError::NotInitialized)));
 }
+
+#[test]
+fn rotation_emits_pending_and_accepted_events() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_contract_id, client, _admin, _fee_collector) = setup_contract(&env);
+
+    let next_collector = Address::generate(&env);
+    client.set_fee_collector(&next_collector);
+    client.accept_fee_collector(&next_collector);
+
+    let next_treasury = Address::generate(&env);
+    client.set_treasury(&next_treasury);
+    client.accept_treasury(&next_treasury);
+
+    let events = env.events().all();
+    assert!(events.iter().any(|(_, topics, _)| {
+        topics.len() >= 2
+            && soroban_sdk::Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok() == Some(soroban_sdk::symbol_short!("FeeColl"))
+            && soroban_sdk::Symbol::try_from_val(&env, &topics.get(1).unwrap()).ok() == Some(soroban_sdk::symbol_short!("Pending"))
+    }));
+    assert!(events.iter().any(|(_, topics, _)| {
+        topics.len() >= 2
+            && soroban_sdk::Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok() == Some(soroban_sdk::symbol_short!("Treasury"))
+            && soroban_sdk::Symbol::try_from_val(&env, &topics.get(1).unwrap()).ok() == Some(soroban_sdk::symbol_short!("Accepted"))
+    }));
+}

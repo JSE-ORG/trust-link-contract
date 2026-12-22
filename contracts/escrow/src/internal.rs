@@ -534,6 +534,16 @@ pub(crate) fn validate_payees(env: &Env, payees: &BoundedPayees) -> Result<(), C
             .inner
             .get(i)
             .ok_or(ContractError::PayeeIndexOutOfBounds)?;
+
+        for j in (i + 1)..payees.inner.len() {
+            let other = payees
+                .inner
+                .get(j)
+                .ok_or(ContractError::PayeeIndexOutOfBounds)?;
+            if payee.address == other.address {
+                return Err(ContractError::ConflictingRoles);
+            }
+        }
         let bps = payee.bps;
 
         // Reject zero-share payees so every payee strictly increases the cumulative sum.

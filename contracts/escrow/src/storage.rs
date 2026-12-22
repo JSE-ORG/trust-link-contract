@@ -47,6 +47,9 @@ pub fn default_global_config() -> GlobalConfig {
         max_amount: MAX_ESCROW_AMOUNT,
         dispute_timeout: DEFAULT_DISPUTE_TIMEOUT,
         ttl_extension_ledgers: DEFAULT_TTL_EXTENSION,
+        max_appeals: crate::MAX_APPEALS,
+        max_basket_size: crate::MAX_BASKET_SIZE,
+        timelock_delay: crate::ADMIN_TIMELOCK_DELAY_SECONDS,
         state_flags: 0,
     }
 }
@@ -107,10 +110,46 @@ pub fn get_treasury_address(env: &Env) -> Option<Address> {
 
 /// Returns the accumulated unclaimed protocol fees for `token`.
 pub fn read_accumulated_fees(env: &Env, token: &Address) -> i128 {
-    env.storage()
+    let legacy: i128 = env
+        .storage()
         .instance()
         .get(&DataKey::AccumulatedFees(token.clone()))
-        .unwrap_or(0)
+        .unwrap_or(0);
+    let active = read_global_config(env).fee_collector;
+    if let Some(collector) = active {
+        let attributed: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CollectorFees(collector, token.clone()))
+            .unwrap_or(0);
+        return legacy.checked_add(attributed).unwrap_or(legacy);
+    }
+    legacy
+}
+
+pub fn read_collector_fees(env: &Env, collector: &Address, token: &Address) -> i128 {
+    let amount: i128 = env
+        .storage()
+        .persistent()
+        .get(&DataKey::CollectorFees(collector.clone(), token.clone()))
+        .unwrap_or(0);
+    if amount > 0 {
+        return amount;
+    }
+
+    let legacy: i128 = env
+        .storage()
+        .instance()
+        .get(&DataKey::AccumulatedFees(token.clone()))
+        .unwrap_or(0);
+    if legacy > 0 {
+        if let Some(active) = read_global_config(env).fee_collector {
+            if active == *collector {
+                return legacy;
+            }
+        }
+    }
+    0
 }
 
 /// Credits `amount` to `DataKey::AccumulatedFees(token)` for later pull
@@ -119,27 +158,74 @@ pub fn add_accumulated_fee(env: &Env, token: &Address, amount: i128) -> Result<(
     if amount <= 0 {
         return Ok(());
     }
-    let key = DataKey::AccumulatedFees(token.clone());
-    let current: i128 = env.storage().instance().get(&key).unwrap_or(0);
+    let collector = require_fee_collector(env)?;
+    let key = DataKey::CollectorFees(collector, token.clone());
+    let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
     let updated = current
         .checked_add(amount)
         .ok_or(ContractError::FeeCalculationOverflow)?;
-    env.storage().instance().set(&key, &updated);
+    env.storage().persistent().set(&key, &updated);
+    extend_ttl_for_key(env, &key);
     Ok(())
 }
 
 /// Atomically reads and zeroes out `DataKey::AccumulatedFees(token)`.
-pub fn take_accumulated_fees(env: &Env, token: &Address) -> i128 {
-    let key = DataKey::AccumulatedFees(token.clone());
-    let amount: i128 = env.storage().instance().get(&key).unwrap_or(0);
+pub fn take_accumulated_fees(env: &Env, collector: &Address, token: &Address) -> i128 {
+    let key = DataKey::CollectorFees(collector.clone(), token.clone());
+    let mut amount: i128 = env.storage().persistent().get(&key).unwrap_or(0);
     if amount > 0 {
-        env.storage().instance().set(&key, &0i128);
+        env.storage().persistent().set(&key, &0i128);
+        return amount;
+    }
+
+    let legacy_key = DataKey::AccumulatedFees(token.clone());
+    amount = env.storage().instance().get(&legacy_key).unwrap_or(0);
+    if amount > 0 {
+        if let Some(active) = read_global_config(env).fee_collector {
+            if active == *collector {
+                env.storage().instance().set(&legacy_key, &0i128);
+            } else {
+                amount = 0;
+            }
+        } else {
+            amount = 0;
+        }
     }
     amount
 }
 
+pub fn add_arbitration_fee(
+    env: &Env,
+    token: &Address,
+    amount: i128,
+    escrow_id: u64,
+) -> Result<(), ContractError> {
+    if amount <= 0 {
+        return Ok(());
+    }
+    let bucket = u32::try_from(escrow_id % u64::from(crate::COUNTER_SHARDS)).unwrap_or(0);
+    let key = DataKey::ArbitrationFeeShard(token.clone(), bucket);
+    let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+    let updated = current
+        .checked_add(amount)
+        .ok_or(ContractError::FeeCalculationOverflow)?;
+    env.storage().persistent().set(&key, &updated);
+    extend_ttl_for_key(env, &key);
+    Ok(())
+}
+
+pub fn read_arbitration_fees(env: &Env, token: &Address) -> i128 {
+    let mut total = 0i128;
+    for bucket in 0..crate::COUNTER_SHARDS {
+        let key = DataKey::ArbitrationFeeShard(token.clone(), bucket);
+        let amount: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        total = total.checked_add(amount).unwrap_or(i128::MAX);
+    }
+    total
+}
+
 /// Pre-v2 keys whose values now live in [`GlobalConfig`].
-fn legacy_global_config_keys() -> [DataKey; 13] {
+fn legacy_global_config_keys() -> [DataKey; 16] {
     [
         DataKey::FeeCollector,
         DataKey::Treasury,
@@ -154,6 +240,9 @@ fn legacy_global_config_keys() -> [DataKey; 13] {
         DataKey::TokenAllowlistEnabled,
         DataKey::ResolverStrict,
         DataKey::RecoveryMode,
+        DataKey::MaxAppeals,
+        DataKey::MaxBasketSize,
+        DataKey::AdminTimelockDelay,
     ]
 }
 
@@ -211,6 +300,15 @@ fn read_legacy_global_config(env: &Env) -> GlobalConfig {
         ttl_extension_ledgers: storage
             .get(&DataKey::TtlExtensionLedgers)
             .unwrap_or(defaults.ttl_extension_ledgers),
+        max_appeals: storage
+            .get(&DataKey::MaxAppeals)
+            .unwrap_or(defaults.max_appeals),
+        max_basket_size: storage
+            .get(&DataKey::MaxBasketSize)
+            .unwrap_or(defaults.max_basket_size),
+        timelock_delay: storage
+            .get(&DataKey::AdminTimelockDelay)
+            .unwrap_or(defaults.timelock_delay),
         state_flags,
     }
 }

@@ -161,6 +161,11 @@ pub enum DataKey {
     /// TTL: Extended when fees are accrued or withdrawn
     AccumulatedFees(Address),
 
+    /// Claimable fees attributed to one fee collector and token.
+    /// Discriminant: 52
+    /// Serialization: i128 (~16 bytes XDR)
+    CollectorFees(Address, Address),
+
     /// Schema version of the data currently in storage. Absent on contracts
     /// deployed before migrations existed, which is read as version 0.
     /// Instance storage. Used to coordinate multi-step migrations.
@@ -306,6 +311,12 @@ pub enum DataKey {
     /// Serialization: u64 (~8 bytes XDR per shard)
     /// TTL: Extended on escrow state transitions
     ShardedCounter(u32, u32),
+
+    /// Per-token sharded arbitration fee telemetry. Keyed by `(token, bucket)`.
+    /// Persistent storage replaces the legacy instance `TotalArbitrationFees` key.
+    /// Discriminant: 51
+    /// Serialization: i128 (~16 bytes XDR per shard)
+    ArbitrationFeeShard(Address, u32),
 
     // ═══════════════════════════════════════════════════════════════════════════
     // PAGED STORAGE — Sharded Collections (Discriminants 36–50)
@@ -1223,6 +1234,12 @@ pub struct GlobalConfig {
     /// Maximum seconds a dispute may stay unresolved before a forced refund.
     pub dispute_timeout: u64,
     pub ttl_extension_ledgers: u32,
+    /// Maximum number of appeals allowed per dispute (#1462).
+    pub max_appeals: u32,
+    /// Maximum number of tokens allowed in a basket escrow (#1462).
+    pub max_basket_size: u32,
+    /// Admin timelock delay in seconds (#1462).
+    pub timelock_delay: u64,
     /// Bit-packed state flags for the boolean admin toggles that previously
     /// lived as separate storage fields. The layout is a single `u32` mask.
     pub state_flags: u32,
