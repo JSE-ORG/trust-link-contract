@@ -1275,6 +1275,16 @@ impl Escrow {
         fee_bps: u32,
     ) -> Result<(), ContractError> {
         ensure_admin_action_not_paused(&env, "queue_set_platform_fee")?;
+        if fee_bps > MAX_PLATFORM_FEE_BPS {
+            return Err(ContractError::PlatformFeeExceedsMax);
+        }
+        let global_config = read_global_config(&env);
+        validate_total_fee_bps(
+            global_config.protocol_fee_bps,
+            fee_bps,
+            global_config.arbitration_fee_bps,
+            0,
+        )?;
         let mut params = Vec::new(&env);
         params.push_back(fee_bps.into_val(&env));
         queue_timelock_op(
@@ -1318,6 +1328,7 @@ impl Escrow {
         caller: Address,
         treasury: Address,
     ) -> Result<(), ContractError> {
+        let _ = validate_treasury_change(&env, &treasury)?;
         let mut params = Vec::new(&env);
         params.push_back(treasury.into_val(&env));
         queue_timelock_op(&env, &caller, TimelockOperation::SetTreasury as u32, params)
