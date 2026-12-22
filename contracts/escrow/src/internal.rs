@@ -714,6 +714,47 @@ pub(crate) fn validate_treasury_change(
     Ok(config.treasury)
 }
 
+/// Validates a proposed new admin (issue #1453), enforcing the same role
+/// separation `initialize` applies to the initial admin so a timelocked or
+/// test-helper rotation cannot create a conflicting-role state:
+///
+/// - the address must be non-zero (`InvalidAddress`);
+/// - it must not be the current admin (`SameAddress`);
+/// - it must not equal the active fee collector or treasury (`InvalidAddress`);
+/// - it must not equal a `PendingFeeCollector` / `PendingTreasury` rotation
+///   queued to become active (`InvalidAddress`).
+///
+/// `config` is the caller's already-loaded [`GlobalConfig`]; the admin itself
+/// is read fresh because it lives outside `GlobalConfig`.
+pub(crate) fn validate_admin_change(
+    env: &Env,
+    config: &GlobalConfig,
+    new_admin: &Address,
+) -> Result<(), ContractError> {
+    if *new_admin == crate::zero_address(env) {
+        return Err(ContractError::InvalidAddress);
+    }
+    if *new_admin == require_admin(env)? {
+        return Err(ContractError::SameAddress);
+    }
+    if config.fee_collector.as_ref() == Some(new_admin)
+        || config.treasury.as_ref() == Some(new_admin)
+    {
+        return Err(ContractError::InvalidAddress);
+    }
+    let instance = env.storage().instance();
+    if instance
+        .get::<DataKey, Address>(&DataKey::PendingFeeCollector)
+        .is_some_and(|pending| &pending == new_admin)
+        || instance
+            .get::<DataKey, Address>(&DataKey::PendingTreasury)
+            .is_some_and(|pending| &pending == new_admin)
+    {
+        return Err(ContractError::InvalidAddress);
+    }
+    Ok(())
+}
+
 /// Updates the arbitration fee. Validates that arbitration fee + current
 /// protocol fee doesn't exceed combined cap.
 ///
@@ -1033,6 +1074,11 @@ pub(crate) fn save_basket_tokens(
     env.storage()
         .persistent()
         .extend_ttl(&key, ext / TTL_THRESHOLD_DIVISOR, ext);
+    // Issue #1449: reclaim the rent of any superseded legacy
+    // `BasketTokens(escrow_id)` entry — V2 is authoritative once written.
+    env.storage()
+        .persistent()
+        .remove(&DataKey::BasketTokens(escrow_id));
     Ok(())
 }
 

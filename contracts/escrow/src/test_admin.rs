@@ -2,7 +2,7 @@
 
 use crate::test_helpers::setup_contract;
 use crate::ContractError;
-use soroban_sdk::{testutils::Address as _, Address, Env};
+use soroban_sdk::{testutils::Address as _, testutils::Ledger as _, Address, Env};
 
 fn register_token(env: &Env) -> Address {
     let token_admin = Address::generate(env);
@@ -1111,4 +1111,117 @@ fn initial_treasury_rejects_invalid_candidates() {
         client.try_accept_treasury(&Address::generate(&env)),
         Err(Ok(ContractError::NoPendingTreasury))
     );
+}
+
+// ── Issue #1453: admin rotation role-conflict validation ────────────────────
+
+/// `queue_set_admin` rejects a zero address, the current admin, the fee
+/// collector, the treasury, and pending collector/treasury rotations.
+#[test]
+fn queue_set_admin_rejects_invalid_and_conflicting_admins() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_contract_id, client, admin, fee_collector) = setup_contract(&env);
+
+    // Zero address.
+    assert_eq!(
+        client.try_queue_set_admin(&admin, &crate::zero_address(&env)),
+        Err(Ok(ContractError::InvalidAddress))
+    );
+
+    // Same address (no-op rotation).
+    assert_eq!(
+        client.try_queue_set_admin(&admin, &admin),
+        Err(Ok(ContractError::SameAddress))
+    );
+
+    // Fee collector role conflict.
+    assert_eq!(
+        client.try_queue_set_admin(&admin, &fee_collector),
+        Err(Ok(ContractError::InvalidAddress))
+    );
+
+    // Pending fee-collector rotation conflict.
+    let pending_collector = Address::generate(&env);
+    client.set_fee_collector(&pending_collector);
+    assert_eq!(
+        client.try_queue_set_admin(&admin, &pending_collector),
+        Err(Ok(ContractError::InvalidAddress))
+    );
+
+    // Active treasury conflict.
+    let treasury = Address::generate(&env);
+    client.set_treasury(&treasury);
+    client.accept_treasury(&treasury);
+    assert_eq!(
+        client.try_queue_set_admin(&admin, &treasury),
+        Err(Ok(ContractError::InvalidAddress))
+    );
+
+    // Pending treasury rotation conflict.
+    let pending_treasury = Address::generate(&env);
+    client.set_treasury(&pending_treasury);
+    assert_eq!(
+        client.try_queue_set_admin(&admin, &pending_treasury),
+        Err(Ok(ContractError::InvalidAddress))
+    );
+
+    // A clean address still queues fine.
+    let new_admin = Address::generate(&env);
+    client.queue_set_admin(&admin, &new_admin);
+}
+
+/// `execute_set_admin` re-validates at execution time: a proposal queued
+/// while the target was role-clean fails if that address has since become
+/// the fee collector or treasury.
+#[test]
+fn execute_set_admin_revalidates_role_conflicts() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_contract_id, client, admin, _fee_collector) = setup_contract(&env);
+
+    let new_admin = Address::generate(&env);
+    client.queue_set_admin(&admin, &new_admin);
+
+    // Before execution, the pending admin becomes the treasury — the queued
+    // rotation must now fail validation instead of creating a dual-role key.
+    client.set_treasury(&new_admin);
+    client.accept_treasury(&new_admin);
+
+    env.ledger()
+        .with_mut(|li| li.timestamp += crate::admin::ADMIN_TIMELOCK_DELAY_SECONDS);
+    assert_eq!(
+        client.try_execute_set_admin(&admin, &new_admin),
+        Err(Ok(ContractError::InvalidAddress))
+    );
+
+    // The admin is unchanged and a clean rotation still works.
+    assert_eq!(client.get_contract_config().admin, admin);
+    let other_admin = Address::generate(&env);
+    client.queue_set_admin(&admin, &other_admin);
+    env.ledger()
+        .with_mut(|li| li.timestamp += crate::admin::ADMIN_TIMELOCK_DELAY_SECONDS);
+    client.execute_set_admin(&admin, &other_admin);
+    assert_eq!(client.get_contract_config().admin, other_admin);
+}
+
+/// The test-only `set_admin` helper enforces the same checks.
+#[test]
+fn set_admin_testutil_rejects_conflicting_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_contract_id, client, _admin, fee_collector) = setup_contract(&env);
+
+    assert_eq!(
+        client.try_set_admin(&fee_collector),
+        Err(Ok(ContractError::InvalidAddress))
+    );
+    assert_eq!(
+        client.try_set_admin(&crate::zero_address(&env)),
+        Err(Ok(ContractError::InvalidAddress))
+    );
+
+    let new_admin = Address::generate(&env);
+    client.set_admin(&new_admin);
+    assert_eq!(client.get_contract_config().admin, new_admin);
 }

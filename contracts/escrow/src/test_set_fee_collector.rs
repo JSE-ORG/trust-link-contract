@@ -6,7 +6,10 @@
 
 use crate::test_helpers::setup_contract;
 use crate::{ContractError, DataKey};
-use soroban_sdk::{testutils::Address as _, Address, Env};
+use soroban_sdk::{
+    testutils::{Address as _, Events as _},
+    Address, Env, Symbol, TryFromVal,
+};
 
 #[test]
 fn set_fee_collector_rejects_zero_address() {
@@ -191,7 +194,7 @@ fn set_fee_collector_rejects_when_collector_unset() {
 fn rotation_emits_pending_and_accepted_events() {
     let env = Env::default();
     env.mock_all_auths();
-    let (_contract_id, client, _admin, _fee_collector) = setup_contract(&env);
+    let (contract_id, client, _admin, _fee_collector) = setup_contract(&env);
 
     let next_collector = Address::generate(&env);
     client.set_fee_collector(&next_collector);
@@ -201,15 +204,23 @@ fn rotation_emits_pending_and_accepted_events() {
     client.set_treasury(&next_treasury);
     client.accept_treasury(&next_treasury);
 
-    let events = env.events().all();
-    assert!(events.iter().any(|(_, topics, _)| {
-        topics.len() >= 2
-            && soroban_sdk::Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok() == Some(soroban_sdk::symbol_short!("FeeColl"))
-            && soroban_sdk::Symbol::try_from_val(&env, &topics.get(1).unwrap()).ok() == Some(soroban_sdk::symbol_short!("Pending"))
-    }));
-    assert!(events.iter().any(|(_, topics, _)| {
-        topics.len() >= 2
-            && soroban_sdk::Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok() == Some(soroban_sdk::symbol_short!("Treasury"))
-            && soroban_sdk::Symbol::try_from_val(&env, &topics.get(1).unwrap()).ok() == Some(soroban_sdk::symbol_short!("Accepted"))
-    }));
+    let events = env.events().all().filter_by_contract(&contract_id);
+    let has_topics = |t0: Symbol, t1: Symbol| {
+        events.events().iter().any(|event| match &event.body {
+            soroban_sdk::xdr::ContractEventBody::V0(v0) => {
+                v0.topics.len() >= 2
+                    && Symbol::try_from_val(&env, &v0.topics[0]).ok() == Some(t0.clone())
+                    && Symbol::try_from_val(&env, &v0.topics[1]).ok() == Some(t1.clone())
+            }
+            _ => false,
+        })
+    };
+    assert!(has_topics(
+        soroban_sdk::symbol_short!("FeeColl"),
+        soroban_sdk::symbol_short!("Pending")
+    ));
+    assert!(has_topics(
+        soroban_sdk::symbol_short!("Treasury"),
+        soroban_sdk::symbol_short!("Accepted")
+    ));
 }

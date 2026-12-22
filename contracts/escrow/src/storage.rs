@@ -49,7 +49,7 @@ pub fn default_global_config() -> GlobalConfig {
         ttl_extension_ledgers: DEFAULT_TTL_EXTENSION,
         max_appeals: crate::MAX_APPEALS,
         max_basket_size: crate::MAX_BASKET_SIZE,
-        timelock_delay: crate::ADMIN_TIMELOCK_DELAY_SECONDS,
+        timelock_delay: crate::admin::ADMIN_TIMELOCK_DELAY_SECONDS,
         state_flags: 0,
     }
 }

@@ -530,6 +530,9 @@ impl Escrow {
         )?;
         let platform_fee = allocation.platform_fee;
         let protocol_fee = allocation.protocol_fee;
+        let total_fees = platform_fee
+            .checked_add(protocol_fee)
+            .ok_or(ContractError::FeeCalculationOverflow)?;
         let payout_amount = escrow
             .amount
             .checked_sub(platform_fee)
@@ -640,7 +643,6 @@ impl Escrow {
                 if accounted != escrow.amount {
                     return Err(ContractError::AmountCalculationOverflow);
                 }
-                distribute_basket_tokens(&env, escrow_id, &escrow.payees, Some(escrow.fee_bps))?;
                 payout(&env, &escrow.token, &recipient, payee_net);
                 payout(&env, &escrow.token, buyer, buyer_net);
                 crate::internal::payout_basket_tokens_split(
@@ -656,23 +658,6 @@ impl Escrow {
                 payout(&env, &escrow.token, &recipient, payout_amount);
                 payout_basket_tokens(&env, escrow_id, &recipient, None)?;
             }
-            ResolutionType::Split(split_bps) => {
-                let buyer = escrow
-                    .buyer
-                    .clone()
-                    .ok_or(ContractError::EscrowHasNoBuyer)?;
-                for instruction in allocation.payee_allocations.iter() {
-                    payout(
-                        &env,
-                        &escrow.token,
-                        &instruction.recipient,
-                        instruction.amount,
-                    );
-                }
-                if allocation.buyer_amount > 0 {
-                    payout(&env, &escrow.token, &buyer, allocation.buyer_amount);
-                }
-                distribute_split_basket_tokens(&env, escrow_id, &escrow.payees, &buyer, split_bps)?;
             _ => {
                 payout(&env, &escrow.token, &recipient, payout_amount);
                 payout_basket_tokens(&env, escrow_id, &recipient, Some(escrow.fee_bps))?;

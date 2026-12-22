@@ -293,7 +293,7 @@ fn create_basket_escrow_core(
     Ok(escrow_id)
 }
 
-fn fund_escrow_core(
+fn fund_escrow_internal(
     env: &Env,
     escrow_id: u64,
     buyer: &Address,
@@ -687,8 +687,13 @@ impl Escrow {
     }
 
     /// Buyer funds a pending escrow. Transitions Pending → Funded.
+    ///
+    /// Funds both single-token escrows (`create_escrow`) and basket escrows
+    /// (`create_basket_escrow*`): every stored basket entry — primary token
+    /// included — is transferred from the buyer. For the explicit basket-only
+    /// entry point see [`Self::fund_basket_escrow`].
     pub fn fund_escrow(env: Env, escrow_id: u64, buyer: Address) -> Result<(), ContractError> {
-        fund_escrow_core(&env, escrow_id, &buyer, false)
+        fund_escrow_internal(&env, escrow_id, &buyer, false)
     }
 
     /// Create escrow with multiple resolvers and M-of-N voting threshold.
@@ -1892,16 +1897,23 @@ impl Escrow {
     /// Reverts with `EscrowExpired` if the `PendingExpiry` schedule or the
     /// blanket `PENDING_EXPIRY_WINDOW` has elapsed, `ConflictingRoles` if the
     /// buyer matches a payee or resolver, `NotAuthorizedBuyer` if a designated
-    /// buyer does not match, `BasketTokenMismatch` if no basket tokens are
-    /// stored for the escrow, and `InsufficientBalance` if the contract does
+    /// buyer does not match, `BasketTokenMismatch` if the escrow was not
+    /// created by `create_basket_escrow*` (i.e. has no stored basket — a
+    /// plain `create_escrow` escrow must be funded via `fund_escrow`
+    /// instead), and `InsufficientBalance` if the contract does
     /// not receive the full pledged amount for any token (e.g. a
     /// fee-on-transfer token).
+    ///
+    /// Shares [`fund_escrow_internal`] with `fund_escrow` (issue #1451), so a
+    /// basket escrow with a single token funds identically through either
+    /// entry point — the only difference is that this function rejects
+    /// escrows that were never created as baskets.
     pub fn fund_basket_escrow(
         env: Env,
         escrow_id: u64,
         buyer: Address,
     ) -> Result<(), ContractError> {
-        fund_escrow_core(&env, escrow_id, &buyer, true)
+        fund_escrow_internal(&env, escrow_id, &buyer, true)
     }
 
     /// Rotates the resolver for an escrow. Callable by any payee or admin.
@@ -2235,7 +2247,9 @@ impl Escrow {
     /// Executes a batch of contract calls in sequence, returning each call's
     /// result in the same order as `calls`. Supports a fixed allowlist of
     /// entry points (`initialize`, `pause_contract`, `unpause_contract`,
-    /// `create_escrow`, `fund_escrow`, `mark_shipped`, `confirm_delivery`,
+    /// `create_escrow`, `create_basket_escrow`,
+    /// `create_basket_escrow_multi`, `create_basket_escrow_fallback`,
+    /// `fund_escrow`, `fund_basket_escrow`, `mark_shipped`, `confirm_delivery`,
     /// `raise_dispute`, `resolve_dispute`, `auto_release`, `get_escrow`,
     /// `get_dispute`, `get_fee_config`, `set_arbitration_fee`,
     /// `get_arbitration_fee`, `rotate_resolver`, `cancel_escrow`); any other
@@ -2260,7 +2274,11 @@ impl Escrow {
         let s_pause_contract = Symbol::new(&env, "pause_contract");
         let s_unpause_contract = Symbol::new(&env, "unpause_contract");
         let s_create_escrow = Symbol::new(&env, "create_escrow");
+        let s_create_basket_escrow = Symbol::new(&env, "create_basket_escrow");
+        let s_create_basket_escrow_multi = Symbol::new(&env, "create_basket_escrow_multi");
+        let s_create_basket_escrow_fallback = Symbol::new(&env, "create_basket_escrow_fallback");
         let s_fund_escrow = Symbol::new(&env, "fund_escrow");
+        let s_fund_basket_escrow = Symbol::new(&env, "fund_basket_escrow");
         let s_mark_shipped = Symbol::new(&env, "mark_shipped");
         let s_confirm_delivery = Symbol::new(&env, "confirm_delivery");
         let s_raise_dispute = Symbol::new(&env, "raise_dispute");
@@ -2309,6 +2327,14 @@ impl Escrow {
                 dispatch_get_arbitration_fee(&env, &call.args)
             } else if call.function == s_create_escrow {
                 dispatch_create_escrow(&env, &call.args)?
+            } else if call.function == s_create_basket_escrow {
+                dispatch_create_basket_escrow(&env, &call.args)?
+            } else if call.function == s_create_basket_escrow_multi {
+                dispatch_create_basket_escrow_multi(&env, &call.args)?
+            } else if call.function == s_create_basket_escrow_fallback {
+                dispatch_create_basket_escrow_fallback(&env, &call.args)?
+            } else if call.function == s_fund_basket_escrow {
+                dispatch_fund_basket_escrow(&env, &call.args)?
             } else {
                 return Err(ContractError::NotAuthorized);
             };
@@ -2472,4 +2498,123 @@ fn dispatch_create_escrow(env: &Env, args: &Vec<Val>) -> Result<Val, ContractErr
         None,
     )?;
     Ok(res.into_val(env))
+}
+
+/// `create_basket_escrow` argument order: seller, buyer, resolver, tokens,
+/// amounts, fee_bps, shipping_window, notes, expires_at, grace_period.
+fn dispatch_create_basket_escrow(env: &Env, args: &Vec<Val>) -> Result<Val, ContractError> {
+    let seller: Address = parse_arg(env, args, 0)?;
+    let buyer: Option<Address> = parse_arg(env, args, 1)?;
+    let resolver: Address = parse_arg(env, args, 2)?;
+    let tokens: Vec<Address> = parse_arg(env, args, 3)?;
+    let amounts: Vec<i128> = parse_arg(env, args, 4)?;
+    let fee_bps: u32 = parse_arg(env, args, 5)?;
+    let shipping_window: u64 = parse_arg(env, args, 6)?;
+    let notes: Option<String> = parse_arg(env, args, 7)?;
+    let expires_at: Option<u64> = parse_arg(env, args, 8)?;
+    let grace_period: u64 = parse_arg(env, args, 9)?;
+    let res = Escrow::create_basket_escrow(
+        env.clone(),
+        seller,
+        buyer,
+        resolver,
+        tokens,
+        amounts,
+        fee_bps,
+        shipping_window,
+        notes,
+        expires_at,
+        grace_period,
+    )?;
+    Ok(res.into_val(env))
+}
+
+/// `create_basket_escrow_multi` argument order: seller, buyer, resolvers,
+/// threshold, primary_token, primary_amount, tokens, amounts, fee_bps,
+/// resolver_fee_bps, shipping_window, notes, expires_at, grace_period.
+fn dispatch_create_basket_escrow_multi(env: &Env, args: &Vec<Val>) -> Result<Val, ContractError> {
+    let seller: Address = parse_arg(env, args, 0)?;
+    let buyer: Option<Address> = parse_arg(env, args, 1)?;
+    let resolvers: Vec<Address> = parse_arg(env, args, 2)?;
+    let threshold: u32 = parse_arg(env, args, 3)?;
+    let primary_token: Address = parse_arg(env, args, 4)?;
+    let primary_amount: i128 = parse_arg(env, args, 5)?;
+    let tokens: Vec<Address> = parse_arg(env, args, 6)?;
+    let amounts: Vec<i128> = parse_arg(env, args, 7)?;
+    let fee_bps: u32 = parse_arg(env, args, 8)?;
+    let resolver_fee_bps: u32 = parse_arg(env, args, 9)?;
+    let shipping_window: u64 = parse_arg(env, args, 10)?;
+    let notes: Option<String> = parse_arg(env, args, 11)?;
+    let expires_at: Option<u64> = parse_arg(env, args, 12)?;
+    let grace_period: u64 = parse_arg(env, args, 13)?;
+    let res = Escrow::create_basket_escrow_multi(
+        env.clone(),
+        seller,
+        buyer,
+        resolvers,
+        threshold,
+        primary_token,
+        primary_amount,
+        tokens,
+        amounts,
+        fee_bps,
+        resolver_fee_bps,
+        shipping_window,
+        notes,
+        expires_at,
+        grace_period,
+    )?;
+    Ok(res.into_val(env))
+}
+
+/// `create_basket_escrow_fallback` argument order: seller, buyer,
+/// primary_resolver, backup_resolver, dispute_deadline, primary_token,
+/// primary_amount, tokens, amounts, fee_bps, resolver_fee_bps,
+/// shipping_window, notes, expires_at, grace_period.
+fn dispatch_create_basket_escrow_fallback(
+    env: &Env,
+    args: &Vec<Val>,
+) -> Result<Val, ContractError> {
+    let seller: Address = parse_arg(env, args, 0)?;
+    let buyer: Option<Address> = parse_arg(env, args, 1)?;
+    let primary_resolver: Address = parse_arg(env, args, 2)?;
+    let backup_resolver: Address = parse_arg(env, args, 3)?;
+    let dispute_deadline: u64 = parse_arg(env, args, 4)?;
+    let primary_token: Address = parse_arg(env, args, 5)?;
+    let primary_amount: i128 = parse_arg(env, args, 6)?;
+    let tokens: Vec<Address> = parse_arg(env, args, 7)?;
+    let amounts: Vec<i128> = parse_arg(env, args, 8)?;
+    let fee_bps: u32 = parse_arg(env, args, 9)?;
+    let resolver_fee_bps: u32 = parse_arg(env, args, 10)?;
+    let shipping_window: u64 = parse_arg(env, args, 11)?;
+    let notes: Option<String> = parse_arg(env, args, 12)?;
+    let expires_at: Option<u64> = parse_arg(env, args, 13)?;
+    let grace_period: u64 = parse_arg(env, args, 14)?;
+    let res = Escrow::create_basket_escrow_fallback(
+        env.clone(),
+        seller,
+        buyer,
+        primary_resolver,
+        backup_resolver,
+        dispute_deadline,
+        primary_token,
+        primary_amount,
+        tokens,
+        amounts,
+        fee_bps,
+        resolver_fee_bps,
+        shipping_window,
+        notes,
+        expires_at,
+        grace_period,
+    )?;
+    Ok(res.into_val(env))
+}
+
+/// `fund_basket_escrow` argument order: escrow_id, buyer.
+fn dispatch_fund_basket_escrow(env: &Env, args: &Vec<Val>) -> Result<Val, ContractError> {
+    let escrow_id: u64 = parse_arg(env, args, 0)?;
+    let buyer: Address = parse_arg(env, args, 1)?;
+    Escrow::fund_basket_escrow(env.clone(), escrow_id, buyer)?;
+    Ok(().into_val(env))
 }

@@ -77,9 +77,17 @@ impl Escrow {
     /// Returns pledged versus custodied balances for every token in a basket
     /// escrow.
     ///
-    /// Each entry pairs the amount recorded at creation with the contract's
-    /// current SEP-41 balance for that token, so integrators can tell whether
-    /// the basket has been funded, partially paid out, or already drained.
+    /// `pledged_amount` is the amount still locked for the escrow's lifetime:
+    /// the recorded entry amount while the escrow holds buyer funds
+    /// (`Funded`, `Shipped`, `Disputed`, `RefundRequested`,
+    /// `PendingFinalization`), and `0` before funding (`Pending`) and after
+    /// every terminal transition (`Completed`, `Refunded`, `Canceled`,
+    /// `Expired`) — the stored basket definition itself is immutable, so the
+    /// state decides whether those tokens are still escrowed. `contract_balance`
+    /// is always the contract's live SEP-41 balance for the token, so
+    /// integrators can tell whether the basket has been funded, partially
+    /// paid out, or already drained.
+    ///
     /// Reverts with [`ContractError::EscrowNotFound`] if `escrow_id` does not
     /// exist. Single-token escrows have no stored basket and return an empty
     /// vector. Read-only: the only state touched is the TTL extension of the
@@ -88,7 +96,19 @@ impl Escrow {
         env: Env,
         escrow_id: u64,
     ) -> Result<Vec<TokenBalanceInfo>, ContractError> {
-        load_escrow(&env, escrow_id)?;
+        let escrow = load_escrow(&env, escrow_id)?;
+
+        // Funds are only escrowed while the escrow is live: `Pending` has not
+        // been funded yet and every terminal state has already paid out (or
+        // returned) them, so the locked amount is zero in both cases.
+        let funds_locked = matches!(
+            escrow.state,
+            EscrowState::Funded
+                | EscrowState::Shipped
+                | EscrowState::Disputed
+                | EscrowState::RefundRequested
+                | EscrowState::PendingFinalization
+        );
 
         let basket_tokens = load_basket_tokens(&env, escrow_id)?;
         let contract = env.current_contract_address();
@@ -100,7 +120,7 @@ impl Escrow {
             let contract_balance = token::Client::new(&env, &entry.token).balance(&contract);
             balances.push_back(TokenBalanceInfo {
                 token: entry.token,
-                pledged_amount: entry.amount,
+                pledged_amount: if funds_locked { entry.amount } else { 0 },
                 contract_balance,
             });
         }

@@ -382,7 +382,6 @@ fn fund_basket_escrow_pulls_every_token_from_buyer() {
 }
 
 #[test]
-#[test]
 fn governance_basket_limit_reduction_only_restricts_new_escrows() {
     let fx = setup();
     let client = EscrowClient::new(&fx.env, &fx.contract_id);
@@ -2881,4 +2880,244 @@ fn basket_constructors_enforce_uniform_validation() {
     for r in try_all_constructors(&fx, &a.address, 0, SHIPPING_WINDOW, 0, &fx.resolver) {
         assert_eq!(r, Err(ContractError::TokenNotAllowed));
     }
+}
+
+// ── Issue #1449: state-aware basket balance queries + legacy key cleanup ────
+
+/// `get_basket_balances` reports the amount still locked for the escrow's
+/// lifetime: zero while `Pending`, full pledged amounts while funds are
+/// custodied (including `RefundRequested`), and zero again once the escrow
+/// reaches a terminal state — while `get_basket_tokens` keeps returning the
+/// immutable creation-time definition.
+#[test]
+fn get_basket_balances_tracks_locked_amounts_across_lifecycle() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let a = make_token(&fx.env);
+    let b = make_token(&fx.env);
+
+    let escrow_id = client.create_basket_escrow(
+        &fx.seller,
+        &None::<Address>,
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&a.address, &b.address]),
+        &vec_i128(&fx.env, &[1_000, 500]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+
+    // Pending: nothing is custodied yet.
+    let balances = client.get_basket_balances(&escrow_id);
+    assert_eq!(balances.len(), 2);
+    assert_eq!(balances.get(0).unwrap().pledged_amount, 0);
+    assert_eq!(balances.get(1).unwrap().pledged_amount, 0);
+
+    a.admin.mint(&fx.buyer, &1_000);
+    b.admin.mint(&fx.buyer, &500);
+    client.fund_basket_escrow(&escrow_id, &fx.buyer);
+
+    // Funded: full pledged amounts plus live contract balances.
+    let balances = client.get_basket_balances(&escrow_id);
+    assert_eq!(balances.get(0).unwrap().pledged_amount, 1_000);
+    assert_eq!(balances.get(0).unwrap().contract_balance, 1_000);
+    assert_eq!(balances.get(1).unwrap().pledged_amount, 500);
+    assert_eq!(balances.get(1).unwrap().contract_balance, 500);
+
+    // RefundRequested is still a live state: funds remain locked.
+    client.request_refund(&fx.buyer, &escrow_id);
+    let balances = client.get_basket_balances(&escrow_id);
+    assert_eq!(balances.get(0).unwrap().pledged_amount, 1_000);
+    assert_eq!(balances.get(1).unwrap().pledged_amount, 500);
+
+    // approve_refund → Refunded (terminal): locked amounts drop to zero and
+    // the contract balance is drained back to the buyer.
+    client.approve_refund(&fx.seller, &escrow_id);
+    assert_eq!(client.get_escrow(&escrow_id).state, EscrowState::Refunded);
+    let balances = client.get_basket_balances(&escrow_id);
+    assert_eq!(balances.get(0).unwrap().pledged_amount, 0);
+    assert_eq!(balances.get(0).unwrap().contract_balance, 0);
+    assert_eq!(balances.get(1).unwrap().pledged_amount, 0);
+    assert_eq!(balances.get(1).unwrap().contract_balance, 0);
+
+    // The immutable basket definition survives settlement.
+    let entries = client.get_basket_tokens(&escrow_id).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.get(0).unwrap().token, a.address);
+    assert_eq!(entries.get(0).unwrap().amount, 1_000);
+    assert_eq!(entries.get(1).unwrap().token, b.address);
+    assert_eq!(entries.get(1).unwrap().amount, 500);
+}
+
+/// Same lifecycle check for the `Completed` terminal state: a basket escrow
+/// funded, shipped, and confirmed reports zero locked balances afterwards.
+#[test]
+fn get_basket_balances_zeroes_after_completion() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let a = make_token(&fx.env);
+    let b = make_token(&fx.env);
+
+    let escrow_id = client.create_basket_escrow(
+        &fx.seller,
+        &None::<Address>,
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&a.address, &b.address]),
+        &vec_i128(&fx.env, &[1_000, 500]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+
+    a.admin.mint(&fx.buyer, &1_000);
+    b.admin.mint(&fx.buyer, &500);
+    client.fund_basket_escrow(&escrow_id, &fx.buyer);
+    client.mark_shipped(
+        &fx.seller,
+        &escrow_id,
+        &soroban_sdk::String::from_str(&fx.env, "TRACK-1"),
+    );
+    client.confirm_delivery(&fx.buyer, &escrow_id, &true);
+    assert_eq!(client.get_escrow(&escrow_id).state, EscrowState::Completed);
+
+    let balances = client.get_basket_balances(&escrow_id);
+    assert_eq!(balances.get(0).unwrap().pledged_amount, 0);
+    assert_eq!(balances.get(1).unwrap().pledged_amount, 0);
+    // Payout already moved the tokens out, so custodied balances are zero too.
+    assert_eq!(balances.get(0).unwrap().contract_balance, 0);
+    assert_eq!(balances.get(1).unwrap().contract_balance, 0);
+}
+
+/// Issue #1449 Part B: writing `BasketTokensV2` removes any stale legacy
+/// `BasketTokens` entry so the superseded key's rent is reclaimed.
+#[test]
+fn save_basket_tokens_removes_legacy_key() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let a = make_token(&fx.env);
+    let b = make_token(&fx.env);
+
+    let escrow_id = client.create_basket_escrow(
+        &fx.seller,
+        &None::<Address>,
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&a.address, &b.address]),
+        &vec_i128(&fx.env, &[1_000, 500]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+
+    fx.env.as_contract(&fx.contract_id, || {
+        // Simulate a pre-V2 deployment still carrying the legacy vector.
+        let mut legacy = Vec::new(&fx.env);
+        legacy.push_back(crate::TokenEntry {
+            token: a.address.clone(),
+            amount: 1_000,
+        });
+        fx.env
+            .storage()
+            .persistent()
+            .set(&crate::DataKey::BasketTokens(escrow_id), &legacy);
+        assert!(fx
+            .env
+            .storage()
+            .persistent()
+            .has(&crate::DataKey::BasketTokens(escrow_id)));
+
+        let basket = crate::internal::load_basket_tokens(&fx.env, escrow_id).unwrap();
+        crate::internal::save_basket_tokens(&fx.env, escrow_id, &basket).unwrap();
+
+        assert!(!fx
+            .env
+            .storage()
+            .persistent()
+            .has(&crate::DataKey::BasketTokens(escrow_id)));
+        assert!(fx
+            .env
+            .storage()
+            .persistent()
+            .has(&crate::DataKey::BasketTokensV2(escrow_id)));
+    });
+}
+
+// ── Issue #1451: deterministic funding semantics across entry points ────────
+
+/// A basket escrow created with a single token funds identically through
+/// `fund_escrow` and `fund_basket_escrow` — both delegate to the same
+/// `fund_escrow_internal` path (issue #1451).
+#[test]
+fn single_token_basket_funds_via_both_entry_points() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let a = make_token(&fx.env);
+
+    let mk = |fx: &Fx| {
+        client.create_basket_escrow(
+            &fx.seller,
+            &None::<Address>,
+            &fx.resolver,
+            &vec_addr(&fx.env, &[&a.address]),
+            &vec_i128(&fx.env, &[1_000]),
+            &0_u32,
+            &SHIPPING_WINDOW,
+            &None::<soroban_sdk::String>,
+            &None::<u64>,
+            &0_u64,
+        )
+    };
+
+    // Path 1: fund_escrow on a basket escrow.
+    let id1 = mk(&fx);
+    a.admin.mint(&fx.buyer, &1_000);
+    client.fund_escrow(&id1, &fx.buyer);
+    assert_eq!(client.get_escrow(&id1).state, EscrowState::Funded);
+    assert_eq!(a.token.balance(&fx.contract_id), 1_000);
+
+    // Path 2: fund_basket_escrow on an identical 1-token basket escrow.
+    let id2 = mk(&fx);
+    a.admin.mint(&fx.buyer, &1_000);
+    client.fund_basket_escrow(&id2, &fx.buyer);
+    assert_eq!(client.get_escrow(&id2).state, EscrowState::Funded);
+    assert_eq!(a.token.balance(&fx.contract_id), 2_000);
+}
+
+/// `fund_basket_escrow` rejects escrows created by plain `create_escrow`
+/// (no stored basket) with `BasketTokenMismatch`, while `fund_escrow`
+/// funds them normally — the deterministic split documented in
+/// ERROR_CODES.md #42.
+#[test]
+fn fund_basket_escrow_rejects_non_basket_escrow() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let token = make_token(&fx.env);
+
+    let mut payees = Vec::new(&fx.env);
+    payees.push_back(Payee {
+        address: fx.seller.clone(),
+        bps: 10_000,
+    });
+    let escrow_id = client.create_escrow_8(
+        &payees.into_val(&fx.env),
+        &None::<Address>,
+        &fx.resolver,
+        &token.address,
+        &1_000_i128,
+        &0_u32,
+        &SHIPPING_WINDOW,
+    );
+
+    let result = client.try_fund_basket_escrow(&escrow_id, &fx.buyer);
+    assert_eq!(result, Err(Ok(ContractError::BasketTokenMismatch)));
+
+    // fund_escrow still funds the same escrow.
+    token.admin.mint(&fx.buyer, &1_000);
+    client.fund_escrow(&escrow_id, &fx.buyer);
+    assert_eq!(client.get_escrow(&escrow_id).state, EscrowState::Funded);
 }
