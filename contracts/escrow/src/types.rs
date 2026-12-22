@@ -1146,6 +1146,12 @@ pub struct GlobalConfig {
     /// Maximum seconds a dispute may stay unresolved before a forced refund.
     pub dispute_timeout: u64,
     pub ttl_extension_ledgers: u32,
+    /// Maximum number of appeals allowed per dispute (#1462).
+    pub max_appeals: u32,
+    /// Maximum number of tokens allowed in a basket escrow (#1462).
+    pub max_basket_size: u32,
+    /// Admin timelock delay in seconds (#1462).
+    pub timelock_delay: u64,
     /// Bit-packed state flags for the boolean admin toggles that previously
     /// lived as separate storage fields. The layout is a single `u32` mask.
     pub state_flags: u32,

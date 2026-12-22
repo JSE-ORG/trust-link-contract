@@ -47,6 +47,9 @@ pub fn default_global_config() -> GlobalConfig {
         max_amount: MAX_ESCROW_AMOUNT,
         dispute_timeout: DEFAULT_DISPUTE_TIMEOUT,
         ttl_extension_ledgers: DEFAULT_TTL_EXTENSION,
+        max_appeals: crate::MAX_APPEALS,
+        max_basket_size: crate::MAX_BASKET_SIZE,
+        timelock_delay: crate::ADMIN_TIMELOCK_DELAY_SECONDS,
         state_flags: 0,
     }
 }
@@ -139,7 +142,7 @@ pub fn take_accumulated_fees(env: &Env, token: &Address) -> i128 {
 }
 
 /// Pre-v2 keys whose values now live in [`GlobalConfig`].
-fn legacy_global_config_keys() -> [DataKey; 13] {
+fn legacy_global_config_keys() -> [DataKey; 16] {
     [
         DataKey::FeeCollector,
         DataKey::Treasury,
@@ -154,6 +157,9 @@ fn legacy_global_config_keys() -> [DataKey; 13] {
         DataKey::TokenAllowlistEnabled,
         DataKey::ResolverStrict,
         DataKey::RecoveryMode,
+        DataKey::MaxAppeals,
+        DataKey::MaxBasketSize,
+        DataKey::AdminTimelockDelay,
     ]
 }
 
@@ -211,6 +217,15 @@ fn read_legacy_global_config(env: &Env) -> GlobalConfig {
         ttl_extension_ledgers: storage
             .get(&DataKey::TtlExtensionLedgers)
             .unwrap_or(defaults.ttl_extension_ledgers),
+        max_appeals: storage
+            .get(&DataKey::MaxAppeals)
+            .unwrap_or(defaults.max_appeals),
+        max_basket_size: storage
+            .get(&DataKey::MaxBasketSize)
+            .unwrap_or(defaults.max_basket_size),
+        timelock_delay: storage
+            .get(&DataKey::AdminTimelockDelay)
+            .unwrap_or(defaults.timelock_delay),
         state_flags,
     }
 }

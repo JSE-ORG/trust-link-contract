@@ -33,7 +33,7 @@ fn read_timelock_delay(env: &Env) -> u64 {
     env.storage()
         .instance()
         .get(&DataKey::AdminTimelockDelay)
-        .unwrap_or(ADMIN_TIMELOCK_DELAY_SECONDS)
+        .unwrap_or_else(|| storage::read_global_config(env).timelock_delay)
 }
 
 /// Computes the domain-separated hash that binds a timelock proposal to its

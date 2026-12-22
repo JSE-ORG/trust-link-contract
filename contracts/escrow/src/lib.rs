@@ -294,21 +294,21 @@ pub const MAX_MAX_APPEALS: u32 = 10;
 pub const MIN_MAX_BASKET_SIZE: u32 = 1;
 
 /// Returns the admin-configured maximum number of appeals, falling back to
-/// `MAX_APPEALS` if the admin has not overridden it.
+/// `GlobalConfig::max_appeals`.
 pub(crate) fn read_max_appeals(env: &Env) -> u32 {
     env.storage()
         .instance()
         .get(&DataKey::MaxAppeals)
-        .unwrap_or(MAX_APPEALS)
+        .unwrap_or_else(|| storage::read_global_config(env).max_appeals)
 }
 
 /// Returns the admin-configured maximum basket size, falling back to
-/// `MAX_BASKET_SIZE` if the admin has not overridden it.
+/// `GlobalConfig::max_basket_size`.
 pub(crate) fn read_max_basket_size(env: &Env) -> u32 {
     env.storage()
         .instance()
         .get(&DataKey::MaxBasketSize)
-        .unwrap_or(MAX_BASKET_SIZE)
+        .unwrap_or_else(|| storage::read_global_config(env).max_basket_size)
 }
 
 /// Default maximum duration (in seconds) a dispute may remain unresolved
