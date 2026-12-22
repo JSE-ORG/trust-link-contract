@@ -391,18 +391,10 @@ pub(crate) fn is_token_allowed(env: &Env, token: &Address) -> Result<(), Contrac
     if !is_token_allowlist_enabled(env) {
         return Ok(());
     }
-    // The allowlist is persisted as a `Vec<Address>` by `add_allowed_token` /
-    // `remove_allowed_token` and the timelocked variants. Reading it as a
-    // `Map<Address, bool>` (the historical mistake) traps with a
-    // `ConversionError` the moment the key is present, so the allowlist could
-    // never actually be enforced. Read the same shape the writers use and reuse
-    // the linear `contains` helper (Issue #1052).
-    let allowlist: soroban_sdk::Vec<Address> = env
-        .storage()
-        .instance()
-        .get(&DataKey::TokenAllowlist)
-        .unwrap_or(soroban_sdk::Vec::new(env));
-    if contains(&allowlist, token) {
+    // Issue #1463: membership is an O(1) per-address persistent-key lookup;
+    // the legacy instance `Vec<Address>` is drained into that layout lazily
+    // on first access.
+    if crate::storage::is_token_allowlisted(env, token) {
         return Ok(());
     }
     Err(ContractError::TokenNotAllowed)
@@ -542,6 +534,16 @@ pub(crate) fn validate_payees(env: &Env, payees: &BoundedPayees) -> Result<(), C
             .inner
             .get(i)
             .ok_or(ContractError::PayeeIndexOutOfBounds)?;
+
+        for j in (i + 1)..payees.inner.len() {
+            let other = payees
+                .inner
+                .get(j)
+                .ok_or(ContractError::PayeeIndexOutOfBounds)?;
+            if payee.address == other.address {
+                return Err(ContractError::ConflictingRoles);
+            }
+        }
         let bps = payee.bps;
 
         // Reject zero-share payees so every payee strictly increases the cumulative sum.
@@ -588,6 +590,33 @@ pub(crate) fn validate_combined_fees(
 ) -> Result<(), ContractError> {
     let combined = protocol_fee_bps
         .checked_add(arbitration_fee_bps)
+        .ok_or(ContractError::ArithmeticError)?;
+    if combined > MAX_COMBINED_FEE_BPS {
+        return Err(ContractError::FeeExceedsMax);
+    }
+    Ok(())
+}
+
+/// Validates the three global fee rates as both individual bounds and a
+/// combined ceiling. Escrow-level resolver fees are checked separately by
+/// `validate_total_fee_bps` against `MAX_TOTAL_FEE_BPS`.
+pub(crate) fn validate_global_fee_combo(
+    protocol_bps: u32,
+    platform_bps: u32,
+    arbitration_bps: u32,
+) -> Result<(), ContractError> {
+    if protocol_bps > MAX_ESCROW_FEE_BPS {
+        return Err(ContractError::ProtocolFeeExceedsMax);
+    }
+    if platform_bps > MAX_PLATFORM_FEE_BPS {
+        return Err(ContractError::PlatformFeeExceedsMax);
+    }
+    if arbitration_bps > MAX_ARBITRATION_FEE_BPS {
+        return Err(ContractError::ArbitrationFeeExceedsMax);
+    }
+    let combined = protocol_bps
+        .checked_add(platform_bps)
+        .and_then(|total| total.checked_add(arbitration_bps))
         .ok_or(ContractError::ArithmeticError)?;
     if combined > MAX_COMBINED_FEE_BPS {
         return Err(ContractError::FeeExceedsMax);
@@ -724,6 +753,47 @@ pub(crate) fn validate_treasury_change(
     Ok(config.treasury)
 }
 
+/// Validates a proposed new admin (issue #1453), enforcing the same role
+/// separation `initialize` applies to the initial admin so a timelocked or
+/// test-helper rotation cannot create a conflicting-role state:
+///
+/// - the address must be non-zero (`InvalidAddress`);
+/// - it must not be the current admin (`SameAddress`);
+/// - it must not equal the active fee collector or treasury (`InvalidAddress`);
+/// - it must not equal a `PendingFeeCollector` / `PendingTreasury` rotation
+///   queued to become active (`InvalidAddress`).
+///
+/// `config` is the caller's already-loaded [`GlobalConfig`]; the admin itself
+/// is read fresh because it lives outside `GlobalConfig`.
+pub(crate) fn validate_admin_change(
+    env: &Env,
+    config: &GlobalConfig,
+    new_admin: &Address,
+) -> Result<(), ContractError> {
+    if *new_admin == crate::zero_address(env) {
+        return Err(ContractError::InvalidAddress);
+    }
+    if *new_admin == require_admin(env)? {
+        return Err(ContractError::SameAddress);
+    }
+    if config.fee_collector.as_ref() == Some(new_admin)
+        || config.treasury.as_ref() == Some(new_admin)
+    {
+        return Err(ContractError::InvalidAddress);
+    }
+    let instance = env.storage().instance();
+    if instance
+        .get::<DataKey, Address>(&DataKey::PendingFeeCollector)
+        .is_some_and(|pending| &pending == new_admin)
+        || instance
+            .get::<DataKey, Address>(&DataKey::PendingTreasury)
+            .is_some_and(|pending| &pending == new_admin)
+    {
+        return Err(ContractError::InvalidAddress);
+    }
+    Ok(())
+}
+
 /// Updates the arbitration fee. Validates that arbitration fee + current
 /// protocol fee doesn't exceed combined cap.
 ///
@@ -741,11 +811,14 @@ pub(crate) fn update_arbitration_fee(
     }
     validate_arbitration_fee_bps(fee_bps)?;
     let mut config = read_fee_config(env);
-    // Validate that new arbitration fee + existing protocol fee doesn't exceed combined cap
-    validate_combined_fees(config.protocol_fee_bps, fee_bps)?;
     let global_config = read_global_config(env);
+    validate_global_fee_combo(
+        global_config.protocol_fee_bps,
+        global_config.platform_fee_bps,
+        fee_bps,
+    )?;
     validate_total_fee_bps(
-        config.protocol_fee_bps,
+        global_config.protocol_fee_bps,
         global_config.platform_fee_bps,
         fee_bps,
         0,
@@ -1043,6 +1116,11 @@ pub(crate) fn save_basket_tokens(
     env.storage()
         .persistent()
         .extend_ttl(&key, ext / TTL_THRESHOLD_DIVISOR, ext);
+    // Issue #1449: reclaim the rent of any superseded legacy
+    // `BasketTokens(escrow_id)` entry — V2 is authoritative once written.
+    env.storage()
+        .persistent()
+        .remove(&DataKey::BasketTokens(escrow_id));
     Ok(())
 }
 
@@ -1059,7 +1137,11 @@ pub(crate) fn load_basket_tokens(
 ) -> Result<BoundedBasket, ContractError> {
     let key = DataKey::BasketTokensV2(escrow_id);
     let ext = get_ttl_extension(env);
-    if let Some(basket) = env.storage().persistent().get::<_, BoundedBasket>(&key) {
+    if let Some(basket) = env
+        .storage()
+        .persistent()
+        .get::<DataKey, BoundedBasket>(&key)
+    {
         let basket = BoundedBasket::try_new(basket.inner)
             .map_err(|_| ContractError::BasketIndexOutOfBounds)?;
         env.storage()
@@ -1469,6 +1551,7 @@ pub(crate) fn payout_basket_tokens_split(
     let basket_tokens = load_basket_tokens(env, escrow_id)?;
 
     let config = crate::storage::read_global_config(env);
+
     for i in 0..basket_tokens.len() {
         let entry = basket_tokens
             .get(i)
@@ -1476,6 +1559,12 @@ pub(crate) fn payout_basket_tokens_split(
         if !is_transferable_basket_entry(&entry, primary_token) {
             continue;
         }
+        let protocol_fee = crate::helpers::payout::calculate_fee(entry.amount, fee_bps)?;
+        let fee_collector = if protocol_fee > 0 {
+            Some(crate::storage::require_fee_collector(env)?)
+        } else {
+            None
+        };
         let (payee_net, buyer_net) = crate::helpers::payout::transfer_basket_split_with_fees(
             env,
             escrow_id,
@@ -1486,16 +1575,19 @@ pub(crate) fn payout_basket_tokens_split(
             split_bps,
             fee_bps,
             escrow.platform_fee_bps,
+            fee_collector.as_ref(),
             config.treasury.as_ref(),
         )?;
         for (recipient, amount) in [(payee, payee_net), (buyer, buyer_net)] {
-            crate::events::emit_basket_token_settled(
-                env,
-                escrow_id,
-                entry.token.clone(),
-                recipient.clone(),
-                amount,
-            );
+            if amount > 0 {
+                crate::events::emit_basket_token_settled(
+                    env,
+                    escrow_id,
+                    entry.token.clone(),
+                    recipient.clone(),
+                    amount,
+                );
+            }
         }
     }
     Ok(())
@@ -1511,6 +1603,9 @@ pub(crate) fn payout_basket_tokens_split(
 /// paths (`confirm_delivery`, `auto_release`, `co_signed_release`, and a
 /// `Release` dispute resolution); refund paths keep the single-recipient
 /// behaviour.
+// shortcut: no release path calls this yet (they still use
+// payout_basket_tokens); add the call sites when multi-payee basket payouts
+// land. Kept rather than deleted because upstream added it for that migration.
 pub(crate) fn distribute_basket_tokens(
     env: &Env,
     escrow_id: u64,
@@ -1519,7 +1614,7 @@ pub(crate) fn distribute_basket_tokens(
 ) -> Result<(), ContractError> {
     let escrow = load_escrow(env, escrow_id)?;
     let primary_token = &escrow.token;
-    let basket_tokens = load_basket_tokens(env, escrow_id)?;
+    let basket_tokens = load_basket_tokens(env, escrow_id);
 
     let config = crate::storage::read_global_config(env);
 
@@ -1531,6 +1626,10 @@ pub(crate) fn distribute_basket_tokens(
             continue;
         }
         let protocol_fee = crate::helpers::payout::calculate_fee(entry.amount, fee_bps)?;
+        if protocol_fee > 0 {
+            crate::storage::require_fee_collector(env)?;
+            crate::storage::add_accumulated_fee(env, &entry.token, protocol_fee)?;
+        }
         let platform_fee = match config.treasury.as_ref() {
             Some(_) => {
                 crate::helpers::payout::calculate_fee(entry.amount, escrow.platform_fee_bps)?
@@ -1543,27 +1642,32 @@ pub(crate) fn distribute_basket_tokens(
             .ok_or(ContractError::AmountCalculationOverflow)?
             .checked_sub(platform_fee)
             .ok_or(ContractError::AmountCalculationOverflow)?;
-        let shares = distribute_to_payees(env, &entry.token, payees, net_amount, Some(escrow_id))?;
-        let total_fee = protocol_fee
-            .checked_add(platform_fee)
-            .ok_or(ContractError::AmountCalculationOverflow)?;
-        let mut fee_emitted = false;
-        for i in 0..shares.len() {
-            let amount = shares.get(i).ok_or(ContractError::PayeeIndexOutOfBounds)?;
+        let mut remaining = net_amount;
+        for payee_index in 1..payees.inner.len() {
             let payee = payees
                 .inner
-                .get(i)
+                .get(payee_index)
                 .ok_or(ContractError::PayeeIndexOutOfBounds)?;
-            if amount > 0 || !fee_emitted {
+            let payee_amount =
+                crate::helpers::payout::floored_payee_share(net_amount, payee.bps)?;
+            if payee_amount > 0 {
+                crate::helpers::payout::payout(
+                    env,
+                    &entry.token,
+                    &payee.address,
+                    payee_amount,
+                );
                 crate::events::emit_basket_token_payout(
                     env,
                     escrow_id,
                     entry.token.clone(),
                     payee.address.clone(),
-                    amount,
-                    if fee_emitted { 0 } else { total_fee },
+                    payee_amount,
+                    protocol_fee,
                 );
-                fee_emitted = true;
+                remaining = remaining
+                    .checked_sub(payee_amount)
+                    .ok_or(ContractError::ArithmeticError)?;
             }
             crate::events::emit_basket_token_settled(
                 env,
@@ -1573,7 +1677,26 @@ pub(crate) fn distribute_basket_tokens(
                 amount,
             );
         }
-        crate::storage::add_accumulated_fee(env, &entry.token, protocol_fee)?;
+        let first_payee = payees
+            .inner
+            .get(0)
+            .ok_or(ContractError::PayeeIndexOutOfBounds)?;
+        if remaining > 0 {
+            crate::helpers::payout::payout(
+                env,
+                &entry.token,
+                &first_payee.address,
+                remaining,
+            );
+            crate::events::emit_basket_token_payout(
+                env,
+                escrow_id,
+                entry.token.clone(),
+                first_payee.address.clone(),
+                remaining,
+                protocol_fee,
+            );
+        }
         if let Some(treasury_addr) = config.treasury.as_ref() {
             crate::helpers::payout::payout_platform_fee(
                 env,
@@ -1595,6 +1718,7 @@ pub(crate) fn distribute_split_basket_tokens(
     payees: &BoundedPayees,
     buyer: &Address,
     seller_bps: u32,
+    fee_bps: u32,
 ) -> Result<(), ContractError> {
     if seller_bps > BASIS_POINTS {
         return Err(ContractError::InvalidAmount);
@@ -1623,31 +1747,50 @@ pub(crate) fn distribute_split_basket_tokens(
         if !is_transferable_basket_entry(&entry, &escrow.token) {
             continue;
         }
-        let protocol_fee = crate::helpers::payout::calculate_fee(entry.amount, escrow.fee_bps)?;
-        let platform_fee = if treasury.is_some() {
-            crate::helpers::payout::calculate_fee(entry.amount, escrow.platform_fee_bps)?
-        } else {
-            0
+        let protocol_fee =
+            crate::helpers::payout::calculate_fee(entry.amount, fee_bps)?;
+        let platform_fee = match config.treasury.as_ref() {
+            Some(_) => {
+                crate::helpers::payout::calculate_fee(entry.amount, escrow.platform_fee_bps)?
+            }
+            None => 0,
         };
-        let total_fees = protocol_fee
-            .checked_add(platform_fee)
-            .ok_or(ContractError::AmountCalculationOverflow)?;
-        if total_fees > entry.amount {
-            return Err(ContractError::InsufficientBalance);
-        }
-        let (seller_gross, _) = crate::helpers::payout::split_net(entry.amount, seller_bps)?;
-        let seller_net = seller_gross.saturating_sub(total_fees).max(0);
-        let buyer_net = entry
-            .amount
-            .checked_sub(seller_net)
-            .and_then(|remaining| remaining.checked_sub(total_fees))
-            .ok_or(ContractError::AmountCalculationOverflow)?;
-        let shares = distribute_to_payees(env, &entry.token, payees, seller_net, Some(escrow_id))?;
-        payout(env, &entry.token, buyer, buyer_net);
         if protocol_fee > 0 {
+            crate::storage::require_fee_collector(env)?;
             crate::storage::add_accumulated_fee(env, &entry.token, protocol_fee)?;
         }
-        if let Some(treasury_addr) = treasury.as_ref() {
+        let seller_amount = entry
+            .amount
+            .checked_mul(i128::from(seller_bps))
+            .ok_or(ContractError::ArithmeticError)?
+            .checked_div(i128::from(BASIS_POINTS))
+            .ok_or(ContractError::ArithmeticError)?;
+        let buyer_amount = entry
+            .amount
+            .checked_sub(seller_amount)
+            .ok_or(ContractError::ArithmeticError)?;
+        let total_fee = protocol_fee
+            .checked_add(platform_fee)
+            .ok_or(ContractError::AmountCalculationOverflow)?;
+        let seller_fee = total_fee.min(seller_amount);
+        let buyer_fee = total_fee
+            .checked_sub(seller_fee)
+            .ok_or(ContractError::AmountCalculationOverflow)?;
+        let seller_net = seller_amount
+            .checked_sub(seller_fee)
+            .ok_or(ContractError::AmountCalculationOverflow)?;
+        let buyer_net = buyer_amount
+            .checked_sub(buyer_fee)
+            .ok_or(ContractError::AmountCalculationOverflow)?;
+        distribute_to_payees(
+            env,
+            &entry.token,
+            payees,
+            seller_net,
+            Some(escrow_id),
+        )?;
+        payout(env, &entry.token, buyer, buyer_net);
+        if let Some(treasury_addr) = config.treasury.as_ref() {
             crate::helpers::payout::payout_platform_fee(
                 env,
                 escrow_id,
@@ -2087,8 +2230,11 @@ pub(crate) fn compute_appeal_fee(
     escrow_amount: i128,
     arbitration_fee: i128,
     resolver_fee: i128,
-    appeal_round: u32,
+    appeal_count: u32,
 ) -> Result<(i128, i128, u32), ContractError> {
+    let appeal_round = appeal_count
+        .checked_add(1)
+        .ok_or(ContractError::MaxAppealsReached)?;
     let multiplier = appeal_round.min(crate::MAX_APPEAL_FEE_MULTIPLIER);
     let appeal_fee_bps = read_appeal_fee_bps(env)
         .checked_mul(multiplier)
@@ -2222,19 +2368,15 @@ pub(crate) fn create_escrow_internal(
         }
     }
 
-    // Issue #393: resolver registry — reject unknown resolvers in strict mode
+    // Issue #393: resolver registry — reject unknown resolvers in strict mode.
+    // Issue #1463: O(1) per-address membership key (legacy vector drained
+    // lazily on first access).
     if crate::storage::read_global_config(env).state_flags
         & crate::types::GLOBAL_CONFIG_FLAG_RESOLVER_STRICT
         != 0
+        && !crate::storage::is_resolver_approved(env, &resolver)
     {
-        let approved: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::ApprovedResolvers)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(env));
-        if !contains(&approved, &resolver) {
-            return Err(ContractError::UnauthorizedResolver);
-        }
+        return Err(ContractError::UnauthorizedResolver);
     }
 
     // Token allowlist check

@@ -9,9 +9,9 @@
 extern crate std;
 
 use crate::{
-    ActionPausedEvent, ActionUnpausedEvent, AmountLimitsUpdated, ContractPausedEvent,
-    ContractUnpausedEvent, Escrow, EscrowClient, ResolverApproved, ResolverRemoved,
-    ResolverStrictUpdated, TimelockExecuted, TimelockOperation, TimelockQueued,
+    ActionPausedEvent, ActionUnpausedEvent, AdminAccepted, AdminPending, AmountLimitsUpdated,
+    ContractPausedEvent, ContractUnpausedEvent, Escrow, EscrowClient, ResolverApproved,
+    ResolverRemoved, ResolverStrictUpdated, TimelockExecuted, TimelockOperation, TimelockQueued,
     TtlExtensionUpdated,
 };
 use soroban_sdk::{
@@ -34,7 +34,44 @@ fn setup() -> (Env, EscrowClient<'static>, Address, Address) {
     (env, client, contract_id, admin)
 }
 
-/// Returns true if a contract event with the given exact two-symbol topic pair
+#[test]
+fn historical_event_emitters_use_the_current_schema_version() {
+    assert_eq!(EVENT_SCHEMA_VERSION, 4);
+    let (env, client, contract_id, admin) = setup();
+
+    assert!(event_emitted::<ContractInitialized, _>(
+        &env,
+        &contract_id,
+        symbol_short!("Contract"),
+        symbol_short!("Init"),
+        |event| event.schema_version == EVENT_SCHEMA_VERSION && event.admin == admin,
+    ));
+
+    let token = Address::generate(&env);
+    client.add_allowed_token(&admin, &token);
+    assert!(event_emitted::<TokenAllowlistUpdated, _>(
+        &env,
+        &contract_id,
+        symbol_short!("Token"),
+        symbol_short!("Allowlist"),
+        |event| event.schema_version == EVENT_SCHEMA_VERSION && event.added,
+    ));
+
+    env.as_contract(&contract_id, || {
+        crate::events::emit_fee_updated(&env, 100, 200)
+    });
+    assert!(event_emitted::<FeeUpdated, _>(
+        &env,
+        &contract_id,
+        symbol_short!("Fee"),
+        symbol_short!("Updated"),
+        |event| event.schema_version == EVENT_SCHEMA_VERSION
+            && event.old_fee_bps == 100
+            && event.new_fee_bps == 200,
+    ));
+}
+
+/// Returns true if a contract event with the given two-symbol topic prefix
 /// was emitted whose decoded data payload satisfies `predicate`.
 fn event_emitted<T, F>(
     env: &Env,
@@ -370,6 +407,45 @@ fn admin_rotation_emits_cancellation_and_mismatch_reason() {
     ));
 }
 
+#[test]
+fn two_step_admin_transfer_emits_pending_then_accepted_and_rotated() {
+    let (env, client, contract_id, old_admin) = setup();
+    let new_admin = Address::generate(&env);
+
+    client.set_pending_admin(&old_admin, &new_admin);
+    assert!(event_emitted::<AdminPending, _>(
+        &env,
+        &contract_id,
+        symbol_short!("Admin"),
+        symbol_short!("Pending"),
+        |event| event.old_admin == old_admin && event.pending_admin == new_admin,
+    ));
+    // Ownership has not moved yet.
+    assert!(!event_emitted::<crate::AdminRotated, _>(
+        &env,
+        &contract_id,
+        symbol_short!("Admin"),
+        symbol_short!("Rotated"),
+        |_| true,
+    ));
+
+    client.accept_admin(&new_admin);
+    assert!(event_emitted::<AdminAccepted, _>(
+        &env,
+        &contract_id,
+        symbol_short!("Admin"),
+        symbol_short!("Accepted"),
+        |event| event.old_admin == old_admin && event.new_admin == new_admin,
+    ));
+    assert!(event_emitted::<crate::AdminRotated, _>(
+        &env,
+        &contract_id,
+        symbol_short!("Admin"),
+        symbol_short!("Rotated"),
+        |event| event.old_admin == old_admin && event.new_admin == new_admin,
+    ));
+}
+
 mod golden_xdr {
     //! Golden XDR snapshots for every event payload. Each fixture serializes
     //! to ScVal XDR and must decode back to the identical struct. The digest
@@ -555,6 +631,28 @@ mod golden_xdr {
             timestamp: GOLDEN_TIMESTAMP
         },
         "5dcac02d8bbf7b48d7dae1796fa63c049c1a752cd695cacc5880142915e97685"
+    );
+    golden_event!(
+        golden_admin_pending,
+        AdminPending,
+        |env| AdminPending {
+            schema_version: crate::EVENT_SCHEMA_VERSION,
+            old_admin: golden_address(env, 92),
+            pending_admin: golden_address(env, 161),
+            timestamp: GOLDEN_TIMESTAMP
+        },
+        "2847dafa160b43f048c68b12ab91d959ea02cd70b0181a882410ef13e1f059c4"
+    );
+    golden_event!(
+        golden_admin_accepted,
+        AdminAccepted,
+        |env| AdminAccepted {
+            schema_version: crate::EVENT_SCHEMA_VERSION,
+            old_admin: golden_address(env, 92),
+            new_admin: golden_address(env, 161),
+            timestamp: GOLDEN_TIMESTAMP
+        },
+        "be9227d2dc531badb2fd92c00db62937eff74454b0af1ab16ad46a6f5adb938e"
     );
     golden_event!(
         golden_contract_paused_event,

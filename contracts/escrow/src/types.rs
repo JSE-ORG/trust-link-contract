@@ -161,6 +161,11 @@ pub enum DataKey {
     /// TTL: Extended when fees are accrued or withdrawn
     AccumulatedFees(Address),
 
+    /// Claimable fees attributed to one fee collector and token.
+    /// Discriminant: 52
+    /// Serialization: i128 (~16 bytes XDR)
+    CollectorFees(Address, Address),
+
     /// Schema version of the data currently in storage. Absent on contracts
     /// deployed before migrations existed, which is read as version 0.
     /// Instance storage. Used to coordinate multi-step migrations.
@@ -306,6 +311,12 @@ pub enum DataKey {
     /// Serialization: u64 (~8 bytes XDR per shard)
     /// TTL: Extended on escrow state transitions
     ShardedCounter(u32, u32),
+
+    /// Per-token sharded arbitration fee telemetry. Keyed by `(token, bucket)`.
+    /// Persistent storage replaces the legacy instance `TotalArbitrationFees` key.
+    /// Discriminant: 51
+    /// Serialization: i128 (~16 bytes XDR per shard)
+    ArbitrationFeeShard(Address, u32),
 
     // ═══════════════════════════════════════════════════════════════════════════
     // PAGED STORAGE — Sharded Collections (Discriminants 36–50)
@@ -469,6 +480,10 @@ pub enum DataKey {
     /// Serialization: u32 (~4 bytes XDR)
     /// TTL: Extended when merchant tier is set or queried
     MerchantFeeTier(Address),
+    /// Admin address awaiting acceptance via `accept_admin`. Set by
+    /// `set_pending_admin`, which leaves `DataKey::Admin` unchanged until the
+    /// proposed address proves key ownership by accepting.
+    PendingAdmin,
 
     /// Evidence log for a single dispute appeal round:
     /// `EvidenceLogRound(escrow_id, round)` stores the `Vec<EvidenceEntry>`
@@ -483,6 +498,72 @@ pub enum DataKey {
     /// Serialization: Vec<EvidenceEntry> (bounded, <= `MAX_EVIDENCE_ENTRIES` per round)
     /// TTL: Extended when evidence is added, reviewed, or `extend_escrow_ttl` runs
     EvidenceLogRound(u64, u32),
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // ADMIN REGISTRY MEMBERSHIP & UPGRADE HISTORY BOUNDS (Discriminants 55–61)
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Per-address membership flags plus paged enumeration for the token
+    // allowlist and the approved-resolver registry, and a monotonic counter
+    // backing the bounded `UpgradeHistory` ring buffer. Append only.
+    // ═══════════════════════════════════════════════════════════════════════════
+    /// O(1) membership flag for an allowlisted token: `AllowedToken(token)` →
+    /// `bool`. Replaces linear scans of the legacy instance-storage
+    /// `TokenAllowlist` vector on every escrow-creation path (issue #1463).
+    /// Persistent storage with per-entry TTL extended on writes and hits.
+    /// Discriminant: 55
+    /// Serialization: bool (~1 byte XDR value + ~32 byte key)
+    /// TTL: Extended on add/remove and on membership reads
+    AllowedToken(Address),
+
+    /// O(1) membership flag for an approved resolver:
+    /// `ApprovedResolver(resolver)` → `bool`. Same rationale as
+    /// [`DataKey::AllowedToken`] for the resolver registry (issue #1463).
+    /// Persistent storage with per-entry TTL.
+    /// Discriminant: 56
+    /// Serialization: bool (~1 byte XDR value + ~32 byte key)
+    /// TTL: Extended on add/remove and on membership reads
+    ApprovedResolver(Address),
+
+    /// One page of the allowlisted-token enumeration:
+    /// `AllowedTokenPage(page_index)` → `Vec<Address>` holding up to
+    /// `REGISTRY_PAGE_SIZE` entries in insertion order. Drives
+    /// `get_allowed_tokens` without reloading a single unbounded vector
+    /// (issue #1463).
+    /// Persistent storage per page.
+    /// Discriminant: 57
+    /// Serialization: Vec<Address> (bounded, REGISTRY_PAGE_SIZE max)
+    /// TTL: Extended when the page is written or enumerated
+    AllowedTokenPage(u32),
+
+    /// Total number of allowlisted tokens. Drives `AllowedTokenPage` reads.
+    /// Discriminant: 58
+    /// Serialization: u32 (~4 bytes XDR)
+    /// TTL: Extended when the allowlist is modified
+    AllowedTokenCount,
+
+    /// One page of the approved-resolver enumeration:
+    /// `ApprovedResolverPage(page_index)` → `Vec<Address>`. Drives
+    /// `get_approved_resolvers` (issue #1463).
+    /// Persistent storage per page.
+    /// Discriminant: 59
+    /// Serialization: Vec<Address> (bounded, REGISTRY_PAGE_SIZE max)
+    /// TTL: Extended when the page is written or enumerated
+    ApprovedResolverPage(u32),
+
+    /// Total number of approved resolvers. Drives `ApprovedResolverPage` reads.
+    /// Discriminant: 60
+    /// Serialization: u32 (~4 bytes XDR)
+    /// TTL: Extended when the resolver registry is modified
+    ApprovedResolverCount,
+
+    /// Total number of upgrade records ever appended to `UpgradeHistory`
+    /// (issue #1458). The bounded ring buffer caps stored records at
+    /// `MAX_UPGRADE_HISTORY_RECORDS`, so this monotonic counter — not the
+    /// vector length — is the source of each record's `version`.
+    /// Discriminant: 61
+    /// Serialization: u32 (~4 bytes XDR)
+    /// TTL: Extended on every `execute_upgrade`
+    UpgradeCount,
 }
 
 // ════════════════════════════════════════════════════════════════════════════════════════
@@ -525,6 +606,7 @@ mod discriminant_tests {
     /// a runtime type mismatch and data loss.
     #[test]
     fn test_datakey_discriminants_unchanged() {
+        let env = soroban_sdk::Env::default();
         // We validate by constructing key variants from each tier boundary.
         // If a variant is missing, reordered, or inserted in the wrong place,
         // construction will fail or discriminant mismatches will be caught at the host level.
@@ -560,12 +642,19 @@ mod discriminant_tests {
 
         // If all these construct without error, the enum is in its expected layout.
         // If a variant is missing or reordered, construction fails here.
+        let _allowed_token = DataKey::AllowedToken(crate::zero_address(&env));
+        let _approved_resolver = DataKey::ApprovedResolver(crate::zero_address(&env));
+        let _allowed_token_page = DataKey::AllowedTokenPage(0u32);
+        let _allowed_token_count = DataKey::AllowedTokenCount;
+        let _approved_resolver_page = DataKey::ApprovedResolverPage(0u32);
+        let _approved_resolver_count = DataKey::ApprovedResolverCount;
+        let _upgrade_count = DataKey::UpgradeCount;
     }
 
     /// Documents the total number of DataKey variants as of the last layout review.
     /// Update this constant when appending new variants and re-run `make check`.
     ///
-    /// **Current layout**: 55 variants (Discriminants 0–54).
+    /// **Current layout**: 62 variants (Discriminants 0–61).
     ///
     /// If you add a new variant:
     /// 1. Append it at the very end (after `EvidenceLogRound`).
@@ -576,14 +665,17 @@ mod discriminant_tests {
     /// 6. Run `make check` to verify no clippy lints.
     #[test]
     fn test_datakey_variant_count_documentation() {
-        // Expected variant count: 54 (Discriminants 0–53)
+        // Expected variant count: 62 (Discriminants 0–61)
         // - Instance: 17 variants (Admin + config)
         // - Persistent: 19 variants (Core escrow + legacy collections)
         // - Paged: 15 variants (Message, BuyerEscrow, etc. with counts)
         // - Config: 4 variants (GlobalConfig, BasketTokensV2, UpgradeHistory, InvalidatedTimelockOp)
         // - Merchant: 1 variant (MerchantFeeTier)
         // - Evidence: 1 variant (EvidenceLogRound)
-        // Total: 55 variants, discriminants 0–54.
+        // - Registry/upgrade bounds: 7 variants (AllowedToken, ApprovedResolver,
+        //   AllowedTokenPage, AllowedTokenCount, ApprovedResolverPage,
+        //   ApprovedResolverCount, UpgradeCount)
+        // Total: 62 variants, discriminants 0–61.
 
         // Verify: This is a documentation check. The contract deploys if Soroban
         // successfully maps variants to XDR type codes. If you've removed a variant,
@@ -593,7 +685,7 @@ mod discriminant_tests {
         // so the expected count (54, discriminants 0–53) lives in the doc
         // comments above as a checklist: if you add or remove variants, update
         // the number there and the layout table in the [`DataKey`] module docs.
-        const EXPECTED_VARIANT_COUNT: usize = 55;
+        const EXPECTED_VARIANT_COUNT: usize = 62;
         const _: () = ();
     }
 
@@ -1146,6 +1238,12 @@ pub struct GlobalConfig {
     /// Maximum seconds a dispute may stay unresolved before a forced refund.
     pub dispute_timeout: u64,
     pub ttl_extension_ledgers: u32,
+    /// Maximum number of appeals allowed per dispute (#1462).
+    pub max_appeals: u32,
+    /// Maximum number of tokens allowed in a basket escrow (#1462).
+    pub max_basket_size: u32,
+    /// Admin timelock delay in seconds (#1462).
+    pub timelock_delay: u64,
     /// Bit-packed state flags for the boolean admin toggles that previously
     /// lived as separate storage fields. The layout is a single `u32` mask.
     pub state_flags: u32,
@@ -1306,6 +1404,7 @@ pub struct UpgradeRecord {
     /// Contract version counter after the upgrade (monotonically increasing).
     pub version: u32,
 }
+
 /// Maximum number of payees per escrow. Enforced by [`BoundedPayees`] so
 /// storage cost is bounded at creation time and the length-prefix overhead of
 /// an unbounded `Vec` is eliminated.
@@ -1419,6 +1518,9 @@ pub enum TimelockOperation {
     SetMaxBasketSize = 19,
     SetAppealFee = 20,
     SetTimelockDelay = 21,
+    /// Enabling recovery mode (issue #1460). Requires the standard admin
+    /// timelock; `recovery_withdraw` additionally requires a global pause.
+    EnableRecoveryMode = 22,
 }
 
 impl TimelockOperation {
@@ -1445,6 +1547,7 @@ impl TimelockOperation {
             19 => Some(Self::SetMaxBasketSize),
             20 => Some(Self::SetAppealFee),
             21 => Some(Self::SetTimelockDelay),
+            22 => Some(Self::EnableRecoveryMode),
             _ => None,
         }
     }

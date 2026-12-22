@@ -91,7 +91,7 @@ pub const CONTRACT_VERSION: u32 = 1;
 /// Bump this whenever the layout of a stored type changes, and extend
 /// [`Escrow::migrate`] with the corresponding step. Initialized contracts
 /// deployed before versioning existed report version 1; see `docs/UPGRADES.md`.
-pub const STORAGE_VERSION: u32 = 2;
+pub const STORAGE_VERSION: u32 = 3;
 
 /// Maximum platform fee in basis points (200 = 2%).
 ///
@@ -262,6 +262,12 @@ pub const MAX_IDS_PER_QUERY: u32 = 50;
 /// and `get_escrows_by_seller`, regardless of the caller-supplied `limit`.
 pub const MAX_ESCROWS_PER_PAGE: u64 = 50;
 
+/// Maximum number of [`UpgradeRecord`] entries retained in the bounded
+/// `DataKey::UpgradeHistory` ring buffer (issue #1458). Once the buffer is
+/// full, appending a new record evicts the oldest so the single persistent
+/// entry can never grow past Soroban's per-entry serialization budget.
+pub const MAX_UPGRADE_HISTORY_RECORDS: u32 = 50;
+
 /// Default maximum escrow amount, capped to preserve arithmetic safety for fee
 /// calculations and aggregate accounting operations.
 ///
@@ -295,21 +301,21 @@ pub const MAX_MAX_APPEALS: u32 = 10;
 pub const MIN_MAX_BASKET_SIZE: u32 = 1;
 
 /// Returns the admin-configured maximum number of appeals, falling back to
-/// `MAX_APPEALS` if the admin has not overridden it.
+/// `GlobalConfig::max_appeals`.
 pub(crate) fn read_max_appeals(env: &Env) -> u32 {
     env.storage()
         .instance()
         .get(&DataKey::MaxAppeals)
-        .unwrap_or(MAX_APPEALS)
+        .unwrap_or_else(|| storage::read_global_config(env).max_appeals)
 }
 
 /// Returns the admin-configured maximum basket size, falling back to
-/// `MAX_BASKET_SIZE` if the admin has not overridden it.
+/// `GlobalConfig::max_basket_size`.
 pub(crate) fn read_max_basket_size(env: &Env) -> u32 {
     env.storage()
         .instance()
         .get(&DataKey::MaxBasketSize)
-        .unwrap_or(MAX_BASKET_SIZE)
+        .unwrap_or_else(|| storage::read_global_config(env).max_basket_size)
 }
 
 /// Default maximum duration (in seconds) a dispute may remain unresolved
@@ -458,6 +464,7 @@ fn resolve_or_vote_internal(
 
 mod malicious_token;
 mod test;
+mod test_address_registries;
 mod test_admin;
 mod test_admin_event_emissions;
 mod test_admin_rotation;
@@ -517,6 +524,7 @@ mod test_pagination_and_limits;
 mod test_pause;
 mod test_pending_expiry;
 mod test_query_improvements;
+mod test_recovery_mode;
 mod test_refund_override;
 mod test_resolution;
 mod test_resolver_registry;
@@ -534,5 +542,6 @@ mod test_string_length;
 mod test_token_allowlist;
 mod test_ttl;
 mod test_unauthorized;
+mod test_upgrade_history;
 mod test_upgrade_migration;
 mod test_vote;

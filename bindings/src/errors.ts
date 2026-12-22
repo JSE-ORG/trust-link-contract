@@ -130,7 +130,7 @@ export const ERROR_MESSAGES: Readonly<Record<ErrorCode, string>> = {
   [ErrorCode.DeliveryNotRecorded]:
     "Auto-release attempted before delivery has been recorded.",
   [ErrorCode.ConflictingRoles]:
-    "Two roles that must be distinct have been assigned the same address.",
+    "Two roles conflict, or a payee address repeats within the payee list.",
   [ErrorCode.DisputeWindowStillOpen]:
     "Delivery cannot be confirmed while the dispute window is still open.",
   [ErrorCode.UnauthorizedResolver]:

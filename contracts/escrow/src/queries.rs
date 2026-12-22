@@ -77,9 +77,17 @@ impl Escrow {
     /// Returns pledged versus custodied balances for every token in a basket
     /// escrow.
     ///
-    /// Each entry pairs the amount recorded at creation with the contract's
-    /// current SEP-41 balance for that token, so integrators can tell whether
-    /// the basket has been funded, partially paid out, or already drained.
+    /// `pledged_amount` is the amount still locked for the escrow's lifetime:
+    /// the recorded entry amount while the escrow holds buyer funds
+    /// (`Funded`, `Shipped`, `Disputed`, `RefundRequested`,
+    /// `PendingFinalization`), and `0` before funding (`Pending`) and after
+    /// every terminal transition (`Completed`, `Refunded`, `Canceled`,
+    /// `Expired`) — the stored basket definition itself is immutable, so the
+    /// state decides whether those tokens are still escrowed. `contract_balance`
+    /// is always the contract's live SEP-41 balance for the token, so
+    /// integrators can tell whether the basket has been funded, partially
+    /// paid out, or already drained.
+    ///
     /// Reverts with [`ContractError::EscrowNotFound`] if `escrow_id` does not
     /// exist. Single-token escrows have no stored basket and return an empty
     /// vector. Read-only: the only state touched is the TTL extension of the
@@ -88,7 +96,19 @@ impl Escrow {
         env: Env,
         escrow_id: u64,
     ) -> Result<Vec<TokenBalanceInfo>, ContractError> {
-        load_escrow(&env, escrow_id)?;
+        let escrow = load_escrow(&env, escrow_id)?;
+
+        // Funds are only escrowed while the escrow is live: `Pending` has not
+        // been funded yet and every terminal state has already paid out (or
+        // returned) them, so the locked amount is zero in both cases.
+        let funds_locked = matches!(
+            escrow.state,
+            EscrowState::Funded
+                | EscrowState::Shipped
+                | EscrowState::Disputed
+                | EscrowState::RefundRequested
+                | EscrowState::PendingFinalization
+        );
 
         let basket_tokens = load_basket_tokens(&env, escrow_id)?;
         let contract = env.current_contract_address();
@@ -100,7 +120,7 @@ impl Escrow {
             let contract_balance = token::Client::new(&env, &entry.token).balance(&contract);
             balances.push_back(TokenBalanceInfo {
                 token: entry.token,
-                pledged_amount: entry.amount,
+                pledged_amount: if funds_locked { entry.amount } else { 0 },
                 contract_balance,
             });
         }
@@ -127,18 +147,13 @@ impl Escrow {
         if dispute.appeal_count >= crate::read_max_appeals(&env) {
             return Err(ContractError::MaxAppealsReached);
         }
-        // Same single computation of the upcoming round as `appeal_dispute`
-        // (issue #1415): `appeal_count + 1`, 1-based.
-        let next_round = dispute
-            .appeal_count
-            .checked_add(1)
-            .ok_or(ContractError::MaxAppealsReached)?;
         let (fee, _, _) = compute_appeal_fee(
             &env,
             escrow.amount,
             dispute.arbitration_fee,
             dispute.resolver_fee,
             next_round,
+            dispute.appeal_count,
         )?;
         Ok(fee)
     }
@@ -422,15 +437,16 @@ impl Escrow {
         })
     }
 
-    /// Returns the complete chronological list of on-chain upgrade records.
+    /// Returns the retained on-chain upgrade records, oldest first.
     ///
     /// Each entry is an [`UpgradeRecord`] appended by `execute_upgrade` and
-    /// is immutable after insertion — the list forms a tamper-evident audit
-    /// ledger. Returns an empty `Vec` if the contract has never been upgraded.
+    /// is immutable after insertion. The history is a bounded ring buffer of
+    /// `MAX_UPGRADE_HISTORY_RECORDS` entries (issue #1458): once full, the
+    /// oldest record is evicted on each upgrade, so this view returns the most
+    /// recent upgrades rather than the complete history. Returns an empty
+    /// `Vec` if the contract has never been upgraded. Reading extends the
+    /// entry's TTL so the audit log does not silently expire.
     pub fn get_upgrade_history(env: Env) -> soroban_sdk::Vec<crate::types::UpgradeRecord> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::UpgradeHistory)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env))
+        storage::read_upgrade_history(&env)
     }
 }

@@ -179,11 +179,6 @@ pub fn split_net(net: i128, split_bps: u32) -> Result<(i128, i128), ContractErro
 pub fn calculate_protocol_fee(amount: i128, fee_bps: u32) -> Result<(i128, i128), ContractError> {
     let breakdown = compute_fee_breakdown(amount, fee_bps, 0)?;
     Ok((breakdown.protocol_fee, breakdown.net_amount))
-    let fee = bps_floor_mul(amount, fee_bps)?;
-    let net = amount
-        .checked_sub(fee)
-        .ok_or(ContractError::AmountCalculationOverflow)?;
-    Ok((fee, net))
 }
 
 /// Transfers `amount` from the contract to `recipient` after deducting the
@@ -226,20 +221,24 @@ pub(crate) fn transfer_basket_with_fees(
     amount: i128,
     fee_bps: u32,
     platform_fee_bps: u32,
+    fee_collector: Option<&Address>,
     treasury: Option<&Address>,
 ) -> Result<(i128, i128), ContractError> {
-    let fees = compute_fee_breakdown(
-        amount,
-        fee_bps,
-        if treasury.is_some() {
-            platform_fee_bps
-        } else {
-            0
-        },
-    )?;
-    let total_fee = fees
-        .protocol_fee
-        .checked_add(fees.platform_fee)
+    let protocol_fee = calculate_fee(amount, fee_bps)?;
+    if protocol_fee > 0 && fee_collector.is_none() {
+        crate::storage::require_fee_collector(env)?;
+    }
+    let platform_fee = match treasury {
+        Some(_) => calculate_fee(amount, platform_fee_bps)?,
+        None => 0,
+    };
+    let net_amount = amount
+        .checked_sub(protocol_fee)
+        .ok_or(ContractError::AmountCalculationOverflow)?
+        .checked_sub(platform_fee)
+        .ok_or(ContractError::AmountCalculationOverflow)?;
+    let total_fee = protocol_fee
+        .checked_add(platform_fee)
         .ok_or(ContractError::AmountCalculationOverflow)?;
 
     payout(env, token_addr, recipient, fees.net_amount);
@@ -324,32 +323,41 @@ pub(crate) fn transfer_basket_split_with_fees(
     split_bps: u32,
     fee_bps: u32,
     platform_fee_bps: u32,
+    fee_collector: Option<&Address>,
     treasury: Option<&Address>,
 ) -> Result<(i128, i128), ContractError> {
-    let fees = compute_fee_breakdown(
-        amount,
-        fee_bps,
-        if treasury.is_some() {
-            platform_fee_bps
-        } else {
-            0
-        },
-    )?;
-    let total_fee = fees
-        .protocol_fee
-        .checked_add(fees.platform_fee)
+    let protocol_fee = calculate_fee(amount, fee_bps)?;
+    if protocol_fee > 0 && fee_collector.is_none() {
+        crate::storage::require_fee_collector(env)?;
+    }
+    let platform_fee = match treasury {
+        Some(_) => calculate_fee(amount, platform_fee_bps)?,
+        None => 0,
+    };
+    let total_fee = protocol_fee
+        .checked_add(platform_fee)
         .ok_or(ContractError::AmountCalculationOverflow)?;
 
-    let (payee_gross, _) = split_net(amount, split_bps)?;
-    // Fees come out of the seller share first; the buyer only absorbs the
-    // part the seller share cannot cover (see doc comment). `max(0)` floors
-    // the share — `saturating_sub` alone can still go negative.
-    let payee_net = payee_gross.saturating_sub(total_fee).max(0);
-    let buyer_net = amount
-        .checked_sub(payee_net)
-        .ok_or(ContractError::AmountCalculationOverflow)?
-        .checked_sub(total_fee)
+    let (payee_gross, buyer_gross) = split_net(amount, split_bps)?;
+
+    let payee_fee = total_fee.min(payee_gross);
+    let buyer_fee = total_fee
+        .checked_sub(payee_fee)
         .ok_or(ContractError::AmountCalculationOverflow)?;
+    let payee_net = payee_gross
+        .checked_sub(payee_fee)
+        .ok_or(ContractError::AmountCalculationOverflow)?;
+    let buyer_net = buyer_gross
+        .checked_sub(buyer_fee)
+        .ok_or(ContractError::AmountCalculationOverflow)?;
+
+    let accounted = payee_net
+        .checked_add(buyer_net)
+        .and_then(|v| v.checked_add(total_fee))
+        .ok_or(ContractError::AmountCalculationOverflow)?;
+    if accounted != amount {
+        return Err(ContractError::AmountCalculationOverflow);
+    }
 
     payout(env, token_addr, payee, payee_net);
     payout(env, token_addr, buyer, buyer_net);

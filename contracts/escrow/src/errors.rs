@@ -51,7 +51,7 @@ pub enum ContractError {
     SameAddress = 19,
     /// Returned when an escrow amount exceeds the maximum allowed limit.
     AmountExceedsMaximum = 20,
-    /// Returned when a tracking ID is empty or otherwise invalid for shipment.
+    /// Returned when a tracking ID is empty, whitespace-only, or contains control characters.
     InvalidTrackingId = 21,
     /// Returned when auto-release is attempted before delivery has been recorded.
     DeliveryNotRecorded = 22,
@@ -202,9 +202,12 @@ pub enum ContractError {
     /// Returned by `submit_dispute_evidence` when the escrow's evidence log
     /// already holds `MAX_EVIDENCE_ENTRIES` entries.
     EvidenceLimitReached = 81,
-    /// Direct unpause is blocked while timelocked governance is required.
+    /// Returned when `unpause_contract` is called directly while
+    /// `GLOBAL_CONFIG_FLAG_TIMELOCKED_UNPAUSE_ONLY` is set. The caller must
+    /// use `queue_unpause_contract` → `execute_unpause_contract` instead.
     DirectUnpauseBlocked = 82,
-    /// A split resolution's payee share is outside the supported range.
+    /// Returned when a `ResolutionType::Split(bps)` resolution carries a
+    /// payee share greater than `BASIS_POINTS` (`10_000`).
     InvalidSplitBps = 83,
     /// Returned when a value exists under `DataKey::Escrow` or
     /// `DataKey::Dispute` but cannot be deserialized into its expected
@@ -214,6 +217,9 @@ pub enum ContractError {
     /// and indexers do not mistake schema corruption for a missing record
     /// (issue #1410).
     StorageDecodeError = 84,
-    /// The appeal window has elapsed; no further appeal can be filed.
+    /// Returned by `appeal_dispute` when the appeal window
+    /// (`resolved_at + APPEAL_WINDOW`) has already elapsed (issue #1415).
+    /// Distinct from `DisputeWindowStillOpen`, which covers dispute-window
+    /// timing on `raise_dispute`/`confirm_delivery`.
     AppealWindowClosed = 85,
 }

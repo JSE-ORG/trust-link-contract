@@ -86,6 +86,9 @@ where
         })
 }
 
+/// Like [`has_event`] but requires the event's full topic list to equal
+/// `topics` — e.g. `&["Basket", "Payout"]` for the two-symbol basket event
+/// topics `(symbol_short!("Basket"), symbol_short!("Payout"))`.
 pub(crate) fn has_event_with_topics<T, F>(
     env: &Env,
     contract_id: &Address,
@@ -103,13 +106,17 @@ where
         .iter()
         .any(|event| match &event.body {
             soroban_sdk::xdr::ContractEventBody::V0(v0) => {
-                if v0.topics.len() != topics.len() {
+                if v0.topics.len() as usize != topics.len() {
                     return false;
                 }
-                for (actual, expected) in v0.topics.iter().zip(topics.iter()) {
-                    if Symbol::try_from_val(env, actual).ok().as_ref()
-                        != Some(&Symbol::new(env, expected))
-                    {
+                for (i, expected) in topics.iter().enumerate() {
+                    let Some(raw) = v0.topics.get(i) else {
+                        return false;
+                    };
+                    let Ok(topic) = Symbol::try_from_val(env, raw) else {
+                        return false;
+                    };
+                    if topic != Symbol::new(env, expected) {
                         return false;
                     }
                 }

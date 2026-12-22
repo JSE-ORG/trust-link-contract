@@ -475,6 +475,14 @@ fn test_dispute_allocations_include_protocol_fee() {
         0_i128,
         &fee_collector,
     );
+    let result = calculate_dispute_allocations(
+        &env,
+        &escrow,
+        &resolution,
+        arbitration_fee,
+        0_i128,
+        &fee_collector,
+    );
 
     assert!(result.is_ok());
     let transfers = result.unwrap();
@@ -500,13 +508,9 @@ fn test_dispute_allocations_include_protocol_fee() {
     assert_eq!(arbitration_transfer.recipient, fee_collector);
     assert_eq!(arbitration_transfer.amount, arbitration_fee);
 
-    // Verify invariant: net + protocol fee == escrow amount, plus the
-    // separately collected arbitration fee.
+    // Verify invariant: net + protocol_fee == escrow.amount
     assert_eq!(seller_transfer.amount + fee_transfer.amount, escrow.amount);
-    assert_eq!(
-        seller_transfer.amount + fee_transfer.amount + arbitration_transfer.amount,
-        escrow.amount + arbitration_fee
-    );
+    assert_eq!(seller_transfer.amount + fee_transfer.amount, escrow.amount);
 }
 
 #[test]
@@ -557,6 +561,14 @@ fn test_dispute_allocations_zero_fee_no_fee_transfer() {
     let arbitration_fee = 50_000_i128;
     let resolution = ResolutionType::Refund;
 
+    let result = calculate_dispute_allocations(
+        &env,
+        &escrow,
+        &resolution,
+        arbitration_fee,
+        0_i128,
+        &fee_collector,
+    );
     let result = calculate_dispute_allocations(
         &env,
         &escrow,

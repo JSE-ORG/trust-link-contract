@@ -118,12 +118,9 @@ fn ensure_resolver_approved(env: &Env, resolver: &Address) -> Result<(), Contrac
     {
         return Ok(());
     }
-    let approved: Vec<Address> = env
-        .storage()
-        .instance()
-        .get(&DataKey::ApprovedResolvers)
-        .unwrap_or_else(|| Vec::new(env));
-    if contains(&approved, resolver) {
+    // Issue #1463: O(1) per-address membership key (legacy vector drained
+    // lazily on first access).
+    if crate::storage::is_resolver_approved(env, resolver) {
         Ok(())
     } else {
         Err(ContractError::UnauthorizedResolver)
@@ -236,13 +233,15 @@ fn create_basket_escrow_core(
     grace_period: u64,
 ) -> Result<u64, ContractError> {
     let notes = notes.unwrap_or_else(|| String::from_str(env, ""));
+    let effective_fee_bps =
+        fee_bps.saturating_sub(storage::merchant_fee_discount_bps(env, &seller));
     validate_basket_creation_params(
         env,
         &seller,
         buyer.as_ref(),
         &resolvers,
         &entries,
-        fee_bps,
+        effective_fee_bps,
         resolver_fee_bps,
         shipping_window,
         &notes,
@@ -267,7 +266,7 @@ fn create_basket_escrow_core(
         resolvers,
         token: primary.token.clone(),
         amount: primary.amount,
-        fee_bps,
+        fee_bps: effective_fee_bps,
         resolver_fee_bps,
         platform_fee_bps: 0,
         arbitration_fee_bps: 0,
@@ -296,7 +295,97 @@ fn create_basket_escrow_core(
     Ok(escrow_id)
 }
 
-fn fund_escrow_core(
+fn reject_delivery_proposal_impl(
+    env: &Env,
+    caller: Address,
+    escrow_id: u64,
+    raise_dispute: bool,
+    reason: Option<Symbol>,
+    evidence_hash: Option<BytesN<32>>,
+) -> Result<(), ContractError> {
+    auth!(caller);
+    let mut escrow = load_escrow(env, escrow_id)?;
+
+    let buyer = escrow
+        .buyer
+        .clone()
+        .ok_or(ContractError::EscrowHasNoBuyer)?;
+    if caller != buyer {
+        return Err(ContractError::NotAuthorizedBuyer);
+    }
+
+    let key = DataKey::DeliveryProposal(escrow_id);
+    if !env.storage().persistent().has(&key) {
+        return Err(ContractError::DeliveryNotProposed);
+    }
+
+    if raise_dispute {
+        ensure_action_not_paused(env, Symbol::new(env, "raise_dispute"))?;
+        if escrow.state != EscrowState::Funded && escrow.state != EscrowState::Shipped {
+            return Err(terminal_state_error(
+                &escrow.state,
+                ContractError::InvalidState,
+            ));
+        }
+        if env.ledger().timestamp() >= (escrow.packed_timestamps & 0xFFFF_FFFF) {
+            return Err(ContractError::DisputeWindowStillOpen);
+        }
+
+        let reason = reason.ok_or(ContractError::InvalidDisputeReason)?;
+        if !crate::DISPUTE_REASONS
+            .iter()
+            .any(|allowed| Symbol::new(env, allowed) == reason)
+        {
+            return Err(ContractError::InvalidDisputeReason);
+        }
+
+        let evidence_hash = evidence_hash.ok_or(ContractError::InvalidEvidenceHash)?;
+        if evidence_hash.to_array() == [0u8; 32] {
+            return Err(ContractError::InvalidEvidenceHash);
+        }
+
+        let prev_state = escrow.state.clone();
+        escrow.state = EscrowState::Disputed;
+        let description = Bytes::new(env);
+        let dispute_data = DisputeData {
+            escrow_id,
+            reason: reason.clone(),
+            description: description.clone(),
+            evidence_hash: evidence_hash.clone(),
+            status: DisputeStatus::Active,
+            disputed_at: env.ledger().timestamp(),
+            tracking_id: escrow.tracking_id.clone(),
+            resolution: 0,
+            resolved_by: None,
+            appeal_count: 0,
+            resolved_at: 0,
+            arbitration_fee: 0,
+            resolver_fee: 0,
+            fees_charged: false,
+            compensated_resolvers: Vec::new(env),
+            resolution_reason: None,
+            resolution_memo: Bytes::new(env),
+        };
+
+        save_escrow(env, escrow_id, &escrow, Some(&prev_state));
+        save_dispute(env, escrow_id, &dispute_data);
+        clear_delivery_proposal(env, escrow_id);
+        increment_sharded_counter(env, COUNTER_KIND_DISPUTED, escrow_id)?;
+        emit_dispute_raised(
+            env,
+            escrow_id,
+            buyer,
+            reason,
+            description,
+            evidence_hash,
+            prev_state,
+            EscrowState::Disputed,
+        );
+    } else {
+        env.storage().persistent().remove(&key);
+        emit_delivery_proposal_cancelled(env, escrow_id);
+    }
+fn fund_escrow_internal(
     env: &Env,
     escrow_id: u64,
     buyer: &Address,
@@ -338,7 +427,7 @@ fn fund_escrow_core(
     let dispute_deadline = now
         .checked_add(DISPUTE_WINDOW)
         .ok_or(ContractError::ArithmeticOverflow)?;
-    let basket_tokens = load_basket_tokens(env, escrow_id);
+    let basket_tokens = load_basket_tokens(env, escrow_id)?;
     if require_basket && basket_tokens.is_empty() {
         return Err(ContractError::BasketTokenMismatch);
     }
@@ -402,8 +491,8 @@ fn fund_escrow_core(
 
     let basket_event_data = if require_basket || basket_tokens.len() > 1 {
         let mut tuples = Vec::new(env);
-        for entry in basket_tokens.iter() {
-            tuples.push_back((entry.token, entry.amount));
+        for entry in basket_tokens.inner.iter() {
+            tuples.push_back((entry.token.clone(), entry.amount));
         }
         Some(tuples)
     } else {
@@ -690,134 +779,13 @@ impl Escrow {
     }
 
     /// Buyer funds a pending escrow. Transitions Pending → Funded.
+    ///
+    /// Funds both single-token escrows (`create_escrow`) and basket escrows
+    /// (`create_basket_escrow*`): every stored basket entry — primary token
+    /// included — is transferred from the buyer. For the explicit basket-only
+    /// entry point see [`Self::fund_basket_escrow`].
     pub fn fund_escrow(env: Env, escrow_id: u64, buyer: Address) -> Result<(), ContractError> {
-        fund_escrow_core(&env, escrow_id, &buyer, false)
-        ensure_action_not_paused(&env, Symbol::new(&env, "FUND"))?;
-        let mut escrow = load_escrow(&env, escrow_id)?;
-
-        if escrow.state != EscrowState::Pending {
-            return Err(terminal_state_error(
-                &escrow.state,
-                ContractError::InvalidState,
-            ));
-        }
-        auth!(buyer);
-
-        let now = env.ledger().timestamp();
-
-        // Fail fast if the dispute deadline is unrepresentable: funding must
-        // record `funded_at + DISPUTE_WINDOW`, so an overflow here is fatal
-        // regardless of expiry state (see
-        // test_dispute_deadline_overflow).
-        now.checked_add(DISPUTE_WINDOW)
-            .ok_or(ContractError::ArithmeticOverflow)?;
-
-        crate::internal::ensure_funding_not_expired(&env, escrow_id)?;
-
-        // Security: buyer must differ from seller and resolver.
-        for i in 0..escrow.payees.inner.len() {
-            let payee = escrow
-                .payees
-                .inner
-                .get(i)
-                .ok_or(ContractError::IndexOutOfBounds)?;
-            if buyer == payee.address {
-                return Err(ContractError::ConflictingRoles);
-            }
-        }
-        if escrow.resolvers.contains(&buyer) {
-            return Err(ContractError::ConflictingRoles);
-        }
-        if let Some(ref expected_buyer) = escrow.buyer {
-            if &buyer != expected_buyer {
-                return Err(ContractError::NotAuthorizedBuyer);
-            }
-        }
-
-        transfer_helper(
-            &env,
-            &escrow.token,
-            &buyer,
-            &env.current_contract_address(),
-            escrow.amount,
-        );
-
-        // Transfer additional basket tokens if this is a basket escrow.
-        // `is_transferable_basket_entry` is the same predicate
-        // `payout_basket_tokens` uses to skip the primary token, so the funding
-        // and payout legs can never drift apart (Issue #1053).
-        let basket_tokens = load_basket_tokens(&env, escrow_id)?;
-        for i in 0..basket_tokens.len() {
-            let entry = basket_tokens
-                .get(i)
-                .ok_or(ContractError::IndexOutOfBounds)?;
-            if is_transferable_basket_entry(&entry, &escrow.token) {
-                transfer_helper(
-                    &env,
-                    &entry.token,
-                    &buyer,
-                    &env.current_contract_address(),
-                    entry.amount,
-                );
-            }
-        }
-
-        let now = env.ledger().timestamp();
-        let prev_state = escrow.state.clone();
-        escrow.buyer = Some(buyer.clone());
-        escrow.state = EscrowState::Funded;
-        let fee_config = crate::storage::read_global_config(&env);
-        escrow.platform_fee_bps = fee_config.platform_fee_bps;
-        escrow.arbitration_fee_bps = fee_config.arbitration_fee_bps;
-        let dispute_deadline = now
-            .checked_add(DISPUTE_WINDOW)
-            .ok_or(ContractError::ArithmeticOverflow)?;
-        // Pack: high 32 bits = funded_at, low 32 bits = dispute_deadline.
-        // Rejects timestamps that do not fit in 32 bits instead of truncating.
-        escrow.packed_timestamps = EscrowData::pack_timestamps(now, dispute_deadline)?;
-
-        // Index the buyer for lookup (paged, bounded per storage entry).
-        storage::append_buyer_escrow_index(&env, &buyer, escrow_id);
-
-        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
-            .ok_or(ContractError::InvalidStateTransition)?;
-
-        // Issue #811: Clear PendingExpiry now that escrow is funded. This key was set at
-        // creation to auto-cancel unfunded escrows after PENDING_EXPIRY_WINDOW (7 days).
-        // Once Funded, the escrow can no longer expire from Pending timeout, so remove
-        // the key. Otherwise, ensure_not_expired will incorrectly reject subsequent
-        // operations (mark_shipped, cancel_escrow, mutual_cancel) if now >= expires_at,
-        // even though the escrow is no longer in Pending state.
-        env.storage()
-            .persistent()
-            .remove(&DataKey::PendingExpiry(escrow_id));
-        emit_pending_expiry_cleared(&env, escrow_id);
-
-        // Build basket_tokens event data if this is a basket escrow
-        let basket_event_data = if basket_tokens.len() > 1 {
-            let mut tuples = soroban_sdk::Vec::new(&env);
-            for i in 0..basket_tokens.len() {
-                let entry = basket_tokens
-                    .get(i)
-                    .ok_or(ContractError::IndexOutOfBounds)?;
-                tuples.push_back((entry.token, entry.amount));
-            }
-            Some(tuples)
-        } else {
-            None
-        };
-
-        emit_escrow_funded(
-            &env,
-            escrow_id,
-            transition_index,
-            buyer,
-            escrow.amount,
-            crate::EscrowState::Pending,
-            crate::EscrowState::Funded,
-            basket_event_data,
-        );
-        Ok(())
+        fund_escrow_internal(&env, escrow_id, &buyer, false)
     }
 
     /// Create escrow with multiple resolvers and M-of-N voting threshold.
@@ -1369,6 +1337,18 @@ impl Escrow {
         if tracking_id.len() > MAX_TRACKING_ID_LEN {
             return Err(ContractError::InputTooLong);
         }
+        let mut has_printable_ascii = false;
+        for byte in tracking_id.to_bytes().iter() {
+            if byte < 0x20 || byte == 0x7f {
+                return Err(ContractError::InvalidTrackingId);
+            }
+            if byte > 0x20 && byte <= 0x7e {
+                has_printable_ascii = true;
+            }
+        }
+        if !has_printable_ascii {
+            return Err(ContractError::InvalidTrackingId);
+        }
 
         let shipped_at = now;
         let prev_state = escrow.state.clone();
@@ -1470,35 +1450,41 @@ impl Escrow {
         Ok(())
     }
 
-    /// Buyer rejects a pending delivery proposal (issue #912). Explicit,
-    /// buyer-only counterpart to `cancel_delivery_proposal` for the case where
-    /// the buyer — not the admin — determines the proposed delivery should not
-    /// be formalized. Reverts with `NotAuthorizedBuyer` if `caller` is not the
-    /// escrow's buyer, or `DeliveryNotProposed` if no proposal is pending.
+    /// Buyer rejects a pending delivery proposal (issue #912). The escrow
+    /// remains in its current state; use
+    /// `reject_delivery_proposal_with_dispute` to atomically open a dispute.
     pub fn reject_delivery_proposal(
         env: Env,
         caller: Address,
         escrow_id: u64,
     ) -> Result<(), ContractError> {
-        auth!(caller);
-        let escrow = load_escrow(&env, escrow_id)?;
+        reject_delivery_proposal_impl(&env, caller, escrow_id, false, None, None)
+    }
 
-        let buyer = escrow
-            .buyer
-            .clone()
-            .ok_or(ContractError::EscrowHasNoBuyer)?;
-        if caller != buyer {
-            return Err(ContractError::NotAuthorizedBuyer);
-        }
-
-        let key = DataKey::DeliveryProposal(escrow_id);
-        if !env.storage().persistent().has(&key) {
-            return Err(ContractError::DeliveryNotProposed);
-        }
-
-        env.storage().persistent().remove(&key);
-        emit_delivery_proposal_cancelled(&env, escrow_id);
-        Ok(())
+    /// Buyer rejects a pending delivery proposal and optionally raises a
+    /// dispute in the same transaction. When `raise_dispute` is true, both
+    /// `reason` and `evidence_hash` are required and validated as in
+    /// `raise_dispute`; the dispute description is initialized as empty.
+    /// Missing or invalid values return `InvalidDisputeReason` or
+    /// `InvalidEvidenceHash`. The escrow must still be within its dispute
+    /// window. On success, the proposal is deleted and both
+    /// `DeliveryProposalCancelled` and `DisputeRaised` are emitted.
+    pub fn reject_delivery_proposal_with_dispute(
+        env: Env,
+        caller: Address,
+        escrow_id: u64,
+        raise_dispute: bool,
+        reason: Option<Symbol>,
+        evidence_hash: Option<BytesN<32>>,
+    ) -> Result<(), ContractError> {
+        reject_delivery_proposal_impl(
+            &env,
+            caller,
+            escrow_id,
+            raise_dispute,
+            reason,
+            evidence_hash,
+        )
     }
 
     /// Records the delivery of an escrow after the 24-hour timelock has elapsed. Callable by admin.
@@ -1664,14 +1650,6 @@ impl Escrow {
             auth!(payee.address);
         }
 
-        let first_payee = escrow
-            .payees
-            .inner
-            .get(0)
-            .ok_or(ContractError::IndexOutOfBounds)?
-            .address
-            .clone();
-
         // Allow early release from Funded or Shipped states, but not if disputed.
         if escrow.state != EscrowState::Funded && escrow.state != EscrowState::Shipped {
             return Err(terminal_state_error(
@@ -1685,6 +1663,8 @@ impl Escrow {
         }
 
         let fee_config = read_fee_config(&env);
+        let fee_collector = crate::storage::require_fee_collector(&env)?;
+
         let prev_state = escrow.state.clone();
         let mut updated = escrow;
         updated.state = EscrowState::Completed;
@@ -1696,29 +1676,26 @@ impl Escrow {
         clear_delivery_proposal(&env, escrow_id);
         record_escrow_completed(&env, escrow_id)?;
 
-        let fees = crate::helpers::payout::compute_fee_breakdown(
+        transfer_with_protocol_fee(
+            &env,
+            &updated.token,
+            &first_payee,
+            &fee_collector,
             updated.amount,
             fee_config.protocol_fee_bps,
-            0,
         )?;
-        payout(&env, &updated.token, &first_payee, fees.net_amount);
-        crate::storage::add_accumulated_fee(&env, &updated.token, fees.protocol_fee)?;
-        payout_basket_tokens(
+        distribute_basket_tokens(
             &env,
             escrow_id,
-            &first_payee,
-            Some(fee_config.protocol_fee_bps),
+            &updated.payees,
+            fee_config.protocol_fee_bps,
         )?;
         let co_signed_payees = updated.payees.len();
-        let co_signed_payees = escrow.payees.len();
-        let snapshot_fee_bps = escrow.fee_bps;
-        let (prev_state, _, transition_index) =
-            settle_escrow_to_payees(&env, &mut escrow, escrow_id, snapshot_fee_bps)?;
         emit_escrow_completed(
             &env,
             escrow_id,
             transition_index,
-            first_payee,
+            first_payee_addr,
             escrow.amount,
             snapshot_fee_bps,
             co_signed_payees,
@@ -2055,172 +2032,23 @@ impl Escrow {
     /// Reverts with `EscrowExpired` if the `PendingExpiry` schedule or the
     /// blanket `PENDING_EXPIRY_WINDOW` has elapsed, `ConflictingRoles` if the
     /// buyer matches a payee or resolver, `NotAuthorizedBuyer` if a designated
-    /// buyer does not match, `BasketTokenMismatch` if no basket tokens are
-    /// stored for the escrow, and `InsufficientBalance` if the contract does
+    /// buyer does not match, `BasketTokenMismatch` if the escrow was not
+    /// created by `create_basket_escrow*` (i.e. has no stored basket — a
+    /// plain `create_escrow` escrow must be funded via `fund_escrow`
+    /// instead), and `InsufficientBalance` if the contract does
     /// not receive the full pledged amount for any token (e.g. a
     /// fee-on-transfer token).
+    ///
+    /// Shares [`fund_escrow_internal`] with `fund_escrow` (issue #1451), so a
+    /// basket escrow with a single token funds identically through either
+    /// entry point — the only difference is that this function rejects
+    /// escrows that were never created as baskets.
     pub fn fund_basket_escrow(
         env: Env,
         escrow_id: u64,
         buyer: Address,
     ) -> Result<(), ContractError> {
-        fund_escrow_core(&env, escrow_id, &buyer, true)
-        auth!(buyer);
-        ensure_action_not_paused(&env, Symbol::new(&env, "FUND"))?;
-        let mut escrow = load_escrow(&env, escrow_id)?;
-
-        if escrow.state != EscrowState::Pending {
-            return Err(terminal_state_error(
-                &escrow.state,
-                ContractError::InvalidState,
-            ));
-        }
-
-        // Expiry (custom `expires_at`, `PendingExpiry` schedule and blanket
-        // `PENDING_EXPIRY_WINDOW`) is validated exactly once, reusing the
-        // already-loaded escrow (Issues #1156, #1441).
-        crate::internal::ensure_escrow_funding_not_expired(&env, escrow_id, &escrow)?;
-
-        // Security: buyer must differ from every payee (seller) and every
-        // resolver in the set. Mirrors the identical check in fund_escrow and
-        // enforces INVARIANTS.md I4 (role separation) for basket escrows.
-        for i in 0..escrow.payees.inner.len() {
-            let payee = escrow
-                .payees
-                .inner
-                .get(i)
-                .ok_or(ContractError::IndexOutOfBounds)?;
-            if buyer == payee.address {
-                return Err(ContractError::ConflictingRoles);
-            }
-        }
-        if escrow.resolvers.contains(&buyer) {
-            return Err(ContractError::ConflictingRoles);
-        }
-
-        let now = env.ledger().timestamp();
-
-        if let Some(ref expected_buyer) = escrow.buyer {
-            if &buyer != expected_buyer {
-                return Err(ContractError::NotAuthorizedBuyer);
-            }
-        }
-
-        let basket_tokens = load_basket_tokens(&env, escrow_id)?;
-        if basket_tokens.is_empty() {
-            return Err(ContractError::BasketTokenMismatch);
-        }
-
-        // ── EFFECTS: commit the Funded state BEFORE any external call (CEI) ──
-        // Issue #1231: a malicious token in the basket can re-enter this
-        // contract from inside `transfer`. State must therefore already read
-        // `Funded` (and be persisted) by the time we call out to any token,
-        // otherwise a re-entrant `fund_basket_escrow` / `cancel_escrow` sees
-        // a still-`Pending` escrow and can double-fund or race the transition.
-        // Soroban aborts and rolls the whole invocation back on transfer
-        // failure, so this early write is safe: no observer ever sees a Funded
-        // escrow whose transfers did not land.
-        let prev_state = escrow.state.clone();
-        escrow.buyer = Some(buyer.clone());
-        escrow.state = EscrowState::Funded;
-        let fee_config = crate::storage::read_global_config(&env);
-        escrow.platform_fee_bps = fee_config.platform_fee_bps;
-        escrow.arbitration_fee_bps = fee_config.arbitration_fee_bps;
-        let dispute_deadline_basket = now
-            .checked_add(DISPUTE_WINDOW)
-            .ok_or(ContractError::ArithmeticError)?;
-        // Pack: high 32 bits = funded_at, low 32 bits = dispute_deadline.
-        // Rejects timestamps that do not fit in 32 bits instead of truncating.
-        escrow.packed_timestamps = EscrowData::pack_timestamps(now, dispute_deadline_basket)?;
-
-        // Index the buyer for lookup (paged, bounded per storage entry).
-        storage::append_buyer_escrow_index(&env, &buyer, escrow_id);
-        let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
-            .ok_or(ContractError::InvalidStateTransition)?;
-
-        // Issue #811: Clear PendingExpiry on funding so `ensure_not_expired`
-        // does not block operations on Funded escrows once the pending window
-        // has passed (same ordering as `fund_escrow`).
-        env.storage()
-            .persistent()
-            .remove(&DataKey::PendingExpiry(escrow_id));
-        emit_pending_expiry_cleared(&env, escrow_id);
-
-        // ── INTERACTIONS: external token transfers ──
-        let contract_addr = env.current_contract_address();
-
-        // ── PRE-TRANSFER BALANCE SNAPSHOT (Issue #1221) ──
-        // Record what the contract already holds for each basket token before
-        // pulling funds in. The post-transfer check below uses these snapshots
-        // to prove the contract's balance grew by at least the pledged amount
-        // for every token, not just that `transfer` returned successfully. A
-        // non-standard token can report success while crediting less (e.g. a
-        // fee-on-transfer token), which would otherwise under-fund the basket
-        // while the escrow still flips to `Funded`.
-        let mut starting_balances = soroban_sdk::Vec::new(&env);
-        for i in 0..basket_tokens.len() {
-            let entry = basket_tokens
-                .get(i)
-                .ok_or(ContractError::IndexOutOfBounds)?;
-            let balance =
-                soroban_sdk::token::Client::new(&env, &entry.token).balance(&contract_addr);
-            starting_balances.push_back(balance);
-        }
-
-        // Exactly one pull per token. A second `transfer_helper` here would
-        // double-charge the buyer (and left `InsufficientBalance` unreachable
-        // for honestly minted buyers).
-        for i in 0..basket_tokens.len() {
-            let entry = basket_tokens
-                .get(i)
-                .ok_or(ContractError::IndexOutOfBounds)?;
-            if entry.amount > 0 {
-                transfer_helper(&env, &entry.token, &buyer, &contract_addr, entry.amount);
-            }
-        }
-
-        // ── POST-TRANSFER INFLOW INVARIANT (Issue #1221) ──
-        // Every basket token's contract balance must have increased by at
-        // least its pledged amount. Returning `InsufficientBalance` here
-        // aborts the whole Soroban invocation, so a shortfall from any single
-        // token rolls back every transfer in the basket atomically.
-        for i in 0..basket_tokens.len() {
-            let entry = basket_tokens
-                .get(i)
-                .ok_or(ContractError::IndexOutOfBounds)?;
-            let starting = starting_balances
-                .get(i)
-                .ok_or(ContractError::IndexOutOfBounds)?;
-            let expected = starting
-                .checked_add(entry.amount)
-                .ok_or(ContractError::ArithmeticOverflow)?;
-            let current =
-                soroban_sdk::token::Client::new(&env, &entry.token).balance(&contract_addr);
-            if current < expected {
-                return Err(ContractError::InsufficientBalance);
-            }
-        }
-
-        // Build basket_tokens event data (always Some for basket escrows)
-        let mut basket_event_tuples = soroban_sdk::Vec::new(&env);
-        for i in 0..basket_tokens.len() {
-            let entry = basket_tokens
-                .get(i)
-                .ok_or(ContractError::IndexOutOfBounds)?;
-            basket_event_tuples.push_back((entry.token, entry.amount));
-        }
-
-        emit_escrow_funded(
-            &env,
-            escrow_id,
-            transition_index,
-            buyer.clone(),
-            escrow.amount,
-            crate::EscrowState::Pending,
-            crate::EscrowState::Funded,
-            Some(basket_event_tuples),
-        );
-        Ok(())
+        fund_escrow_internal(&env, escrow_id, &buyer, true)
     }
 
     /// Rotates the resolver for an escrow. Callable by any payee or admin.
@@ -2554,7 +2382,9 @@ impl Escrow {
     /// Executes a batch of contract calls in sequence, returning each call's
     /// result in the same order as `calls`. Supports a fixed allowlist of
     /// entry points (`initialize`, `pause_contract`, `unpause_contract`,
-    /// `create_escrow`, `fund_escrow`, `mark_shipped`, `confirm_delivery`,
+    /// `create_escrow`, `create_basket_escrow`,
+    /// `create_basket_escrow_multi`, `create_basket_escrow_fallback`,
+    /// `fund_escrow`, `fund_basket_escrow`, `mark_shipped`, `confirm_delivery`,
     /// `raise_dispute`, `resolve_dispute`, `auto_release`, `get_escrow`,
     /// `get_dispute`, `get_fee_config`, `set_arbitration_fee`,
     /// `get_arbitration_fee`, `rotate_resolver`, `cancel_escrow`); any other
@@ -2579,7 +2409,11 @@ impl Escrow {
         let s_pause_contract = Symbol::new(&env, "pause_contract");
         let s_unpause_contract = Symbol::new(&env, "unpause_contract");
         let s_create_escrow = Symbol::new(&env, "create_escrow");
+        let s_create_basket_escrow = Symbol::new(&env, "create_basket_escrow");
+        let s_create_basket_escrow_multi = Symbol::new(&env, "create_basket_escrow_multi");
+        let s_create_basket_escrow_fallback = Symbol::new(&env, "create_basket_escrow_fallback");
         let s_fund_escrow = Symbol::new(&env, "fund_escrow");
+        let s_fund_basket_escrow = Symbol::new(&env, "fund_basket_escrow");
         let s_mark_shipped = Symbol::new(&env, "mark_shipped");
         let s_confirm_delivery = Symbol::new(&env, "confirm_delivery");
         let s_raise_dispute = Symbol::new(&env, "raise_dispute");
@@ -2628,6 +2462,14 @@ impl Escrow {
                 dispatch_get_arbitration_fee(&env, &call.args)
             } else if call.function == s_create_escrow {
                 dispatch_create_escrow(&env, &call.args)?
+            } else if call.function == s_create_basket_escrow {
+                dispatch_create_basket_escrow(&env, &call.args)?
+            } else if call.function == s_create_basket_escrow_multi {
+                dispatch_create_basket_escrow_multi(&env, &call.args)?
+            } else if call.function == s_create_basket_escrow_fallback {
+                dispatch_create_basket_escrow_fallback(&env, &call.args)?
+            } else if call.function == s_fund_basket_escrow {
+                dispatch_fund_basket_escrow(&env, &call.args)?
             } else {
                 return Err(ContractError::NotAuthorized);
             };
@@ -2791,4 +2633,123 @@ fn dispatch_create_escrow(env: &Env, args: &Vec<Val>) -> Result<Val, ContractErr
         None,
     )?;
     Ok(res.into_val(env))
+}
+
+/// `create_basket_escrow` argument order: seller, buyer, resolver, tokens,
+/// amounts, fee_bps, shipping_window, notes, expires_at, grace_period.
+fn dispatch_create_basket_escrow(env: &Env, args: &Vec<Val>) -> Result<Val, ContractError> {
+    let seller: Address = parse_arg(env, args, 0)?;
+    let buyer: Option<Address> = parse_arg(env, args, 1)?;
+    let resolver: Address = parse_arg(env, args, 2)?;
+    let tokens: Vec<Address> = parse_arg(env, args, 3)?;
+    let amounts: Vec<i128> = parse_arg(env, args, 4)?;
+    let fee_bps: u32 = parse_arg(env, args, 5)?;
+    let shipping_window: u64 = parse_arg(env, args, 6)?;
+    let notes: Option<String> = parse_arg(env, args, 7)?;
+    let expires_at: Option<u64> = parse_arg(env, args, 8)?;
+    let grace_period: u64 = parse_arg(env, args, 9)?;
+    let res = Escrow::create_basket_escrow(
+        env.clone(),
+        seller,
+        buyer,
+        resolver,
+        tokens,
+        amounts,
+        fee_bps,
+        shipping_window,
+        notes,
+        expires_at,
+        grace_period,
+    )?;
+    Ok(res.into_val(env))
+}
+
+/// `create_basket_escrow_multi` argument order: seller, buyer, resolvers,
+/// threshold, primary_token, primary_amount, tokens, amounts, fee_bps,
+/// resolver_fee_bps, shipping_window, notes, expires_at, grace_period.
+fn dispatch_create_basket_escrow_multi(env: &Env, args: &Vec<Val>) -> Result<Val, ContractError> {
+    let seller: Address = parse_arg(env, args, 0)?;
+    let buyer: Option<Address> = parse_arg(env, args, 1)?;
+    let resolvers: Vec<Address> = parse_arg(env, args, 2)?;
+    let threshold: u32 = parse_arg(env, args, 3)?;
+    let primary_token: Address = parse_arg(env, args, 4)?;
+    let primary_amount: i128 = parse_arg(env, args, 5)?;
+    let tokens: Vec<Address> = parse_arg(env, args, 6)?;
+    let amounts: Vec<i128> = parse_arg(env, args, 7)?;
+    let fee_bps: u32 = parse_arg(env, args, 8)?;
+    let resolver_fee_bps: u32 = parse_arg(env, args, 9)?;
+    let shipping_window: u64 = parse_arg(env, args, 10)?;
+    let notes: Option<String> = parse_arg(env, args, 11)?;
+    let expires_at: Option<u64> = parse_arg(env, args, 12)?;
+    let grace_period: u64 = parse_arg(env, args, 13)?;
+    let res = Escrow::create_basket_escrow_multi(
+        env.clone(),
+        seller,
+        buyer,
+        resolvers,
+        threshold,
+        primary_token,
+        primary_amount,
+        tokens,
+        amounts,
+        fee_bps,
+        resolver_fee_bps,
+        shipping_window,
+        notes,
+        expires_at,
+        grace_period,
+    )?;
+    Ok(res.into_val(env))
+}
+
+/// `create_basket_escrow_fallback` argument order: seller, buyer,
+/// primary_resolver, backup_resolver, dispute_deadline, primary_token,
+/// primary_amount, tokens, amounts, fee_bps, resolver_fee_bps,
+/// shipping_window, notes, expires_at, grace_period.
+fn dispatch_create_basket_escrow_fallback(
+    env: &Env,
+    args: &Vec<Val>,
+) -> Result<Val, ContractError> {
+    let seller: Address = parse_arg(env, args, 0)?;
+    let buyer: Option<Address> = parse_arg(env, args, 1)?;
+    let primary_resolver: Address = parse_arg(env, args, 2)?;
+    let backup_resolver: Address = parse_arg(env, args, 3)?;
+    let dispute_deadline: u64 = parse_arg(env, args, 4)?;
+    let primary_token: Address = parse_arg(env, args, 5)?;
+    let primary_amount: i128 = parse_arg(env, args, 6)?;
+    let tokens: Vec<Address> = parse_arg(env, args, 7)?;
+    let amounts: Vec<i128> = parse_arg(env, args, 8)?;
+    let fee_bps: u32 = parse_arg(env, args, 9)?;
+    let resolver_fee_bps: u32 = parse_arg(env, args, 10)?;
+    let shipping_window: u64 = parse_arg(env, args, 11)?;
+    let notes: Option<String> = parse_arg(env, args, 12)?;
+    let expires_at: Option<u64> = parse_arg(env, args, 13)?;
+    let grace_period: u64 = parse_arg(env, args, 14)?;
+    let res = Escrow::create_basket_escrow_fallback(
+        env.clone(),
+        seller,
+        buyer,
+        primary_resolver,
+        backup_resolver,
+        dispute_deadline,
+        primary_token,
+        primary_amount,
+        tokens,
+        amounts,
+        fee_bps,
+        resolver_fee_bps,
+        shipping_window,
+        notes,
+        expires_at,
+        grace_period,
+    )?;
+    Ok(res.into_val(env))
+}
+
+/// `fund_basket_escrow` argument order: escrow_id, buyer.
+fn dispatch_fund_basket_escrow(env: &Env, args: &Vec<Val>) -> Result<Val, ContractError> {
+    let escrow_id: u64 = parse_arg(env, args, 0)?;
+    let buyer: Address = parse_arg(env, args, 1)?;
+    Escrow::fund_basket_escrow(env.clone(), escrow_id, buyer)?;
+    Ok(().into_val(env))
 }

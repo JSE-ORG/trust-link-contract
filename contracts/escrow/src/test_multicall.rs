@@ -361,3 +361,103 @@ fn test_multicall_duplicate_fund_escrow_reverts() {
     let token_client = token::StellarAssetClient::new(&env, &token);
     assert_eq!(token_client.balance(&buyer), 2_000);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1450: basket escrow creation + funding through multicall
+// ---------------------------------------------------------------------------
+
+/// `create_basket_escrow` followed by `fund_basket_escrow` in a single
+/// multicall atomically creates and funds a multi-token escrow (issue #1450).
+#[test]
+fn test_multicall_create_and_fund_basket_escrow() {
+    let (env, admin, seller, buyer, resolver, token, fee_collector) = setup_env();
+    let contract_id = env.register(Escrow, ());
+    let client = EscrowClient::new(&env, &contract_id);
+    client.initialize(&admin, &fee_collector, &0_u32);
+
+    // Second basket token.
+    let token2 = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+
+    // Fund the buyer with both tokens.
+    mint(&env, &token, &buyer, 1_000);
+    mint(&env, &token2, &buyer, 500);
+
+    // create_basket_escrow(seller, buyer, resolver, tokens, amounts,
+    //   fee_bps, shipping_window, notes, expires_at, grace_period)
+    let mut tokens = Vec::new(&env);
+    tokens.push_back(token.clone());
+    tokens.push_back(token2.clone());
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1_000_i128);
+    amounts.push_back(500_i128);
+
+    let mut create_args: Vec<soroban_sdk::Val> = Vec::new(&env);
+    create_args.push_back(seller.clone().into_val(&env));
+    create_args.push_back(Some(buyer.clone()).into_val(&env));
+    create_args.push_back(resolver.clone().into_val(&env));
+    create_args.push_back(tokens.into_val(&env));
+    create_args.push_back(amounts.into_val(&env));
+    create_args.push_back(0_u32.into_val(&env));
+    create_args.push_back(3_600_u64.into_val(&env));
+    create_args.push_back(None::<soroban_sdk::String>.into_val(&env));
+    create_args.push_back(None::<u64>.into_val(&env));
+    create_args.push_back(0_u64.into_val(&env));
+
+    // fund_basket_escrow(escrow_id, buyer) — escrow ids start at 1.
+    let mut fund_args: Vec<soroban_sdk::Val> = Vec::new(&env);
+    fund_args.push_back(1_u64.into_val(&env));
+    fund_args.push_back(buyer.clone().into_val(&env));
+
+    let mut calls: Vec<ContractCall> = Vec::new(&env);
+    calls.push_back(ContractCall {
+        function: Symbol::new(&env, "create_basket_escrow"),
+        args: create_args,
+    });
+    calls.push_back(ContractCall {
+        function: Symbol::new(&env, "fund_basket_escrow"),
+        args: fund_args,
+    });
+
+    let results = client.multicall(&calls);
+    assert_eq!(results.len(), 2);
+
+    // Escrow was created and funded atomically.
+    let escrow = client.get_escrow(&1_u64);
+    assert_eq!(escrow.state, EscrowState::Funded);
+    assert_eq!(escrow.token, token);
+
+    // Both basket tokens were pulled from the buyer into the contract.
+    let basket = client.get_basket_tokens(&1_u64).unwrap();
+    assert_eq!(basket.len(), 2);
+    let tc1 = token::TokenClient::new(&env, &token);
+    let tc2 = token::TokenClient::new(&env, &token2);
+    assert_eq!(tc1.balance(&contract_id), 1_000);
+    assert_eq!(tc2.balance(&contract_id), 500);
+    assert_eq!(tc1.balance(&buyer), 0);
+    assert_eq!(tc2.balance(&buyer), 0);
+}
+
+/// `multicall` still rejects basket calls with wrong arity via
+/// `InvalidMulticallArg` (issue #1450).
+#[test]
+fn test_multicall_basket_call_rejects_bad_args() {
+    let (env, admin, _seller, _buyer, _resolver, _token, fee_collector) = setup_env();
+    let contract_id = env.register(Escrow, ());
+    let client = EscrowClient::new(&env, &contract_id);
+    client.initialize(&admin, &fee_collector, &0_u32);
+
+    // create_basket_escrow with too few arguments.
+    let mut args: Vec<soroban_sdk::Val> = Vec::new(&env);
+    args.push_back(Address::generate(&env).into_val(&env));
+
+    let mut calls: Vec<ContractCall> = Vec::new(&env);
+    calls.push_back(ContractCall {
+        function: Symbol::new(&env, "create_basket_escrow"),
+        args,
+    });
+
+    let result = client.try_multicall(&calls);
+    assert_eq!(result, Err(Ok(ContractError::InvalidMulticallArg)));
+}
