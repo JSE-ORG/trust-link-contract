@@ -479,8 +479,9 @@ fn test_dispute_allocations_include_protocol_fee() {
     assert!(result.is_ok());
     let transfers = result.unwrap();
 
-    // Should have 2 transfers: net to seller + protocol fee to fee_collector
-    assert_eq!(transfers.len(), 2);
+    // The simulator reports net to seller, protocol fee, and the separately
+    // collected arbitration fee.
+    assert_eq!(transfers.len(), 3);
 
     // Verify amounts (#1250 aligned):
     // escrow.amount = 1,000,000 (already has arbitration deducted externally)
@@ -495,9 +496,17 @@ fn test_dispute_allocations_include_protocol_fee() {
     let fee_transfer = &transfers.get(1).unwrap();
     assert_eq!(fee_transfer.recipient, fee_collector);
     assert_eq!(fee_transfer.amount, 10_500);
+    let arbitration_transfer = &transfers.get(2).unwrap();
+    assert_eq!(arbitration_transfer.recipient, fee_collector);
+    assert_eq!(arbitration_transfer.amount, arbitration_fee);
 
-    // Verify invariant: net + protocol_fee == escrow.amount
+    // Verify invariant: net + protocol fee == escrow amount, plus the
+    // separately collected arbitration fee.
     assert_eq!(seller_transfer.amount + fee_transfer.amount, escrow.amount);
+    assert_eq!(
+        seller_transfer.amount + fee_transfer.amount + arbitration_transfer.amount,
+        escrow.amount + arbitration_fee
+    );
 }
 
 #[test]
@@ -560,13 +569,16 @@ fn test_dispute_allocations_zero_fee_no_fee_transfer() {
     assert!(result.is_ok());
     let transfers = result.unwrap();
 
-    // With 0% fee, should only have 1 transfer (to buyer)
-    assert_eq!(transfers.len(), 1);
+    // Refunds are fee-free, but the separately collected arbitration fee is
+    // still reported in the allocation.
+    assert_eq!(transfers.len(), 2);
 
     let buyer_transfer = &transfers.get(0).unwrap();
     assert_eq!(buyer_transfer.recipient, buyer);
-    // net = escrow.amount (protocol fee is 0)
     assert_eq!(buyer_transfer.amount, 1_000_000);
+    let arbitration_transfer = &transfers.get(1).unwrap();
+    assert_eq!(arbitration_transfer.recipient, fee_collector);
+    assert_eq!(arbitration_transfer.amount, arbitration_fee);
 }
 
 /// Tests that `calculate_fee` correctly floors sub-stroop remainders when

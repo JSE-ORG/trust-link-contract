@@ -58,16 +58,20 @@ impl Escrow {
     /// Returns the full list of tokens and amounts for a basket escrow.
     /// Returns `None` if the escrow does not exist. Returns `Some(empty Vec)`
     /// for single-token escrows (created via `create_escrow`). Returns
-    /// `Some(Vec<TokenEntry>)` for basket escrows with additional tokens.
-    pub fn get_basket_tokens(env: Env, escrow_id: u64) -> Option<Vec<TokenEntry>> {
+    /// `Some(Vec<TokenEntry>)` for basket escrows. Returns
+    /// `BasketIndexOutOfBounds` if stored basket data exceeds the physical cap.
+    pub fn get_basket_tokens(
+        env: Env,
+        escrow_id: u64,
+    ) -> Result<Option<Vec<TokenEntry>>, ContractError> {
         // Check if escrow exists first
         if load_escrow(&env, escrow_id).is_err() {
-            return None;
+            return Ok(None);
         }
         // Return Some(Vec) - empty for single-token, populated for basket.
         // The query ABI stays `Vec<TokenEntry>`; the bounded wrapper is an
         // internal storage representation only.
-        Some(load_basket_tokens(&env, escrow_id).into_inner())
+        Ok(Some(load_basket_tokens(&env, escrow_id)?.into_inner()))
     }
 
     /// Returns pledged versus custodied balances for every token in a basket
@@ -86,7 +90,7 @@ impl Escrow {
     ) -> Result<Vec<TokenBalanceInfo>, ContractError> {
         load_escrow(&env, escrow_id)?;
 
-        let basket_tokens = load_basket_tokens(&env, escrow_id);
+        let basket_tokens = load_basket_tokens(&env, escrow_id)?;
         let contract = env.current_contract_address();
         let mut balances = Vec::new(&env);
         for i in 0..basket_tokens.len() {
@@ -123,12 +127,18 @@ impl Escrow {
         if dispute.appeal_count >= crate::read_max_appeals(&env) {
             return Err(ContractError::MaxAppealsReached);
         }
+        // Same single computation of the upcoming round as `appeal_dispute`
+        // (issue #1415): `appeal_count + 1`, 1-based.
+        let next_round = dispute
+            .appeal_count
+            .checked_add(1)
+            .ok_or(ContractError::MaxAppealsReached)?;
         let (fee, _, _) = compute_appeal_fee(
             &env,
             escrow.amount,
             dispute.arbitration_fee,
             dispute.resolver_fee,
-            dispute.appeal_count,
+            next_round,
         )?;
         Ok(fee)
     }

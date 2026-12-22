@@ -504,18 +504,24 @@ mod tests {
         let secondary_client = soroban_sdk::token::Client::new(&env, &secondary_id);
         assert_eq!(
             primary_client.balance(&treasury),
-            0,
-            "no primary platform fee"
+            primary_amount * 200 / 10_000,
+            "primary token platform fee"
         );
         assert_eq!(secondary_client.balance(&treasury), expected_fee);
 
-        assert_eq!(events.len(), 1, "one secondary-token platform fee transfer");
-        let event = events.get(0).unwrap();
-        assert_eq!(event.schema_version, crate::EVENT_SCHEMA_VERSION);
-        assert_eq!(event.escrow_id, escrow_id);
-        assert_eq!(event.token, secondary_id);
-        assert_eq!(event.treasury, treasury);
-        assert_eq!(event.fee_amount, expected_fee);
-        assert_eq!(event.timestamp, env.ledger().timestamp());
+        assert_eq!(events.len(), 2, "one platform fee event per settled token");
+        for (token_id, fee_amount) in [
+            (&primary_id, primary_amount * 200 / 10_000),
+            (&secondary_id, expected_fee),
+        ] {
+            assert!(events.iter().any(|event| {
+                event.schema_version == crate::EVENT_SCHEMA_VERSION
+                    && event.escrow_id == escrow_id
+                    && event.token == *token_id
+                    && event.treasury == treasury
+                    && event.fee_amount == fee_amount
+                    && event.timestamp == env.ledger().timestamp()
+            }));
+        }
     }
 }

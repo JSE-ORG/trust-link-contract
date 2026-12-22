@@ -64,6 +64,13 @@ The tables below list all 61 event topics. The `Payload fields` column is the ex
 | `DeliveryProposalCancelled` | `(symbol_short!("Delivery"), symbol_short!("Cancelled"))` | `schema_version: u32`<br>`escrow_id: u64`<br>`timestamp: u64` | Delivery proposal cancelled. |
 | `PendingExpiryClear` | `(Symbol::new(env, "PendingExpiry"), symbol_short!("Cleared"))` | `schema_version: u32`<br>`escrow_id: u64`<br>`timestamp: u64` | Stale pending-expiry marker cleared. |
 
+For multi-payee basket distributions, each `Basket:Payout` event reports that
+recipient's transferred `net_amount`. The `fee` field is the aggregate
+protocol-plus-platform fee for that token and is emitted only once, on the
+first payee's event in configured payee order; all later payee events use
+`fee: 0`. Indexers must sum each event's `net_amount` and add `fee` once per
+token, not once per payee. In fee-free distributions, `fee` is zero.
+
 ### Dispute events
 
 | Event / data struct | Topic tuple | Payload fields (`name: type`) | Description |

@@ -382,6 +382,253 @@ fn fund_basket_escrow_pulls_every_token_from_buyer() {
 }
 
 #[test]
+fn governance_basket_limit_reduction_only_restricts_new_escrows() {
+    let fx = setup();
+    fx.env.cost_estimate().disable_resource_limits();
+    fx.env.cost_estimate().budget().reset_unlimited();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let tokens: std::vec::Vec<MockToken> = (0..10).map(|_| make_token(&fx.env)).collect();
+    let mut token_addresses = Vec::new(&fx.env);
+    let mut amounts = Vec::new(&fx.env);
+    for token in &tokens {
+        token_addresses.push_back(token.address.clone());
+        amounts.push_back(1_000_i128);
+        token.admin.mint(&fx.buyer, &1_000_i128);
+    }
+
+    fx.env.as_contract(&fx.contract_id, || {
+        fx.env
+            .storage()
+            .instance()
+            .set(&crate::DataKey::MaxBasketSize, &10_u32);
+    });
+
+    let escrow_id = client.create_basket_escrow(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &fx.resolver,
+        &token_addresses,
+        &amounts,
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+    client.fund_basket_escrow(&escrow_id, &fx.buyer);
+
+    fx.env.as_contract(&fx.contract_id, || {
+        fx.env
+            .storage()
+            .instance()
+            .set(&crate::DataKey::MaxBasketSize, &2_u32);
+    });
+
+    client.mark_shipped(
+        &fx.seller,
+        &escrow_id,
+        &soroban_sdk::String::from_str(&fx.env, "TRACK-DOWNSIZE"),
+    );
+    client.confirm_delivery(&fx.buyer, &escrow_id, &true);
+
+    for token in &tokens {
+        assert_eq!(token.token.balance(&fx.contract_id), 0);
+        assert_eq!(token.token.balance(&fx.seller), 1_000);
+    }
+    assert_eq!(client.get_escrow(&escrow_id).state, EscrowState::Completed);
+
+    let three_tokens = vec_addr(
+        &fx.env,
+        &[&tokens[0].address, &tokens[1].address, &tokens[2].address],
+    );
+    let rejected = client.try_create_basket_escrow(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &fx.resolver,
+        &three_tokens,
+        &vec_i128(&fx.env, &[1_000, 1_000, 1_000]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+    assert_eq!(rejected, Err(Ok(ContractError::BasketTokenMismatch)));
+}
+
+#[test]
+fn emergency_drain_returns_and_clears_all_basket_balances() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let a = make_token(&fx.env);
+    let b = make_token(&fx.env);
+    let c = make_token(&fx.env);
+    let expected = [1_000_i128, 500, 200];
+    let tokens = [&a, &b, &c];
+    for (token, amount) in tokens.iter().zip(expected) {
+        token.admin.mint(&fx.buyer, &amount);
+    }
+
+    let escrow_id = client.create_basket_escrow(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&a.address, &b.address, &c.address]),
+        &vec_i128(&fx.env, &expected),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+    client.fund_basket_escrow(&escrow_id, &fx.buyer);
+    client.pause_contract(&fx.admin);
+    client.emergency_drain(&escrow_id);
+
+    for ((token, amount), index) in tokens.iter().zip(expected).zip(0_u32..) {
+        assert_eq!(token.token.balance(&fx.buyer), amount);
+        assert_eq!(token.token.balance(&fx.contract_id), 0);
+        let entry = client
+            .get_basket_tokens(&escrow_id)
+            .unwrap()
+            .get(index)
+            .unwrap();
+        assert_eq!(entry.amount, 0);
+    }
+    assert_eq!(
+        client.try_emergency_drain(&escrow_id),
+        Err(Ok(ContractError::EscrowAlreadyRefunded))
+    );
+}
+
+#[test]
+fn recovery_withdraw_returns_and_clears_all_basket_balances() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let a = make_token(&fx.env);
+    let b = make_token(&fx.env);
+    let amounts = [1_000_i128, 500];
+    a.admin.mint(&fx.buyer, &amounts[0]);
+    b.admin.mint(&fx.buyer, &amounts[1]);
+
+    let escrow_id = client.create_basket_escrow(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&a.address, &b.address]),
+        &vec_i128(&fx.env, &amounts),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+    client.fund_basket_escrow(&escrow_id, &fx.buyer);
+    client.enable_recovery_mode(&fx.admin);
+    client.recovery_withdraw(&fx.buyer, &escrow_id);
+
+    for (token, amount, index) in [(&a, amounts[0], 0_u32), (&b, amounts[1], 1_u32)] {
+        assert_eq!(token.token.balance(&fx.buyer), amount);
+        assert_eq!(token.token.balance(&fx.contract_id), 0);
+        assert_eq!(
+            client
+                .get_basket_tokens(&escrow_id)
+                .unwrap()
+                .get(index)
+                .unwrap()
+                .amount,
+            0
+        );
+    }
+    assert_eq!(
+        client.try_recovery_withdraw(&fx.buyer, &escrow_id),
+        Err(Ok(ContractError::EscrowAlreadyRefunded))
+    );
+}
+
+#[test]
+fn multi_payee_basket_distribution_emits_each_net_payout_once() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let primary = make_token(&fx.env);
+    let secondary = make_token(&fx.env);
+    let second_payee = Address::generate(&fx.env);
+    let secondary_amount = 1_001_i128;
+    primary.admin.mint(&fx.buyer, &1_000_i128);
+    secondary.admin.mint(&fx.buyer, &secondary_amount);
+
+    let escrow_id = client.create_basket_escrow(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&primary.address, &secondary.address]),
+        &vec_i128(&fx.env, &[1_000, secondary_amount]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+    client.fund_basket_escrow(&escrow_id, &fx.buyer);
+
+    let mut payees = Vec::new(&fx.env);
+    payees.push_back(Payee {
+        address: fx.seller.clone(),
+        bps: 5_000,
+    });
+    payees.push_back(Payee {
+        address: second_payee.clone(),
+        bps: 5_000,
+    });
+    let payees = crate::types::BoundedPayees { inner: payees };
+
+    fx.env.as_contract(&fx.contract_id, || {
+        let mut escrow: crate::EscrowData = fx
+            .env
+            .storage()
+            .persistent()
+            .get(&crate::DataKey::Escrow(escrow_id))
+            .unwrap();
+        escrow.payees = payees.clone();
+        fx.env
+            .storage()
+            .persistent()
+            .set(&crate::DataKey::Escrow(escrow_id), &escrow);
+        crate::internal::distribute_basket_tokens(&fx.env, escrow_id, &payees, 0).unwrap();
+    });
+
+    assert!(crate::test::has_event_with_topics::<
+        crate::BasketTokenPayout,
+        _,
+    >(
+        &fx.env,
+        &fx.contract_id,
+        &["Basket", "Payout"],
+        |event| event.escrow_id == escrow_id
+            && event.token == secondary.address
+            && event.recipient == fx.seller
+            && event.net_amount == 501
+            && event.fee == 0,
+    ));
+    assert!(crate::test::has_event_with_topics::<
+        crate::BasketTokenPayout,
+        _,
+    >(
+        &fx.env,
+        &fx.contract_id,
+        &["Basket", "Payout"],
+        |event| event.escrow_id == escrow_id
+            && event.token == secondary.address
+            && event.recipient == second_payee
+            && event.net_amount == 500
+            && event.fee == 0,
+    ));
+    assert_eq!(secondary.token.balance(&fx.seller), 501);
+    assert_eq!(secondary.token.balance(&second_payee), 500);
+    assert_eq!(secondary.token.balance(&fx.contract_id), 0);
+}
+
+#[test]
 fn get_basket_tokens_distinguishes_missing_vs_single_token() {
     let fx = setup();
     let client = EscrowClient::new(&fx.env, &fx.contract_id);
@@ -1895,7 +2142,6 @@ fn confirm_delivery_collects_protocol_and_platform_fees_on_basket_tokens() {
         &soroban_sdk::String::from_str(&fx.env, "TRACK-1219"),
     );
     client.confirm_delivery(&fx.buyer, &escrow_id, &true);
-
     for (token, gross) in [(&b, b_amount), (&c, c_amount)] {
         assert!(crate::test::has_event_with_topics::<
             crate::BasketTokensSettled,
@@ -1922,8 +2168,21 @@ fn confirm_delivery_collects_protocol_and_platform_fees_on_basket_tokens() {
         |event| event.token == a.address,
     ));
 
-    // Primary token keeps its existing treatment: only the protocol fee is
-    // taken (no platform fee is charged on the primary on this path).
+    assert!(crate::test::has_event_with_topics::<
+        crate::PlatformFeeCollected,
+        _,
+    >(
+        &fx.env,
+        &fx.contract_id,
+        &["Treasury", "Fee"],
+        |event| event.schema_version == crate::EVENT_SCHEMA_VERSION
+            && event.escrow_id == escrow_id
+            && event.token == a.address
+            && event.treasury == treasury
+            && event.fee_amount == fee(a_amount, 200),
+    ));
+
+    // Primary token is charged the same protocol and platform percentages.
     assert_eq!(
         a.token.balance(&fx.fee_collector),
         0,
@@ -1934,10 +2193,14 @@ fn confirm_delivery_collects_protocol_and_platform_fees_on_basket_tokens() {
         fee(a_amount, 100),
         "primary protocol fee accrued in the contract"
     );
-    assert_eq!(a.token.balance(&treasury), 0, "no platform fee on primary");
+    assert_eq!(
+        a.token.balance(&treasury),
+        fee(a_amount, 200),
+        "primary platform fee"
+    );
     assert_eq!(
         a.token.balance(&fx.seller),
-        a_amount - fee(a_amount, 100),
+        a_amount - fee(a_amount, 100) - fee(a_amount, 200),
         "primary net to seller"
     );
 
@@ -1969,6 +2232,103 @@ fn confirm_delivery_collects_protocol_and_platform_fees_on_basket_tokens() {
             "only the accrued protocol fee remains"
         );
     }
+}
+
+#[test]
+fn confirm_delivery_skips_platform_fee_when_treasury_is_unset() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let primary = make_token(&fx.env);
+    let secondary = make_token(&fx.env);
+
+    client.set_platform_fee(&fx.admin, &150_u32);
+
+    let primary_amount = 1_000_i128;
+    let secondary_amount = 1_000_i128;
+    let escrow_id = client.create_basket_escrow(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&primary.address, &secondary.address]),
+        &vec_i128(&fx.env, &[primary_amount, secondary_amount]),
+        &250_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+
+    primary.admin.mint(&fx.buyer, &primary_amount);
+    secondary.admin.mint(&fx.buyer, &secondary_amount);
+    client.fund_basket_escrow(&escrow_id, &fx.buyer);
+    client.mark_shipped(
+        &fx.seller,
+        &escrow_id,
+        &soroban_sdk::String::from_str(&fx.env, "TRACK-NO-TREASURY"),
+    );
+    client.confirm_delivery(&fx.buyer, &escrow_id, &true);
+
+    assert_eq!(
+        primary.token.balance(&fx.seller),
+        primary_amount - fee(primary_amount, 250)
+    );
+    assert_eq!(
+        secondary.token.balance(&fx.seller),
+        secondary_amount - fee(secondary_amount, 250)
+    );
+    assert_eq!(client.get_accumulated_fees(&primary.address), 25);
+    assert_eq!(client.get_accumulated_fees(&secondary.address), 25);
+}
+
+#[test]
+fn auto_release_matches_primary_and_secondary_fee_rates() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let primary = make_token(&fx.env);
+    let secondary = make_token(&fx.env);
+    let treasury = Address::generate(&fx.env);
+
+    client.set_platform_fee(&fx.admin, &150_u32);
+    client.set_fee(&fx.admin, &250_u32);
+    set_treasury(&fx, &treasury);
+
+    let primary_amount = 10_000_i128;
+    let secondary_amount = 5_000_i128;
+    let escrow_id = client.create_basket_escrow(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&primary.address, &secondary.address]),
+        &vec_i128(&fx.env, &[primary_amount, secondary_amount]),
+        &250_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+    primary.admin.mint(&fx.buyer, &primary_amount);
+    secondary.admin.mint(&fx.buyer, &secondary_amount);
+    client.fund_basket_escrow(&escrow_id, &fx.buyer);
+
+    let escrow = client.get_escrow(&escrow_id);
+    fx.env
+        .ledger()
+        .set_timestamp(escrow.dispute_deadline() + SHIPPING_WINDOW + 1);
+    client.auto_release(&escrow_id);
+
+    assert_eq!(
+        primary.token.balance(&fx.seller),
+        primary_amount - fee(primary_amount, 250) - fee(primary_amount, 150)
+    );
+    assert_eq!(
+        secondary.token.balance(&fx.seller),
+        secondary_amount - fee(secondary_amount, 250) - fee(secondary_amount, 150)
+    );
+    assert_eq!(primary.token.balance(&treasury), fee(primary_amount, 150));
+    assert_eq!(
+        secondary.token.balance(&treasury),
+        fee(secondary_amount, 150)
+    );
 }
 
 #[test]

@@ -25,10 +25,11 @@ pub enum ContractError {
     EscrowHasNoBuyer = 8,
     /// Returned when auto-release is attempted before the configured shipping window has elapsed.
     ShippingWindowNotElapsed = 9,
-    /// Returned by `raise_dispute` when `evidence_hash` is the all-zero digest
-    /// (`[0u8; 32]`). A dispute must carry a non-zero evidence commitment (for
-    /// example a SHA-256 digest). Wrong-length digests are still rejected by
-    /// the host before the call runs, because the parameter is `BytesN<32>`.
+    /// Returned by `raise_dispute` and `submit_dispute_evidence` when
+    /// `evidence_hash` is the all-zero digest (`[0u8; 32]`). A dispute must
+    /// carry a non-zero evidence commitment (for example a SHA-256 digest).
+    /// Wrong-length digests are still rejected by the host before the call
+    /// runs, because the parameter is `BytesN<32>`.
     InvalidEvidenceHash = 10,
     /// Returned when a dispute record is missing for the requested escrow.
     DisputeNotFound = 11,
@@ -213,4 +214,6 @@ pub enum ContractError {
     /// and indexers do not mistake schema corruption for a missing record
     /// (issue #1410).
     StorageDecodeError = 84,
+    /// The appeal window has elapsed; no further appeal can be filed.
+    AppealWindowClosed = 85,
 }

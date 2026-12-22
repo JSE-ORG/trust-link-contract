@@ -842,6 +842,18 @@
                     "map": [
                       {
                         "key": {
+                          "symbol": "memo"
+                        },
+                        "val": "void"
+                      },
+                      {
+                        "key": {
+                          "symbol": "reason"
+                        },
+                        "val": "void"
+                      },
+                      {
+                        "key": {
                           "symbol": "resolution"
                         },
                         "val": {

@@ -91,6 +91,7 @@ export const enum ErrorCode {
   EvidenceLimitReached = 81,
   DirectUnpauseBlocked = 82,
   InvalidSplitBps = 83,
+  AppealWindowClosed = 85,
   StorageDecodeError = 84,
 }
 
@@ -246,6 +247,8 @@ export const ERROR_MESSAGES: Readonly<Record<ErrorCode, string>> = {
     "The payee share in a split resolution must be between 0 and 10,000 basis points.",
   [ErrorCode.EvidenceLimitReached]:
     "The escrow's dispute evidence log has reached its maximum number of entries.",
+  [ErrorCode.AppealWindowClosed]:
+    "The dispute appeal window has expired; the resolution can now be finalized.",
   [ErrorCode.StorageDecodeError]:
     "A stored escrow or dispute record exists but could not be deserialized; the data may be corrupt or written by an incompatible layout.",
 };
