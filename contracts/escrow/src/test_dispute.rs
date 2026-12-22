@@ -887,6 +887,8 @@ fn zero_hash_evidence_submission_reverts_without_consuming_slot() {
         &soroban_sdk::Bytes::from_slice(&fx.env, b"real evidence"),
     );
     assert_eq!(fx.client.get_dispute_evidence_count(&fx.id), 1);
+}
+
 /// Issue #1417: evidence submissions are namespaced per appeal round, so a
 /// saturated round-0 log does not blind the parties during an appeal.
 #[test]

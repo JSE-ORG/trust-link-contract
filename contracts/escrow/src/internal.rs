@@ -4,7 +4,7 @@
 
 use crate::types::BoundedPayees;
 use crate::*;
-use soroban_sdk::{token, Address, Env, String, Symbol, TryFromVal, Vec};
+use soroban_sdk::{token, Address, Bytes, Env, String, Symbol, TryFromVal, Vec};
 
 /// Maps an escrow's terminal state to the most specific rejection error, or
 /// returns `fallback` for states that have no dedicated code.
@@ -391,18 +391,10 @@ pub(crate) fn is_token_allowed(env: &Env, token: &Address) -> Result<(), Contrac
     if !is_token_allowlist_enabled(env) {
         return Ok(());
     }
-    // The allowlist is persisted as a `Vec<Address>` by `add_allowed_token` /
-    // `remove_allowed_token` and the timelocked variants. Reading it as a
-    // `Map<Address, bool>` (the historical mistake) traps with a
-    // `ConversionError` the moment the key is present, so the allowlist could
-    // never actually be enforced. Read the same shape the writers use and reuse
-    // the linear `contains` helper (Issue #1052).
-    let allowlist: soroban_sdk::Vec<Address> = env
-        .storage()
-        .instance()
-        .get(&DataKey::TokenAllowlist)
-        .unwrap_or(soroban_sdk::Vec::new(env));
-    if contains(&allowlist, token) {
+    // Issue #1463: membership is an O(1) per-address persistent-key lookup;
+    // the legacy instance `Vec<Address>` is drained into that layout lazily
+    // on first access.
+    if crate::storage::is_token_allowlisted(env, token) {
         return Ok(());
     }
     Err(ContractError::TokenNotAllowed)
@@ -1047,7 +1039,11 @@ pub(crate) fn load_basket_tokens(
 ) -> Result<BoundedBasket, ContractError> {
     let key = DataKey::BasketTokensV2(escrow_id);
     let ext = get_ttl_extension(env);
-    if let Some(basket) = env.storage().persistent().get(&key) {
+    if let Some(basket) = env
+        .storage()
+        .persistent()
+        .get::<DataKey, BoundedBasket>(&key)
+    {
         let basket = BoundedBasket::try_new(basket.inner)
             .map_err(|_| ContractError::BasketIndexOutOfBounds)?;
         env.storage()
@@ -1489,90 +1485,13 @@ pub(crate) fn payout_basket_tokens_split(
     Ok(())
 }
 
-/// Distributes every non-primary basket token across `payees` in proportion to
-/// their basis points.
-///
-/// This is the multi-payee counterpart to [`payout_basket_tokens`]: instead of
-/// sending 100% of each secondary token to one address, it reuses
-/// [`distribute_to_payees`] so every payee receives its configured share and
-/// any rounding dust is awarded to the primary payee. Used by the release
-/// paths (`confirm_delivery`, `auto_release`, `co_signed_release`, and a
-/// `Release` dispute resolution); refund paths keep the single-recipient
-/// behaviour.
-// shortcut: no release path calls this yet (they still use
-// payout_basket_tokens); add the call sites when multi-payee basket payouts
-// land. Kept rather than deleted because upstream added it for that migration.
-#[allow(dead_code)]
-pub(crate) fn distribute_basket_tokens(
-    env: &Env,
-    escrow_id: u64,
-    payees: &BoundedPayees,
-    fee_bps: u32,
-) -> Result<(), ContractError> {
-    let escrow = load_escrow(env, escrow_id)?;
-    let primary_token = &escrow.token;
-    let basket_tokens = load_basket_tokens(env, escrow_id)?;
-
-    let config = crate::storage::read_global_config(env);
-
-    for i in 0..basket_tokens.len() {
-        let entry = basket_tokens
-            .get(i)
-            .ok_or(ContractError::BasketIndexOutOfBounds)?;
-        if !is_transferable_basket_entry(&entry, primary_token) {
-            continue;
-        }
-        let protocol_fee = crate::helpers::payout::calculate_fee(entry.amount, fee_bps)?;
-        let platform_fee = match config.treasury.as_ref() {
-            Some(_) => {
-                crate::helpers::payout::calculate_fee(entry.amount, escrow.platform_fee_bps)?
-            }
-            None => 0,
-        };
-        let net_amount = entry
-            .amount
-            .checked_sub(protocol_fee)
-            .ok_or(ContractError::AmountCalculationOverflow)?
-            .checked_sub(platform_fee)
-            .ok_or(ContractError::AmountCalculationOverflow)?;
-        let shares = distribute_to_payees(env, &entry.token, payees, net_amount, Some(escrow_id))?;
-        let total_fee = protocol_fee
-            .checked_add(platform_fee)
-            .ok_or(ContractError::AmountCalculationOverflow)?;
-        let mut fee_emitted = false;
-        for i in 0..shares.len() {
-            let amount = shares.get(i).ok_or(ContractError::PayeeIndexOutOfBounds)?;
-            let payee = payees
-                .inner
-                .get(i)
-                .ok_or(ContractError::PayeeIndexOutOfBounds)?;
-            if amount > 0 || !fee_emitted {
-                crate::events::emit_basket_token_payout(
-                    env,
-                    escrow_id,
-                    entry.token.clone(),
-                    payee.address.clone(),
-                    amount,
-                    if fee_emitted { 0 } else { total_fee },
-                );
-                fee_emitted = true;
-            }
-        }
-        crate::storage::add_accumulated_fee(env, &entry.token, protocol_fee)?;
-        if let Some(treasury_addr) = config.treasury.as_ref() {
-            crate::helpers::payout::payout_platform_fee(
-                env,
-                escrow_id,
-                &entry.token,
-                treasury_addr,
-                platform_fee,
-            );
-        }
-    }
-    Ok(())
-}
-
 /// Distributes all secondary basket tokens across the escrow's payees.
+///
+/// When `fee_bps` is `Some`, each basket entry is charged the protocol fee
+/// (accumulated for pull withdrawal) plus the escrow's snapshotted platform
+/// fee (paid to the treasury) before the remainder is split across `payees`.
+/// When `fee_bps` is `None`, entries are distributed gross — used by dispute
+/// resolutions that handle fees separately.
 pub(crate) fn distribute_basket_tokens(
     env: &Env,
     escrow_id: u64,
@@ -1580,7 +1499,7 @@ pub(crate) fn distribute_basket_tokens(
     fee_bps: Option<u32>,
 ) -> Result<(), ContractError> {
     let escrow = load_escrow(env, escrow_id)?;
-    let basket_tokens = load_basket_tokens(env, escrow_id);
+    let basket_tokens = load_basket_tokens(env, escrow_id)?;
     let treasury = crate::storage::get_treasury_address(env);
     for i in 0..basket_tokens.len() {
         let entry = basket_tokens
@@ -1620,9 +1539,8 @@ pub(crate) fn distribute_basket_tokens(
             } else {
                 entry.amount
             };
-            distribute_to_payees(env, &entry.token, payees, net_amount, None)?;
             let shares =
-                distribute_to_payees(env, &entry.token, payees, entry.amount, Some(escrow_id))?;
+                distribute_to_payees(env, &entry.token, payees, net_amount, Some(escrow_id))?;
             for i in 0..shares.len() {
                 let amount = shares.get(i).ok_or(ContractError::PayeeIndexOutOfBounds)?;
                 if amount == 0 {
@@ -2096,8 +2014,6 @@ pub(crate) fn compute_appeal_fee(
     escrow_amount: i128,
     arbitration_fee: i128,
     resolver_fee: i128,
-    appeal_round: u32,
-) -> Result<(i128, i128, u32), ContractError> {
     appeal_count: u32,
 ) -> Result<(i128, i128, u32), ContractError> {
     let appeal_round = appeal_count
@@ -2236,19 +2152,15 @@ pub(crate) fn create_escrow_internal(
         }
     }
 
-    // Issue #393: resolver registry — reject unknown resolvers in strict mode
+    // Issue #393: resolver registry — reject unknown resolvers in strict mode.
+    // Issue #1463: O(1) per-address membership key (legacy vector drained
+    // lazily on first access).
     if crate::storage::read_global_config(env).state_flags
         & crate::types::GLOBAL_CONFIG_FLAG_RESOLVER_STRICT
         != 0
+        && !crate::storage::is_resolver_approved(env, &resolver)
     {
-        let approved: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::ApprovedResolvers)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(env));
-        if !contains(&approved, &resolver) {
-            return Err(ContractError::UnauthorizedResolver);
-        }
+        return Err(ContractError::UnauthorizedResolver);
     }
 
     // Token allowlist check

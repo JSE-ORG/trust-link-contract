@@ -5,12 +5,6 @@ members = [
 ]
 
 [workspace.dependencies]
-
-[patch.crates-io]
-# Soroban SDK 26 pins stellar-strkey 0.0.16, whose upstream manifest still
-# requests heapless 0.8. Use the same source with the compatible heapless 0.9
-# requirement so the patched heapless release can be selected.
-stellar-strkey = { path = "vendor/stellar-strkey" }
 soroban-sdk = "30"
 
 [profile.release]

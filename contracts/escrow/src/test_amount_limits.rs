@@ -247,7 +247,7 @@ fn amount_limit_admin_paths_enforce_maximum_ceiling() {
 
     assert_eq!(
         client.try_set_amount_limits(&admin, &MIN_ESCROW_AMOUNT, &MAX_ESCROW_AMOUNT),
-        Ok(())
+        Ok(Ok(()))
     );
     assert_eq!(
         client.try_set_amount_limits(&admin, &MIN_ESCROW_AMOUNT, &(MAX_ESCROW_AMOUNT + 1)),

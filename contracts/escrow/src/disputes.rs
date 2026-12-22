@@ -511,27 +511,6 @@ impl Escrow {
         // the principal payout, so an appeal can never leak them.
 
         let treasury = crate::storage::get_treasury_address(&env);
-        let fees = crate::helpers::payout::compute_fee_breakdown(
-            fee_basis,
-            if is_refund { 0 } else { escrow.fee_bps },
-            if !is_refund && treasury.is_some() {
-                platform_fee_bps
-            } else {
-                0
-            },
-        )?;
-        let platform_fee = fees.platform_fee;
-        let protocol_fee = fees.protocol_fee;
-
-        // Net payout: the principal minus the provisional arbitration and
-        // resolver fees (`escrow.amount` is already net of them), minus the
-        // platform and protocol fees settled here.
-        let total_fees = platform_fee
-            .checked_add(protocol_fee)
-            .ok_or(ContractError::FeeCalculationOverflow)?;
-        if total_fees > escrow.amount {
-            return Err(ContractError::InsufficientBalance);
-        }
         let allocation = crate::helpers::payout::calculate_dispute_settlement_allocations(
             &env,
             &escrow,
@@ -638,21 +617,13 @@ impl Escrow {
                         instruction.amount,
                     );
                 }
-                payout_basket_tokens(&env, escrow_id, &recipient, Some(escrow.fee_bps))?;
-                distribute_to_payees(
-                    &env,
-                    &escrow.token,
-                    &escrow.payees,
-                    payout_amount,
-                    Some(escrow_id),
-                )?;
-                distribute_basket_tokens(&env, escrow_id, &escrow.payees)?;
+                distribute_basket_tokens(&env, escrow_id, &escrow.payees, Some(escrow.fee_bps))?;
             }
             ResolutionType::Refund => {
                 payout(&env, &escrow.token, &recipient, payout_amount);
                 payout_basket_tokens(&env, escrow_id, &recipient, None)?;
             }
-            ResolutionType::Split(_) => {
+            ResolutionType::Split(split_bps) => {
                 let buyer = escrow
                     .buyer
                     .clone()
@@ -667,31 +638,8 @@ impl Escrow {
                 }
                 if allocation.buyer_amount > 0 {
                     payout(&env, &escrow.token, &buyer, allocation.buyer_amount);
-                let seller_amount = payout_amount
-                    .checked_mul(i128::from(seller_bps))
-                    .ok_or(ContractError::ArithmeticError)?
-                    .checked_div(i128::from(BASIS_POINTS))
-                    .ok_or(ContractError::ArithmeticError)?;
-                let buyer_amount = payout_amount
-                    .checked_sub(seller_amount)
-                    .ok_or(ContractError::ArithmeticError)?;
-                distribute_to_payees(
-                    &env,
-                    &escrow.token,
-                    &escrow.payees,
-                    seller_amount,
-                    Some(escrow_id),
-                )?;
-                if buyer_amount > 0 {
-                    payout(&env, &escrow.token, &buyer, buyer_amount);
                 }
-                distribute_split_basket_tokens(
-                    &env,
-                    escrow_id,
-                    &escrow.payees,
-                    &buyer,
-                    seller_bps,
-                )?;
+                distribute_split_basket_tokens(&env, escrow_id, &escrow.payees, &buyer, split_bps)?;
             }
         }
         payout(&env, &escrow.token, &fee_collector, protocol_fee);
@@ -802,16 +750,11 @@ impl Escrow {
         // the escrowed principal — and computed on the reconstructed funded
         // basis by `compute_appeal_fee`, shared with the read-only
         // `calculate_appeal_fee` preview query.
-        let appeal_round = dispute_data
-            .appeal_count
-            .checked_add(1)
-            .ok_or(ContractError::MaxAppealsReached)?;
         let (appeal_fee, fee_basis, _appeal_fee_bps) = compute_appeal_fee(
             &env,
             escrow.amount,
             dispute_data.arbitration_fee,
             dispute_data.resolver_fee,
-            next_appeal_count,
             dispute_data.appeal_count,
         )?;
         let fee_collector: Option<Address> = if appeal_fee > 0 {

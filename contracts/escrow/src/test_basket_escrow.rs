@@ -15,7 +15,7 @@
 extern crate std;
 
 use crate::malicious_token::{Attack, MaliciousToken, MaliciousTokenClient};
-use crate::test_helpers::{create_mock_token, MockToken};
+use crate::test_helpers::{create_mock_token, enable_recovery_mode_and_pause, MockToken};
 use crate::{
     ContractError, Escrow, EscrowClient, EscrowState, Payee, MAX_BASKET_SIZE, MAX_SHIPPING_WINDOW,
 };
@@ -523,7 +523,7 @@ fn recovery_withdraw_returns_and_clears_all_basket_balances() {
         &0_u64,
     );
     client.fund_basket_escrow(&escrow_id, &fx.buyer);
-    client.enable_recovery_mode(&fx.admin);
+    enable_recovery_mode_and_pause(&fx.env, &client, &fx.admin);
     client.recovery_withdraw(&fx.buyer, &escrow_id);
 
     for (token, amount, index) in [(&a, amounts[0], 0_u32), (&b, amounts[1], 1_u32)] {
@@ -579,7 +579,7 @@ fn multi_payee_basket_distribution_emits_each_net_payout_once() {
         address: second_payee.clone(),
         bps: 5_000,
     });
-    let payees = crate::BoundedPayees { inner: payees };
+    let payees = crate::types::BoundedPayees { inner: payees };
 
     fx.env.as_contract(&fx.contract_id, || {
         let mut escrow: crate::EscrowData = fx
@@ -593,7 +593,7 @@ fn multi_payee_basket_distribution_emits_each_net_payout_once() {
             .storage()
             .persistent()
             .set(&crate::DataKey::Escrow(escrow_id), &escrow);
-        crate::internal::distribute_basket_tokens(&fx.env, escrow_id, &payees).unwrap();
+        crate::internal::distribute_basket_tokens(&fx.env, escrow_id, &payees, None).unwrap();
     });
 
     assert_eq!(secondary.token.balance(&fx.seller), 501);

@@ -87,6 +87,42 @@ fn accept_fee_collector_finalizes_change() {
     );
 }
 
+/// Issue #1457: `accept_fee_collector` must not resurrect the obsolete
+/// `DataKey::FeeCollector` instance key — the collector lives only in
+/// `GlobalConfig`, and any stale copy is removed.
+#[test]
+fn accept_fee_collector_does_not_write_legacy_key() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_contract_id, client, _admin, _old_collector) = setup_contract(&env);
+
+    // Simulate a pre-v3 deployment still carrying the stale legacy key.
+    let stale = Address::generate(&env);
+    env.as_contract(&client.address, || {
+        env.storage().instance().set(&DataKey::FeeCollector, &stale);
+    });
+
+    let new_collector = Address::generate(&env);
+    client.set_fee_collector(&new_collector);
+    client.accept_fee_collector(&new_collector);
+
+    env.as_contract(&client.address, || {
+        assert!(
+            !env.storage().instance().has(&DataKey::FeeCollector),
+            "obsolete DataKey::FeeCollector must not exist after accept"
+        );
+        assert!(!env.storage().instance().has(&DataKey::PendingFeeCollector));
+        assert_eq!(
+            crate::storage::read_global_config(&env).fee_collector,
+            Some(new_collector.clone())
+        );
+    });
+
+    // Public config queries report the new collector.
+    let config = client.get_contract_config();
+    assert_eq!(config.fee_collector, new_collector);
+}
+
 #[test]
 fn accept_fee_collector_rejects_wrong_caller() {
     let env = Env::default();

@@ -179,11 +179,6 @@ pub fn split_net(net: i128, split_bps: u32) -> Result<(i128, i128), ContractErro
 pub fn calculate_protocol_fee(amount: i128, fee_bps: u32) -> Result<(i128, i128), ContractError> {
     let breakdown = compute_fee_breakdown(amount, fee_bps, 0)?;
     Ok((breakdown.protocol_fee, breakdown.net_amount))
-    let fee = bps_floor_mul(amount, fee_bps)?;
-    let net = amount
-        .checked_sub(fee)
-        .ok_or(ContractError::AmountCalculationOverflow)?;
-    Ok((fee, net))
 }
 
 /// Transfers `amount` from the contract to `recipient` after deducting the

@@ -43,6 +43,16 @@ pub fn advance_time(env: &Env, seconds: u64) {
         .set_timestamp(env.ledger().timestamp() + seconds);
 }
 
+/// Issue #1460: activates recovery mode through the timelocked
+/// `queue_enable_recovery_mode` → `execute_enable_recovery_mode` path and then
+/// pauses the contract, both of which `recovery_withdraw` now requires.
+pub fn enable_recovery_mode_and_pause(env: &Env, client: &EscrowClient, admin: &Address) {
+    client.queue_enable_recovery_mode(admin);
+    advance_time(env, crate::admin::ADMIN_TIMELOCK_DELAY_SECONDS);
+    client.execute_enable_recovery_mode(admin);
+    client.pause_contract(admin);
+}
+
 pub fn create_funded_escrow(
     env: &Env,
     client: &EscrowClient,

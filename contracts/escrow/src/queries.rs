@@ -127,18 +127,11 @@ impl Escrow {
         if dispute.appeal_count >= crate::read_max_appeals(&env) {
             return Err(ContractError::MaxAppealsReached);
         }
-        // Same single computation of the upcoming round as `appeal_dispute`
-        // (issue #1415): `appeal_count + 1`, 1-based.
-        let next_round = dispute
-            .appeal_count
-            .checked_add(1)
-            .ok_or(ContractError::MaxAppealsReached)?;
         let (fee, _, _) = compute_appeal_fee(
             &env,
             escrow.amount,
             dispute.arbitration_fee,
             dispute.resolver_fee,
-            next_round,
             dispute.appeal_count,
         )?;
         Ok(fee)
@@ -423,15 +416,16 @@ impl Escrow {
         })
     }
 
-    /// Returns the complete chronological list of on-chain upgrade records.
+    /// Returns the retained on-chain upgrade records, oldest first.
     ///
     /// Each entry is an [`UpgradeRecord`] appended by `execute_upgrade` and
-    /// is immutable after insertion — the list forms a tamper-evident audit
-    /// ledger. Returns an empty `Vec` if the contract has never been upgraded.
+    /// is immutable after insertion. The history is a bounded ring buffer of
+    /// `MAX_UPGRADE_HISTORY_RECORDS` entries (issue #1458): once full, the
+    /// oldest record is evicted on each upgrade, so this view returns the most
+    /// recent upgrades rather than the complete history. Returns an empty
+    /// `Vec` if the contract has never been upgraded. Reading extends the
+    /// entry's TTL so the audit log does not silently expire.
     pub fn get_upgrade_history(env: Env) -> soroban_sdk::Vec<crate::types::UpgradeRecord> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::UpgradeHistory)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env))
+        storage::read_upgrade_history(&env)
     }
 }

@@ -86,6 +86,50 @@ where
         })
 }
 
+/// Like [`has_event`] but requires the event's full topic list to equal
+/// `topics` — e.g. `&["Basket", "Payout"]` for the two-symbol basket event
+/// topics `(symbol_short!("Basket"), symbol_short!("Payout"))`.
+pub(crate) fn has_event_with_topics<T, F>(
+    env: &Env,
+    contract_id: &Address,
+    topics: &[&str],
+    predicate: F,
+) -> bool
+where
+    T: TryFromVal<Env, Val>,
+    F: Fn(&T) -> bool,
+{
+    env.events()
+        .all()
+        .filter_by_contract(contract_id)
+        .events()
+        .iter()
+        .any(|event| match &event.body {
+            soroban_sdk::xdr::ContractEventBody::V0(v0) => {
+                if v0.topics.len() as usize != topics.len() {
+                    return false;
+                }
+                for (i, expected) in topics.iter().enumerate() {
+                    let Some(raw) = v0.topics.get(i) else {
+                        return false;
+                    };
+                    let Ok(topic) = Symbol::try_from_val(env, raw) else {
+                        return false;
+                    };
+                    if topic != Symbol::new(env, expected) {
+                        return false;
+                    }
+                }
+                let Ok(data) = Val::try_from_val(env, &v0.data) else {
+                    return false;
+                };
+                T::try_from_val(env, &data)
+                    .map(|event| predicate(&event))
+                    .unwrap_or(false)
+            }
+        })
+}
+
 fn single_payee(env: &Env, address: &Address) -> Val {
     let mut payees = Vec::new(env);
     payees.push_back(Payee {

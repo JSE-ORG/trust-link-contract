@@ -164,7 +164,7 @@ fn execute_timelock_op(
 /// Purges every queued timelock proposal when the admin key rotates (#1234).
 ///
 /// The numeric discriminants are append-only (see [`TimelockOperation`]), so
-/// iterating `1..=SetTimelockDelay` covers all currently queued operations;
+/// iterating `1..=EnableRecoveryMode` covers all currently queued operations;
 /// bump the upper bound when a new variant is appended. A `TimelockCancelled`
 /// event is emitted for each removed proposal so indexers can immediately
 /// update governance status for the old key.
@@ -175,7 +175,9 @@ fn execute_timelock_op(
 /// make the cancellation observable. `canceller` is the incoming admin (the
 /// party whose rotation causes the purge).
 fn clear_all_timelock_proposals(env: &Env, canceller: &Address) {
-    for operation in 1..=(TimelockOperation::SetTimelockDelay as u32) {
+    // `EnableRecoveryMode` is the highest discriminant; bump this bound when
+    // appending further `TimelockOperation` variants.
+    for operation in 1..=(TimelockOperation::EnableRecoveryMode as u32) {
         if let Some(proposal) = storage::read_timelock_proposal(env, operation) {
             storage::remove_timelock_proposal(env, operation);
             env.storage()
@@ -581,13 +583,16 @@ impl Escrow {
                 ..defaults
             },
         );
-        env.storage()
-            .instance()
-            .set(&DataKey::TokenAllowlist, &deduped_tokens);
         env.storage().instance().set(&DataKey::EscrowCounter, &1u64);
         env.storage()
             .instance()
             .set(&DataKey::StorageVersion, &STORAGE_VERSION);
+
+        // Issue #1463: genesis allowlist entries go straight into the
+        // per-address membership keys + paged enumeration.
+        for token in deduped_tokens.iter() {
+            storage::set_token_allowlisted(&env, &token, true);
+        }
 
         emit_contract_initialized(&env, admin, fee_collector, fee_bps);
         emit_allowlist_toggled(&env, true);
@@ -626,6 +631,13 @@ impl Escrow {
                     // the single `GlobalConfig` entry. Until this runs, reads
                     // fall back to the legacy keys.
                     storage::migrate_legacy_global_config(&env);
+                }
+                2 => {
+                    // v2 -> v3 (issues #1458, #1463): drain the legacy
+                    // instance-storage allowlist/resolver vectors into the
+                    // per-address membership keys + paged enumeration, and
+                    // trim `UpgradeHistory` to the ring-buffer bound.
+                    storage::migrate_legacy_registries(&env);
                 }
                 _ => return Err(ContractError::InvalidOperation),
             }
@@ -693,9 +705,11 @@ impl Escrow {
             .fee_collector
             .ok_or(ContractError::NotAuthorized)?;
 
-        env.storage()
-            .instance()
-            .set(&DataKey::FeeCollector, &pending);
+        // #1457: `GlobalConfig.fee_collector` is the single source of truth.
+        // The legacy `DataKey::FeeCollector` instance key is obsolete —
+        // `migrate` deletes it — so clear any stale copy instead of writing it
+        // back, and drop the consumed pending slot.
+        env.storage().instance().remove(&DataKey::FeeCollector);
         env.storage()
             .instance()
             .remove(&DataKey::PendingFeeCollector);
@@ -836,31 +850,52 @@ impl Escrow {
         is_recovery_mode(&env)
     }
 
-    /// Enables recovery mode: graceful-shutdown flag that opens the
-    /// `recovery_withdraw` escape hatch so buyers can reclaim custodied funds
-    /// without going through the standard state machine — e.g. after a
-    /// protocol sunset or an unpatchable vulnerability where a plain `Paused`
-    /// state would trap funds indefinitely.
+    /// Queues enabling recovery mode behind the standard admin timelock
+    /// (issue #1460). Recovery mode opens the `recovery_withdraw` escape hatch
+    /// so buyers can reclaim custodied funds without going through the
+    /// standard state machine — e.g. after a protocol sunset or an
+    /// unpatchable vulnerability where a plain `Paused` state would trap
+    /// funds indefinitely.
     ///
-    /// Immediate (not timelocked) and admin-only: recovery is an emergency
-    /// path, so it must be usable the moment the admin decides the protocol
-    /// cannot continue safely. Pair with `queue_pause_contract` /
-    /// `execute_pause_contract` to halt new escrows while users exit.
-    /// Emits `recovery_mode_updated` with `enabled = true`.
-    pub fn enable_recovery_mode(env: Env, caller: Address) -> Result<(), ContractError> {
-        caller.require_auth();
-        let admin = require_admin(&env)?;
-        if caller != admin {
-            return Err(ContractError::NotAuthorized);
-        }
+    /// Because `recovery_withdraw` moves custodied funds, activation is no
+    /// longer instantaneous: the admin must queue this operation and let the
+    /// configured timelock delay elapse before calling
+    /// `execute_enable_recovery_mode`, giving users advance warning. The
+    /// contract must additionally be globally paused before any withdrawal
+    /// can run. `disable_recovery_mode` stays immediate so the escape hatch
+    /// can always be closed quickly. Emits the standard timelock events.
+    pub fn queue_enable_recovery_mode(env: Env, caller: Address) -> Result<(), ContractError> {
+        let params = Vec::new(&env);
+        queue_timelock_op(
+            &env,
+            &caller,
+            TimelockOperation::EnableRecoveryMode as u32,
+            params,
+        )
+    }
+
+    /// Executes a matured `queue_enable_recovery_mode` proposal, flipping the
+    /// recovery-mode flag on. Callable by any keeper once `ready_at` has
+    /// passed, exactly like every other timelocked admin operation. Emits
+    /// `recovery_mode_updated` with `enabled = true`, attributed to the
+    /// proposing admin.
+    pub fn execute_enable_recovery_mode(env: Env, caller: Address) -> Result<(), ContractError> {
+        let proposal = execute_timelock_op(
+            &env,
+            &caller,
+            TimelockOperation::EnableRecoveryMode,
+            Vec::new(&env),
+        )?;
         write_recovery_mode(&env, true);
-        emit_recovery_mode_updated(&env, true, caller);
+        emit_recovery_mode_updated(&env, true, proposal.proposer);
         Ok(())
     }
 
     /// Disables recovery mode, closing the `recovery_withdraw` escape hatch
     /// and restoring the standard state machine as the only exit path.
-    /// Admin-only. Emits `recovery_mode_updated` with `enabled = false`.
+    /// Admin-only and deliberately *not* timelocked (issue #1460): closing the
+    /// escape hatch is always safe, so it must remain fast even mid-incident.
+    /// Emits `recovery_mode_updated` with `enabled = false`.
     pub fn disable_recovery_mode(env: Env, caller: Address) -> Result<(), ContractError> {
         caller.require_auth();
         let admin = require_admin(&env)?;
@@ -873,22 +908,27 @@ impl Escrow {
     }
 
     /// Buyer reclaims escrowed funds while recovery mode is enabled (issue
-    /// #914). Deliberately bypasses the contract pause flag and the standard
-    /// state machine: any escrow holding buyer funds (`Funded`, `Shipped`,
-    /// `Disputed`, or `RefundRequested`) transitions to `Refunded` and pays
-    /// the principal plus any basket tokens to the buyer.
+    /// #914). Bypasses the standard state machine — any escrow holding buyer
+    /// funds (`Funded`, `Shipped`, `Disputed`, or `RefundRequested`)
+    /// transitions to `Refunded` and pays the principal plus any basket
+    /// tokens to the buyer — but since issue #1460 it requires the contract
+    /// to be **globally paused** first, so a compromised admin key cannot
+    /// drain live escrows without the pause having been publicly queued and
+    /// executed through the timelock as well.
     ///
     /// `PendingFinalization` is explicitly excluded (issue #1204): a resolver
     /// has already ruled and the appeal window is open, so the dispute must
     /// run through `finalize_dispute` / `appeal_dispute`.
     ///
-    /// Reverts with `NotInRecoveryMode` unless the admin has called
-    /// `enable_recovery_mode`, with `EscrowHasNoBuyer` if the escrow has no
+    /// Reverts with `NotInRecoveryMode` unless the admin has executed
+    /// `execute_enable_recovery_mode`, with `ContractNotPaused` while the
+    /// contract is not paused, with `EscrowHasNoBuyer` if the escrow has no
     /// assigned buyer (`buyer: None`, issue #1298), with `NotAuthorizedBuyer`
     /// if `caller` is not the assigned buyer, or with `InvalidState` (or the
     /// matching terminal-state error) for `PendingFinalization` and for escrows
     /// holding no buyer funds (`Pending`, `Completed`, `Refunded`, `Canceled`,
-    /// `Expired`).
+    /// `Expired`). A second withdrawal on the same escrow fails with the
+    /// terminal-state error, so funds cannot be pulled twice.
     /// Emits `recovery_withdraw`.
     pub fn recovery_withdraw(
         env: Env,
@@ -898,6 +938,16 @@ impl Escrow {
         caller.require_auth();
         if !is_recovery_mode(&env) {
             return Err(ContractError::NotInRecoveryMode);
+        }
+        // Issue #1460: recovery withdrawals are only available while the
+        // contract is globally paused, mirroring `emergency_drain`. This makes
+        // a rug-pull require both the timelocked recovery-mode activation and
+        // a paused contract — two publicly visible governance steps.
+        let paused = storage::read_global_config(&env).state_flags
+            & crate::types::GLOBAL_CONFIG_FLAG_PAUSED
+            != 0;
+        if !paused {
+            return Err(ContractError::ContractNotPaused);
         }
 
         let mut escrow = load_escrow(&env, escrow_id)?;
@@ -991,12 +1041,10 @@ impl Escrow {
         Ok(())
     }
 
-    /// Returns the full list of allowlisted tokens.
+    /// Returns the full list of allowlisted tokens in insertion order,
+    /// reassembled from the paged persistent registry (issue #1463).
     pub fn get_allowed_tokens(env: Env) -> soroban_sdk::Vec<Address> {
-        env.storage()
-            .instance()
-            .get(&DataKey::TokenAllowlist)
-            .unwrap_or(soroban_sdk::Vec::new(&env))
+        storage::read_allowed_tokens(&env)
     }
 
     pub fn get_platform_fee_bps(env: Env) -> u32 {
@@ -1041,20 +1089,12 @@ impl Escrow {
             return Err(ContractError::NotAuthorized);
         }
 
-        let mut allowlist: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::TokenAllowlist)
-            .unwrap_or(soroban_sdk::Vec::new(&env));
-
-        if crate::internal::contains(&allowlist, &token) {
+        // Issue #1463: membership lives in per-address persistent keys with a
+        // paged enumeration; no instance-storage vector is rebuilt.
+        if storage::is_token_allowlisted(&env, &token) {
             return Ok(());
         }
-
-        allowlist.push_back(token.clone());
-        env.storage()
-            .instance()
-            .set(&DataKey::TokenAllowlist, &allowlist);
+        storage::set_token_allowlisted(&env, &token, true);
 
         emit_token_allowlist_updated(&env, token, true);
         Ok(())
@@ -1074,25 +1114,10 @@ impl Escrow {
             return Err(ContractError::NotAuthorized);
         }
 
-        let allowlist: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::TokenAllowlist)
-            .unwrap_or(soroban_sdk::Vec::new(&env));
-
-        if !crate::internal::contains(&allowlist, &token) {
+        if !storage::is_token_allowlisted(&env, &token) {
             return Err(ContractError::TokenNotAllowed);
         }
-
-        let mut new_allowlist = soroban_sdk::Vec::new(&env);
-        for allowed_token in allowlist.iter() {
-            if allowed_token != token {
-                new_allowlist.push_back(allowed_token);
-            }
-        }
-        env.storage()
-            .instance()
-            .set(&DataKey::TokenAllowlist, &new_allowlist);
+        storage::set_token_allowlisted(&env, &token, false);
 
         emit_token_allowlist_updated(&env, token, false);
         Ok(())
@@ -1198,40 +1223,15 @@ impl Escrow {
 
         // #1245: Append an immutable upgrade record to the on-chain audit ledger
         // before executing the upgrade so the record reflects the state that
-        // is about to become active.
-        let version = {
-            let mut history: soroban_sdk::Vec<crate::types::UpgradeRecord> = env
-                .storage()
-                .persistent()
-                .get(&DataKey::UpgradeHistory)
-                .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-            let next_version = u32::try_from(history.len())
-                .unwrap_or(u32::MAX)
-                .saturating_add(1);
-            let next_version = history.len().saturating_add(1);
-            history.push_back(crate::types::UpgradeRecord {
-                wasm_hash: new_wasm_hash.clone(),
-                upgraded_at: env.ledger().timestamp(),
-                upgraded_by: admin.clone(),
-                version: next_version,
-            });
-            let ext = storage::get_ttl_extension(&env);
-            env.storage().persistent().set(&DataKey::UpgradeHistory, &history);
-            env.storage().persistent().extend_ttl(&DataKey::UpgradeHistory, ext / 2, ext);
-            env.storage()
-                .persistent()
-                .set(&DataKey::UpgradeHistory, &history);
-            env.storage()
-                .persistent()
-                .extend_ttl(&DataKey::UpgradeHistory, ext / 2, ext);
-            next_version
-        };
+        // is about to become active. #1458: the history is a bounded ring
+        // buffer (`MAX_UPGRADE_HISTORY_RECORDS`), so appends stay O(1) and can
+        // never outgrow Soroban's per-entry serialization budget; TTL is
+        // extended inside the helper so the log does not silently expire.
+        storage::append_upgrade_record(&env, &new_wasm_hash, &admin);
 
         env.deployer()
             .update_current_contract(soroban_sdk::ContractExecutable::Wasm(new_wasm_hash.clone()));
-            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash.clone()));
         emit_contract_upgraded(&env, admin, new_wasm_hash);
-        let _ = version; // version is embedded in the history record
         Ok(())
     }
 
@@ -1502,18 +1502,11 @@ impl Escrow {
             params,
         )?;
 
-        let mut approved: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::ApprovedResolvers)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-        if crate::internal::contains(&approved, &resolver) {
+        // Issue #1463: O(1) per-address membership keys + paged enumeration.
+        if storage::is_resolver_approved(&env, &resolver) {
             return Ok(());
         }
-        approved.push_back(resolver.clone());
-        env.storage()
-            .instance()
-            .set(&DataKey::ApprovedResolvers, &approved);
+        storage::set_resolver_approved(&env, &resolver, true);
         emit_resolver_approved(&env, resolver, proposal.proposer);
         Ok(())
     }
@@ -1548,23 +1541,11 @@ impl Escrow {
             params,
         )?;
 
-        let approved: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::ApprovedResolvers)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-        if !crate::internal::contains(&approved, &resolver) {
+        // Issue #1463: O(1) per-address membership keys + paged enumeration.
+        if !storage::is_resolver_approved(&env, &resolver) {
             return Err(ContractError::InvalidAddress);
         }
-        let mut new_approved = soroban_sdk::Vec::new(&env);
-        for existing in approved.iter() {
-            if existing != resolver {
-                new_approved.push_back(existing);
-            }
-        }
-        env.storage()
-            .instance()
-            .set(&DataKey::ApprovedResolvers, &new_approved);
+        storage::set_resolver_approved(&env, &resolver, false);
         emit_resolver_removed(&env, resolver, proposal.proposer);
         Ok(())
     }
@@ -1676,18 +1657,11 @@ impl Escrow {
         let _proposal =
             execute_timelock_op(&env, &caller, TimelockOperation::AddAllowedToken, params)?;
 
-        let mut allowlist: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::TokenAllowlist)
-            .unwrap_or(soroban_sdk::Vec::new(&env));
-        if crate::internal::contains(&allowlist, &token) {
+        // Issue #1463: O(1) per-address membership keys + paged enumeration.
+        if storage::is_token_allowlisted(&env, &token) {
             return Ok(());
         }
-        allowlist.push_back(token.clone());
-        env.storage()
-            .instance()
-            .set(&DataKey::TokenAllowlist, &allowlist);
+        storage::set_token_allowlisted(&env, &token, true);
         emit_token_allowlist_updated(&env, token, true);
         Ok(())
     }
@@ -1718,23 +1692,11 @@ impl Escrow {
         let _proposal =
             execute_timelock_op(&env, &caller, TimelockOperation::RemoveAllowedToken, params)?;
 
-        let allowlist: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::TokenAllowlist)
-            .unwrap_or(soroban_sdk::Vec::new(&env));
-        if !crate::internal::contains(&allowlist, &token) {
+        // Issue #1463: O(1) per-address membership keys + paged enumeration.
+        if !storage::is_token_allowlisted(&env, &token) {
             return Err(ContractError::TokenNotAllowed);
         }
-        let mut new_allowlist = soroban_sdk::Vec::new(&env);
-        for allowed_token in allowlist.iter() {
-            if allowed_token != token {
-                new_allowlist.push_back(allowed_token);
-            }
-        }
-        env.storage()
-            .instance()
-            .set(&DataKey::TokenAllowlist, &new_allowlist);
+        storage::set_token_allowlisted(&env, &token, false);
         emit_token_allowlist_updated(&env, token, false);
         Ok(())
     }
@@ -2229,16 +2191,9 @@ impl Escrow {
         if caller != admin {
             return Err(ContractError::NotAuthorized);
         }
-        let mut approved: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::ApprovedResolvers)
-            .unwrap_or(soroban_sdk::Vec::new(&env));
-        if !crate::internal::contains(&approved, &resolver) {
-            approved.push_back(resolver.clone());
-            env.storage()
-                .instance()
-                .set(&DataKey::ApprovedResolvers, &approved);
+        // Issue #1463: O(1) per-address membership keys + paged enumeration.
+        if !storage::is_resolver_approved(&env, &resolver) {
+            storage::set_resolver_approved(&env, &resolver, true);
             emit_resolver_approved(&env, resolver, caller);
         }
         Ok(())
@@ -2255,29 +2210,12 @@ impl Escrow {
         if caller != admin {
             return Err(ContractError::NotAuthorized);
         }
-        let approved: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::ApprovedResolvers)
-            .unwrap_or(soroban_sdk::Vec::new(&env));
-        if !crate::internal::contains(&approved, &resolver) {
+        // Issue #1463: O(1) per-address membership keys + paged enumeration.
+        if !storage::is_resolver_approved(&env, &resolver) {
             return Err(ContractError::InvalidAddress);
         }
-        let mut new_approved = soroban_sdk::Vec::new(&env);
-        let mut removed = false;
-        for a in approved.iter() {
-            if a != resolver {
-                new_approved.push_back(a);
-            } else {
-                removed = true;
-            }
-        }
-        env.storage()
-            .instance()
-            .set(&DataKey::ApprovedResolvers, &new_approved);
-        if removed {
-            emit_resolver_removed(&env, resolver, caller);
-        }
+        storage::set_resolver_approved(&env, &resolver, false);
+        emit_resolver_removed(&env, resolver, caller);
         Ok(())
     }
 
@@ -2324,12 +2262,8 @@ impl Escrow {
             ));
         }
 
-        let approved: soroban_sdk::Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::ApprovedResolvers)
-            .unwrap_or(soroban_sdk::Vec::new(&env));
-        if !crate::internal::contains(&approved, &replacement_resolver) {
+        // Issue #1463: O(1) per-address membership check.
+        if !storage::is_resolver_approved(&env, &replacement_resolver) {
             return Err(ContractError::UnauthorizedResolver);
         }
 
@@ -2374,10 +2308,7 @@ impl Escrow {
 
     #[cfg(any(test, feature = "testutils"))]
     pub fn get_approved_resolvers(env: Env) -> soroban_sdk::Vec<Address> {
-        env.storage()
-            .instance()
-            .get(&DataKey::ApprovedResolvers)
-            .unwrap_or(soroban_sdk::Vec::new(&env))
+        storage::read_approved_resolvers(&env)
     }
 
     #[cfg(any(test, feature = "testutils"))]
@@ -2400,7 +2331,6 @@ impl Escrow {
         }
         env.deployer()
             .update_current_contract(soroban_sdk::ContractExecutable::Wasm(new_wasm_hash));
-            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
         Ok(())
     }
 

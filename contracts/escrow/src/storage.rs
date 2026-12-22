@@ -1,6 +1,6 @@
-use soroban_sdk::{Address, Env, Vec};
+use soroban_sdk::{Address, BytesN, Env, Vec};
 
-use crate::types::{EvidenceEntry, Message};
+use crate::types::{EvidenceEntry, Message, UpgradeRecord};
 use crate::{
     ContractError, DataKey, EscrowData, FeeConfig, GlobalConfig, TimelockProposal,
     DEFAULT_APPEAL_FEE_BPS, DEFAULT_DISPUTE_TIMEOUT, DEFAULT_TTL_EXTENSION, MAX_ESCROW_AMOUNT,
@@ -802,6 +802,416 @@ pub fn remove_timelock_proposal(env: &Env, operation: u32) {
     if env.storage().instance().has(&key) {
         env.storage().instance().remove(&key);
     }
+}
+
+// ── Admin registries: O(1) membership + paged enumeration (issue #1463) ─────
+//
+// The token allowlist and the approved-resolver registry used to live as
+// single `Vec<Address>` entries in *instance* storage, so every invocation
+// deserialized the whole list and membership checks were O(N). Membership now
+// lives in per-address persistent keys (`AllowedToken` / `ApprovedResolver`)
+// read in O(1); enumeration for `get_allowed_tokens` / `get_approved_resolvers`
+// is served from fixed-size persistent pages (`*Page(u32)` + `*Count`).
+
+/// Entries per `AllowedTokenPage` / `ApprovedResolverPage` page.
+const REGISTRY_PAGE_SIZE: u32 = 50;
+
+fn registry_page_count(total: u32) -> u32 {
+    total.div_ceil(REGISTRY_PAGE_SIZE)
+}
+
+/// Appends `entry` to the tail page of a paged address registry.
+fn append_address_page(
+    env: &Env,
+    count_key: &DataKey,
+    page_key: impl Fn(u32) -> DataKey,
+    entry: &Address,
+) {
+    let count: u32 = env.storage().persistent().get(count_key).unwrap_or(0);
+    let key = page_key(count / REGISTRY_PAGE_SIZE);
+    let mut page: Vec<Address> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or(Vec::new(env));
+    page.push_back(entry.clone());
+    env.storage().persistent().set(&key, &page);
+    extend_ttl_for_key(env, &key);
+
+    env.storage().persistent().set(count_key, &(count + 1));
+    extend_ttl_for_key(env, count_key);
+}
+
+/// Removes `entry` from a paged address registry, rewriting the pages in
+/// order and dropping stale tail pages. Returns whether it was present.
+fn remove_address_page(
+    env: &Env,
+    count_key: &DataKey,
+    page_key: impl Fn(u32) -> DataKey,
+    entry: &Address,
+) -> bool {
+    let count: u32 = env.storage().persistent().get(count_key).unwrap_or(0);
+    if count == 0 {
+        return false;
+    }
+    let pages = registry_page_count(count);
+    let mut kept = Vec::new(env);
+    let mut removed = false;
+    for p in 0..pages {
+        let key = page_key(p);
+        if let Some(page) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Vec<Address>>(&key)
+        {
+            for addr in page.iter() {
+                if addr == *entry {
+                    removed = true;
+                } else {
+                    kept.push_back(addr);
+                }
+            }
+        }
+    }
+    if !removed {
+        return false;
+    }
+
+    let new_count = kept.len();
+    let mut i = 0;
+    let mut p = 0;
+    while i < new_count {
+        let mut page = Vec::new(env);
+        let mut in_page = 0;
+        while in_page < REGISTRY_PAGE_SIZE && i < new_count {
+            if let Some(addr) = kept.get(i) {
+                page.push_back(addr);
+            }
+            i += 1;
+            in_page += 1;
+        }
+        let key = page_key(p);
+        env.storage().persistent().set(&key, &page);
+        extend_ttl_for_key(env, &key);
+        p += 1;
+    }
+    for stale in p..pages {
+        env.storage().persistent().remove(&page_key(stale));
+    }
+    env.storage().persistent().set(count_key, &new_count);
+    extend_ttl_for_key(env, count_key);
+    true
+}
+
+/// Reassembles every address stored across a registry's pages, in insertion
+/// order, extending each touched page's TTL.
+fn read_address_registry(
+    env: &Env,
+    count_key: &DataKey,
+    page_key: impl Fn(u32) -> DataKey,
+) -> Vec<Address> {
+    let count: u32 = env.storage().persistent().get(count_key).unwrap_or(0);
+    let mut result = Vec::new(env);
+    for p in 0..registry_page_count(count) {
+        let key = page_key(p);
+        if let Some(page) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Vec<Address>>(&key)
+        {
+            extend_ttl_for_key(env, &key);
+            for addr in page.iter() {
+                result.push_back(addr);
+            }
+        }
+    }
+    result
+}
+
+// ── Token allowlist ─────────────────────────────────────────────────────────
+
+/// Drains a legacy instance-storage `TokenAllowlist` vector into the
+/// per-address membership keys and paged enumeration, then removes the legacy
+/// key. Idempotent and also invoked lazily by every allowlist read/write, so
+/// contracts that never run `migrate` still observe consistent state.
+fn migrate_legacy_token_allowlist(env: &Env) {
+    let legacy_key = DataKey::TokenAllowlist;
+    if !env.storage().instance().has(&legacy_key) {
+        return;
+    }
+    let legacy: Vec<Address> = env
+        .storage()
+        .instance()
+        .get(&legacy_key)
+        .unwrap_or(Vec::new(env));
+    for token in legacy.iter() {
+        let key = DataKey::AllowedToken(token.clone());
+        if !env.storage().persistent().has(&key) {
+            env.storage().persistent().set(&key, &true);
+            extend_ttl_for_key(env, &key);
+            append_address_page(
+                env,
+                &DataKey::AllowedTokenCount,
+                |p| DataKey::AllowedTokenPage(p),
+                &token,
+            );
+        }
+    }
+    env.storage().instance().remove(&legacy_key);
+}
+
+/// O(1) allowlist membership check. Migrates any legacy vector first, so the
+/// answer is always consistent with the paged enumeration.
+pub fn is_token_allowlisted(env: &Env, token: &Address) -> bool {
+    migrate_legacy_token_allowlist(env);
+    let key = DataKey::AllowedToken(token.clone());
+    let member = env
+        .storage()
+        .persistent()
+        .get::<DataKey, bool>(&key)
+        .unwrap_or(false);
+    if member {
+        extend_ttl_for_key(env, &key);
+    }
+    member
+}
+
+/// Sets or clears `token`'s allowlist membership, maintaining the paged
+/// enumeration. No-op when the state is already as requested.
+pub fn set_token_allowlisted(env: &Env, token: &Address, allowed: bool) {
+    migrate_legacy_token_allowlist(env);
+    let key = DataKey::AllowedToken(token.clone());
+    if allowed {
+        if env
+            .storage()
+            .persistent()
+            .get::<DataKey, bool>(&key)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        env.storage().persistent().set(&key, &true);
+        extend_ttl_for_key(env, &key);
+        append_address_page(
+            env,
+            &DataKey::AllowedTokenCount,
+            |p| DataKey::AllowedTokenPage(p),
+            token,
+        );
+    } else {
+        if !env.storage().persistent().has(&key) {
+            return;
+        }
+        env.storage().persistent().remove(&key);
+        remove_address_page(
+            env,
+            &DataKey::AllowedTokenCount,
+            |p| DataKey::AllowedTokenPage(p),
+            token,
+        );
+    }
+}
+
+/// Returns every allowlisted token in insertion order.
+pub fn read_allowed_tokens(env: &Env) -> Vec<Address> {
+    migrate_legacy_token_allowlist(env);
+    read_address_registry(env, &DataKey::AllowedTokenCount, |p| {
+        DataKey::AllowedTokenPage(p)
+    })
+}
+
+// ── Approved-resolver registry ──────────────────────────────────────────────
+
+/// Drains a legacy instance-storage `ApprovedResolvers` vector into the
+/// per-address membership keys and paged enumeration. Idempotent; also run
+/// lazily by every registry read/write.
+fn migrate_legacy_resolver_registry(env: &Env) {
+    let legacy_key = DataKey::ApprovedResolvers;
+    if !env.storage().instance().has(&legacy_key) {
+        return;
+    }
+    let legacy: Vec<Address> = env
+        .storage()
+        .instance()
+        .get(&legacy_key)
+        .unwrap_or(Vec::new(env));
+    for resolver in legacy.iter() {
+        let key = DataKey::ApprovedResolver(resolver.clone());
+        if !env.storage().persistent().has(&key) {
+            env.storage().persistent().set(&key, &true);
+            extend_ttl_for_key(env, &key);
+            append_address_page(
+                env,
+                &DataKey::ApprovedResolverCount,
+                |p| DataKey::ApprovedResolverPage(p),
+                &resolver,
+            );
+        }
+    }
+    env.storage().instance().remove(&legacy_key);
+}
+
+/// O(1) approved-resolver membership check (strict resolver mode).
+pub fn is_resolver_approved(env: &Env, resolver: &Address) -> bool {
+    migrate_legacy_resolver_registry(env);
+    let key = DataKey::ApprovedResolver(resolver.clone());
+    let member = env
+        .storage()
+        .persistent()
+        .get::<DataKey, bool>(&key)
+        .unwrap_or(false);
+    if member {
+        extend_ttl_for_key(env, &key);
+    }
+    member
+}
+
+/// Sets or clears `resolver`'s approved-registry membership, maintaining the
+/// paged enumeration. No-op when the state is already as requested.
+pub fn set_resolver_approved(env: &Env, resolver: &Address, approved: bool) {
+    migrate_legacy_resolver_registry(env);
+    let key = DataKey::ApprovedResolver(resolver.clone());
+    if approved {
+        if env
+            .storage()
+            .persistent()
+            .get::<DataKey, bool>(&key)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        env.storage().persistent().set(&key, &true);
+        extend_ttl_for_key(env, &key);
+        append_address_page(
+            env,
+            &DataKey::ApprovedResolverCount,
+            |p| DataKey::ApprovedResolverPage(p),
+            resolver,
+        );
+    } else {
+        if !env.storage().persistent().has(&key) {
+            return;
+        }
+        env.storage().persistent().remove(&key);
+        remove_address_page(
+            env,
+            &DataKey::ApprovedResolverCount,
+            |p| DataKey::ApprovedResolverPage(p),
+            resolver,
+        );
+    }
+}
+
+/// Returns every approved resolver in insertion order.
+pub fn read_approved_resolvers(env: &Env) -> Vec<Address> {
+    migrate_legacy_resolver_registry(env);
+    read_address_registry(env, &DataKey::ApprovedResolverCount, |p| {
+        DataKey::ApprovedResolverPage(p)
+    })
+}
+
+/// v2 -> v3 migration step (issue #1463): drains the legacy instance-storage
+/// `TokenAllowlist` / `ApprovedResolvers` vectors into the per-address
+/// membership keys and paged enumeration, and trims `UpgradeHistory` to the
+/// ring-buffer bound (issue #1458). Idempotent; the individual registry
+/// migrations also run lazily on first registry access.
+pub fn migrate_legacy_registries(env: &Env) {
+    migrate_legacy_token_allowlist(env);
+    migrate_legacy_resolver_registry(env);
+    trim_upgrade_history(env);
+    // Issue #1457: deployments already at v2 may still carry the obsolete
+    // `DataKey::FeeCollector` instance key written by the old
+    // `accept_fee_collector`; `GlobalConfig.fee_collector` is authoritative.
+    env.storage().instance().remove(&DataKey::FeeCollector);
+}
+
+// ── Bounded upgrade history ring buffer (issue #1458) ───────────────────────
+
+/// Reads the retained upgrade records (the most recent
+/// `MAX_UPGRADE_HISTORY_RECORDS`), extending the entry's TTL so the audit
+/// log does not silently expire between upgrades.
+pub fn read_upgrade_history(env: &Env) -> Vec<UpgradeRecord> {
+    let key = DataKey::UpgradeHistory;
+    match env
+        .storage()
+        .persistent()
+        .get::<DataKey, Vec<UpgradeRecord>>(&key)
+    {
+        Some(history) => {
+            extend_ttl_for_key(env, &key);
+            history
+        }
+        None => Vec::new(env),
+    }
+}
+
+/// Trims `UpgradeHistory` to `MAX_UPGRADE_HISTORY_RECORDS`, evicting the
+/// oldest records, and seeds `UpgradeCount` from the pre-trim length when the
+/// counter does not exist yet — legacy deployments derived `version` from the
+/// vector length, so the first post-upgrade append must continue that
+/// sequence. Idempotent; called by `migrate` and by every append.
+pub fn trim_upgrade_history(env: &Env) {
+    let key = DataKey::UpgradeHistory;
+    let history: Vec<UpgradeRecord> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or(Vec::new(env));
+    let count_key = DataKey::UpgradeCount;
+    let stored: Option<u32> = env.storage().persistent().get(&count_key);
+    let total = stored.unwrap_or_else(|| history.len());
+
+    if history.len() > crate::MAX_UPGRADE_HISTORY_RECORDS {
+        let drop = history.len() - crate::MAX_UPGRADE_HISTORY_RECORDS;
+        let mut kept = Vec::new(env);
+        for i in drop..history.len() {
+            if let Some(record) = history.get(i) {
+                kept.push_back(record);
+            }
+        }
+        env.storage().persistent().set(&key, &kept);
+    }
+    if stored.is_none() && total > 0 {
+        env.storage().persistent().set(&count_key, &total);
+        extend_ttl_for_key(env, &count_key);
+    }
+    if env.storage().persistent().has(&key) {
+        extend_ttl_for_key(env, &key);
+    }
+}
+
+/// Appends a new [`UpgradeRecord`] to the bounded `UpgradeHistory` ring
+/// buffer and returns its monotonic `version`. Once
+/// `MAX_UPGRADE_HISTORY_RECORDS` is exceeded the oldest record is evicted, so
+/// each call touches a bounded entry no matter how many upgrades the contract
+/// has seen (issue #1458).
+pub fn append_upgrade_record(env: &Env, wasm_hash: &BytesN<32>, upgraded_by: &Address) -> u32 {
+    trim_upgrade_history(env);
+    let mut history = read_upgrade_history(env);
+    let count_key = DataKey::UpgradeCount;
+    let total: u32 = env
+        .storage()
+        .persistent()
+        .get(&count_key)
+        .unwrap_or_else(|| history.len());
+    let version = total.saturating_add(1);
+
+    history.push_back(UpgradeRecord {
+        wasm_hash: wasm_hash.clone(),
+        upgraded_at: env.ledger().timestamp(),
+        upgraded_by: upgraded_by.clone(),
+        version,
+    });
+    if history.len() > crate::MAX_UPGRADE_HISTORY_RECORDS {
+        history.pop_front();
+    }
+
+    let key = DataKey::UpgradeHistory;
+    env.storage().persistent().set(&key, &history);
+    extend_ttl_for_key(env, &key);
+    env.storage().persistent().set(&count_key, &version);
+    extend_ttl_for_key(env, &count_key);
+    version
 }
 
 #[cfg(test)]
