@@ -16,6 +16,21 @@ ignore = [
   # deployed wasm contract, which handles no secret integers. Remove this
   # entry once soroban-env-host moves to elliptic-curve 0.14 (crypto-bigint 0.7).
   { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.7.6 blocked by soroban-env-host's elliptic-curve 0.13 pin; host-side testutils only, not in wasm" },
+  # RUSTSEC-2026-0620 (curve25519-dalek 4.1.3, AVX-512 backend scalar-mul bug).
+  # The fix (>=5.1.0) is adopted where possible (soroban-env-host now uses 5.1.0),
+  # but ed25519-dalek 2.x (via soroban-sdk) pins curve25519-dalek ^4. Only the
+  # nightly-only AVX-512 backend is affected; we build on stable, so it is not
+  # reachable. Remove once soroban-sdk moves to ed25519-dalek 3.
+  { id = "RUSTSEC-2026-0620", reason = "ed25519-dalek 2.x via soroban-sdk pins curve25519-dalek ^4; only affects nightly AVX-512 backend, not used on stable" },
+  # RUSTSEC-2026-0543 (chrono 0.4.44, unmaintained). chrono is not a direct
+  # dependency and no workspace code uses it: it is only reached through
+  # soroban-sdk 30.1.0 -> stellar-xdr 30.0.0 -> serde_with (chrono feature),
+  # and even the latest soroban-sdk still pulls it in that way, so there is
+  # no version we can move to that drops it. The advisory is unmaintained
+  # status, not a known vulnerability. Remove this entry once stellar-xdr /
+  # serde_with stop enabling chrono, or soroban-sdk moves to a stellar-xdr
+  # that does.
+  { id = "RUSTSEC-2026-0543", reason = "chrono only transitive via soroban-sdk -> stellar-xdr -> serde_with, no direct use, unmaintained not vulnerable; remove when upstream drops it" },
 ]
 yanked = "deny"
 # Only fail on unmaintained crates we actually own (workspace deps). Deep,

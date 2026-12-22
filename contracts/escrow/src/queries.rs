@@ -58,24 +58,36 @@ impl Escrow {
     /// Returns the full list of tokens and amounts for a basket escrow.
     /// Returns `None` if the escrow does not exist. Returns `Some(empty Vec)`
     /// for single-token escrows (created via `create_escrow`). Returns
-    /// `Some(Vec<TokenEntry>)` for basket escrows with additional tokens.
-    pub fn get_basket_tokens(env: Env, escrow_id: u64) -> Option<Vec<TokenEntry>> {
+    /// `Some(Vec<TokenEntry>)` for basket escrows. Returns
+    /// `BasketIndexOutOfBounds` if stored basket data exceeds the physical cap.
+    pub fn get_basket_tokens(
+        env: Env,
+        escrow_id: u64,
+    ) -> Result<Option<Vec<TokenEntry>>, ContractError> {
         // Check if escrow exists first
         if load_escrow(&env, escrow_id).is_err() {
-            return None;
+            return Ok(None);
         }
         // Return Some(Vec) - empty for single-token, populated for basket.
         // The query ABI stays `Vec<TokenEntry>`; the bounded wrapper is an
         // internal storage representation only.
-        Some(load_basket_tokens(&env, escrow_id).into_inner())
+        Ok(Some(load_basket_tokens(&env, escrow_id)?.into_inner()))
     }
 
     /// Returns pledged versus custodied balances for every token in a basket
     /// escrow.
     ///
-    /// Each entry pairs the amount recorded at creation with the contract's
-    /// current SEP-41 balance for that token, so integrators can tell whether
-    /// the basket has been funded, partially paid out, or already drained.
+    /// `pledged_amount` is the amount still locked for the escrow's lifetime:
+    /// the recorded entry amount while the escrow holds buyer funds
+    /// (`Funded`, `Shipped`, `Disputed`, `RefundRequested`,
+    /// `PendingFinalization`), and `0` before funding (`Pending`) and after
+    /// every terminal transition (`Completed`, `Refunded`, `Canceled`,
+    /// `Expired`) — the stored basket definition itself is immutable, so the
+    /// state decides whether those tokens are still escrowed. `contract_balance`
+    /// is always the contract's live SEP-41 balance for the token, so
+    /// integrators can tell whether the basket has been funded, partially
+    /// paid out, or already drained.
+    ///
     /// Reverts with [`ContractError::EscrowNotFound`] if `escrow_id` does not
     /// exist. Single-token escrows have no stored basket and return an empty
     /// vector. Read-only: the only state touched is the TTL extension of the
@@ -84,9 +96,21 @@ impl Escrow {
         env: Env,
         escrow_id: u64,
     ) -> Result<Vec<TokenBalanceInfo>, ContractError> {
-        load_escrow(&env, escrow_id)?;
+        let escrow = load_escrow(&env, escrow_id)?;
 
-        let basket_tokens = load_basket_tokens(&env, escrow_id);
+        // Funds are only escrowed while the escrow is live: `Pending` has not
+        // been funded yet and every terminal state has already paid out (or
+        // returned) them, so the locked amount is zero in both cases.
+        let funds_locked = matches!(
+            escrow.state,
+            EscrowState::Funded
+                | EscrowState::Shipped
+                | EscrowState::Disputed
+                | EscrowState::RefundRequested
+                | EscrowState::PendingFinalization
+        );
+
+        let basket_tokens = load_basket_tokens(&env, escrow_id)?;
         let contract = env.current_contract_address();
         let mut balances = Vec::new(&env);
         for i in 0..basket_tokens.len() {
@@ -96,17 +120,74 @@ impl Escrow {
             let contract_balance = token::Client::new(&env, &entry.token).balance(&contract);
             balances.push_back(TokenBalanceInfo {
                 token: entry.token,
-                pledged_amount: entry.amount,
+                pledged_amount: if funds_locked { entry.amount } else { 0 },
                 contract_balance,
             });
         }
         Ok(balances)
     }
 
+    /// Returns the appeal fee, in token units, that the *next*
+    /// `appeal_dispute` call on `escrow_id` would charge the appellant.
+    ///
+    /// Read-only preview for wallets and resolver portals: the fee escalates
+    /// with the appeal round (`round = appeal_count + 1` charges
+    /// `round * appeal_fee_bps`, capped at `BASIS_POINTS`) and is computed on
+    /// the reconstructed funded principal, exactly as `appeal_dispute` will
+    /// charge it — both paths share `compute_appeal_fee`, so the preview can
+    /// never diverge from the enforced amount. The base rate is also
+    /// queryable via `get_appeal_fee`.
+    ///
+    /// Reverts with `EscrowNotFound` / `DisputeNotFound` for unknown ids,
+    /// `MaxAppealsReached` when no appeals remain, or the same arithmetic
+    /// errors `appeal_dispute` can hit. Callable by anyone; mutates nothing.
+    pub fn calculate_appeal_fee(env: Env, escrow_id: u64) -> Result<i128, ContractError> {
+        let escrow = load_escrow(&env, escrow_id)?;
+        let dispute = load_dispute(&env, escrow_id)?;
+        if dispute.appeal_count >= crate::read_max_appeals(&env) {
+            return Err(ContractError::MaxAppealsReached);
+        }
+        let (fee, _, _) = compute_appeal_fee(
+            &env,
+            escrow.amount,
+            dispute.arbitration_fee,
+            dispute.resolver_fee,
+            dispute.appeal_count,
+        )?;
+        Ok(fee)
+    }
+
     /// Returns the full escrow record for `escrow_id`. Reverts with
     /// `EscrowNotFound` if it does not exist.
     pub fn get_escrow(env: Env, escrow_id: u64) -> Result<EscrowData, ContractError> {
         load_escrow(&env, escrow_id)
+    }
+
+    /// Returns an escrow record after authenticating `caller`. Buyers,
+    /// payees, resolvers, and the contract admin receive the original notes;
+    /// other authenticated callers receive the same record with notes masked.
+    pub fn get_escrow_private(
+        env: Env,
+        caller: Address,
+        escrow_id: u64,
+    ) -> Result<EscrowData, ContractError> {
+        caller.require_auth();
+
+        let mut escrow = load_escrow(&env, escrow_id)?;
+        let is_buyer = escrow.buyer.as_ref() == Some(&caller);
+        let is_payee = escrow
+            .payees
+            .inner
+            .iter()
+            .any(|payee| payee.address == caller);
+        let is_resolver = escrow.resolvers.contains(&caller);
+        let is_admin = require_admin(&env).is_ok_and(|admin| admin == caller);
+
+        if !(is_buyer || is_payee || is_resolver || is_admin) {
+            escrow.notes = soroban_sdk::String::from_str(&env, "");
+        }
+
+        Ok(escrow)
     }
 
     /// Returns the full state transition history for an escrow as
@@ -355,15 +436,16 @@ impl Escrow {
         })
     }
 
-    /// Returns the complete chronological list of on-chain upgrade records.
+    /// Returns the retained on-chain upgrade records, oldest first.
     ///
     /// Each entry is an [`UpgradeRecord`] appended by `execute_upgrade` and
-    /// is immutable after insertion — the list forms a tamper-evident audit
-    /// ledger. Returns an empty `Vec` if the contract has never been upgraded.
+    /// is immutable after insertion. The history is a bounded ring buffer of
+    /// `MAX_UPGRADE_HISTORY_RECORDS` entries (issue #1458): once full, the
+    /// oldest record is evicted on each upgrade, so this view returns the most
+    /// recent upgrades rather than the complete history. Returns an empty
+    /// `Vec` if the contract has never been upgraded. Reading extends the
+    /// entry's TTL so the audit log does not silently expire.
     pub fn get_upgrade_history(env: Env) -> soroban_sdk::Vec<crate::types::UpgradeRecord> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::UpgradeHistory)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env))
+        storage::read_upgrade_history(&env)
     }
 }

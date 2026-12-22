@@ -31,11 +31,11 @@ struct Setup {
 
 /// Creates and funds a single-resolver escrow, ready for `raise_dispute`.
 fn setup_funded_escrow() -> Setup {
-    setup_funded_escrow_with_resolver_fee(0)
+    setup_funded_escrow_with_fees(50, 0)
 }
 
-/// Same as [`setup_funded_escrow`], with a per-escrow resolver fee.
-fn setup_funded_escrow_with_resolver_fee(resolver_fee_bps: u32) -> Setup {
+/// Sets the arbitration fee before funding snapshots it, and sets the resolver fee at creation.
+fn setup_funded_escrow_with_fees(arbitration_fee_bps: u32, resolver_fee_bps: u32) -> Setup {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -51,7 +51,7 @@ fn setup_funded_escrow_with_resolver_fee(resolver_fee_bps: u32) -> Setup {
 
     let contract_id = env.register(Escrow, ());
     let client = EscrowClient::new(&env, &contract_id);
-    client.initialize(&admin, &fee_collector, &50_u32);
+    client.initialize(&admin, &fee_collector, &arbitration_fee_bps);
 
     let mut payees = Vec::new(&env);
     payees.push_back(Payee {
@@ -203,7 +203,7 @@ fn appeal_fails_after_finalization_completed() {
 
     // Appeal is no longer possible once finalization has completed.
     let res = client.try_appeal_dispute(&setup.buyer, &setup.escrow_id);
-    assert_eq!(res, Err(Ok(ContractError::NotPendingFinalization)));
+    assert_eq!(res, Err(Ok(ContractError::EscrowAlreadyCompleted)));
     assert_eq!(
         client.get_dispute(&setup.escrow_id).unwrap().status,
         DisputeStatus::Resolved,
@@ -240,11 +240,21 @@ fn appeal_fails_after_appeal_window_expires() {
 
     // Exactly at the deadline the appeal window is considered closed
     // (`now >= appeal_deadline`), mirroring `finalize_dispute`'s
-    // complementary `now < appeal_deadline` boundary.
+    // complementary `now < appeal_deadline` boundary. Issue #1415: the error
+    // is `AppealWindowClosed` (84), not `DisputeWindowStillOpen` (24).
     setup.env.ledger().set_timestamp(appeal_deadline);
 
     let res = client.try_appeal_dispute(&setup.buyer, &setup.escrow_id);
-    assert_eq!(res, Err(Ok(ContractError::DisputeWindowStillOpen)));
+    assert_eq!(res, Err(Ok(ContractError::AppealWindowClosed)));
+    assert_eq!(
+        client.get_escrow(&setup.escrow_id).state,
+        EscrowState::PendingFinalization,
+    );
+
+    // One second past the deadline the same dedicated error is returned.
+    setup.env.ledger().set_timestamp(appeal_deadline + 1);
+    let res = client.try_appeal_dispute(&setup.buyer, &setup.escrow_id);
+    assert_eq!(res, Err(Ok(ContractError::AppealWindowClosed)));
     assert_eq!(
         client.get_escrow(&setup.escrow_id).state,
         EscrowState::PendingFinalization,
@@ -412,12 +422,11 @@ fn appealed_event_fee_basis(setup: &Setup) -> Option<i128> {
 /// charged on the initial principal.
 #[test]
 fn appeal_fee_is_charged_on_reconstructed_principal() {
-    let setup = setup_funded_escrow_with_resolver_fee(200); // 2% resolver fee
+    let setup = setup_funded_escrow_with_fees(500, 200); // 5% arbitration, 2% resolver
     let client = EscrowClient::new(&setup.env, &setup.contract_id);
     let token_client = token::Client::new(&setup.env, &setup.token);
     token::StellarAssetClient::new(&setup.env, &setup.token).mint(&setup.buyer, &1_000);
 
-    client.set_arbitration_fee(&setup.admin, &500_u32); // 5% => 50
     client.set_appeal_fee(&setup.admin, &500_u32); // 5%
     raise_and_resolve(&setup);
 
@@ -445,7 +454,7 @@ fn appeal_fee_is_charged_on_reconstructed_principal() {
 /// A disabled appeal fee (`appeal_fee_bps == 0`) skips the transfer.
 #[test]
 fn appeal_fee_disabled_skips_fee_transfer() {
-    let setup = setup_funded_escrow_with_resolver_fee(200);
+    let setup = setup_funded_escrow_with_fees(50, 200);
     let client = EscrowClient::new(&setup.env, &setup.contract_id);
     let token_client = token::Client::new(&setup.env, &setup.token);
 
@@ -468,11 +477,10 @@ fn appeal_fee_disabled_skips_fee_transfer() {
 /// the resolver fee goes to the resolver of the final round.
 #[test]
 fn resolve_appeal_reresolve_with_new_resolver_defers_and_pays_final_resolver() {
-    let setup = setup_funded_escrow_with_resolver_fee(200);
+    let setup = setup_funded_escrow_with_fees(500, 200);
     let client = EscrowClient::new(&setup.env, &setup.contract_id);
     let token_client = token::Client::new(&setup.env, &setup.token);
 
-    client.set_arbitration_fee(&setup.admin, &500_u32); // 5% => 50
     client.set_appeal_fee(&setup.admin, &0_u32);
     assert_eq!(token_client.balance(&setup.contract_id), AMOUNT);
 
@@ -495,9 +503,12 @@ fn resolve_appeal_reresolve_with_new_resolver_defers_and_pays_final_resolver() {
     assert_eq!(dispute.compensated_resolvers.len(), 0);
     assert_eq!(client.get_escrow(&setup.escrow_id).amount, AMOUNT);
 
-    // Re-resolve with a different resolver.
+    // Re-resolve with a different resolver. Mid-dispute `rotate_resolver` is
+    // forbidden (issue #1411), so the admin uses `sanction_resolver` — the
+    // dedicated emergency replacement path.
     let new_resolver = Address::generate(&setup.env);
-    client.rotate_resolver(&setup.admin, &setup.escrow_id, &new_resolver);
+    client.add_approved_resolver(&setup.admin, &new_resolver);
+    client.sanction_resolver(&setup.admin, &setup.escrow_id, &new_resolver);
     client.resolve_dispute(&new_resolver, &setup.escrow_id, &ResolutionType::Release);
     assert_eq!(token_client.balance(&setup.contract_id), AMOUNT);
     let dispute = client.get_dispute(&setup.escrow_id).unwrap();
@@ -585,4 +596,100 @@ fn stats_rejected_appeal_does_not_increment_total_appeals() {
     let stats = client.get_stats();
     assert_eq!(stats.total_disputed, 1);
     assert_eq!(stats.total_appeals, 0);
+}
+
+// ── Issue #1420: appeal fee basis consistency + preview query ────────────────
+
+/// Multi-round appeal: the escrowed principal is never touched by appeal fees
+/// (they are pulled from the appellant's own balance to the fee collector),
+/// `escrow.amount` is restored to the exact funded amount each round, and the
+/// read-only `calculate_appeal_fee` preview matches what is actually charged.
+#[test]
+fn multi_round_appeals_charge_caller_only_and_preview_matches() {
+    let setup = setup_funded_escrow_with_fees(500, 200); // 5% arbitration, 2% resolver
+    let client = EscrowClient::new(&setup.env, &setup.contract_id);
+    let token_client = token::Client::new(&setup.env, &setup.token);
+    token::StellarAssetClient::new(&setup.env, &setup.token).mint(&setup.buyer, &100_000);
+
+    const BASE_BPS: u32 = 100; // 1%
+    client.set_appeal_fee(&setup.admin, &BASE_BPS);
+    raise_and_resolve(&setup);
+
+    // Funded principal is 1_000; escrow.amount is provisionally reduced to 930.
+    assert_eq!(client.get_escrow(&setup.escrow_id).amount, 930);
+
+    let mut buyer_fees_paid = 0_i128;
+    let mut collector_fees = 0_i128;
+    for round in 1..=2_u32 {
+        // Preview before signing must equal the enforced charge.
+        let preview = client.calculate_appeal_fee(&setup.escrow_id);
+        let expected_bps = (BASE_BPS * round).min(crate::BASIS_POINTS);
+        let expected = crate::helpers::payout::calculate_fee(1_000, expected_bps).unwrap();
+        assert_eq!(preview, expected, "round {round} preview");
+
+        let collector_before = token_client.balance(&setup.fee_collector);
+        let buyer_before = token_client.balance(&setup.buyer);
+        let contract_before = token_client.balance(&setup.contract_id);
+
+        client.appeal_dispute(&setup.buyer, &setup.escrow_id);
+
+        let charged = token_client.balance(&setup.fee_collector) - collector_before;
+        assert_eq!(charged, expected, "round {round} charged fee");
+        assert_eq!(buyer_before - token_client.balance(&setup.buyer), charged);
+        // The contract's custodied balance is unchanged by the appeal: the
+        // fee comes out of the appellant's pocket, never the escrow.
+        assert_eq!(token_client.balance(&setup.contract_id), contract_before);
+        // escrow.amount is restored to the exact funded principal each round.
+        assert_eq!(client.get_escrow(&setup.escrow_id).amount, 1_000);
+
+        buyer_fees_paid += charged;
+        collector_fees += charged;
+
+        client.resolve_dispute(&setup.resolver, &setup.escrow_id, &ResolutionType::Release);
+        // After re-resolution the provisional fees reduce escrow.amount again.
+        assert_eq!(client.get_escrow(&setup.escrow_id).amount, 930);
+    }
+
+    assert_eq!(collector_fees, buyer_fees_paid);
+    // Round fees escalate: round 2 charged exactly double round 1.
+    let round1 = crate::helpers::payout::calculate_fee(1_000, BASE_BPS).unwrap();
+    let round2 = crate::helpers::payout::calculate_fee(1_000, BASE_BPS * 2).unwrap();
+    assert_eq!(buyer_fees_paid, round1 + round2);
+}
+
+/// `calculate_appeal_fee` is a pure preview: it works for anyone, returns 0
+/// when the fee is disabled, and errors once appeals are exhausted.
+#[test]
+fn calculate_appeal_fee_preview_edges() {
+    let setup = setup_funded_escrow();
+    let client = EscrowClient::new(&setup.env, &setup.contract_id);
+
+    // No dispute yet -> DisputeNotFound.
+    assert_eq!(
+        client.try_calculate_appeal_fee(&setup.escrow_id),
+        Err(Ok(ContractError::DisputeNotFound))
+    );
+
+    client.set_appeal_fee(&setup.admin, &200_u32);
+    raise_and_resolve(&setup);
+
+    // Fee disabled path is covered by setup_funded_escrow default (0 bps);
+    // with 200 bps on a 1_000 principal the round-1 fee is 20.
+    assert_eq!(client.calculate_appeal_fee(&setup.escrow_id), 20);
+
+    // Unknown escrow -> EscrowNotFound.
+    assert_eq!(
+        client.try_calculate_appeal_fee(&999_999),
+        Err(Ok(ContractError::EscrowNotFound))
+    );
+}
+
+/// With the appeal fee disabled the preview returns 0.
+#[test]
+fn calculate_appeal_fee_returns_zero_when_disabled() {
+    let setup = setup_funded_escrow();
+    let client = EscrowClient::new(&setup.env, &setup.contract_id);
+
+    raise_and_resolve(&setup);
+    assert_eq!(client.calculate_appeal_fee(&setup.escrow_id), 0);
 }

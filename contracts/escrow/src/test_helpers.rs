@@ -16,6 +16,24 @@ pub fn setup_contract(env: &Env) -> (Address, EscrowClient<'_>, Address, Address
     (contract_id, client, admin, fee_collector)
 }
 
+/// SDK test asset with minting, balances, and account transfer authorization.
+pub struct MockToken {
+    pub address: Address,
+    pub admin: token::StellarAssetClient<'static>,
+    pub token: token::TokenClient<'static>,
+}
+
+pub fn create_mock_token(env: &Env, admin: &Address) -> MockToken {
+    let address = env
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    MockToken {
+        admin: token::StellarAssetClient::new(env, &address),
+        token: token::TokenClient::new(env, &address),
+        address,
+    }
+}
+
 pub fn mint_token(env: &Env, token: &Address, to: &Address, amount: i128) {
     token::StellarAssetClient::new(env, token).mint(to, &amount);
 }
@@ -23,6 +41,16 @@ pub fn mint_token(env: &Env, token: &Address, to: &Address, amount: i128) {
 pub fn advance_time(env: &Env, seconds: u64) {
     env.ledger()
         .set_timestamp(env.ledger().timestamp() + seconds);
+}
+
+/// Issue #1460: activates recovery mode through the timelocked
+/// `queue_enable_recovery_mode` → `execute_enable_recovery_mode` path and then
+/// pauses the contract, both of which `recovery_withdraw` now requires.
+pub fn enable_recovery_mode_and_pause(env: &Env, client: &EscrowClient, admin: &Address) {
+    client.queue_enable_recovery_mode(admin);
+    advance_time(env, crate::admin::ADMIN_TIMELOCK_DELAY_SECONDS);
+    client.execute_enable_recovery_mode(admin);
+    client.pause_contract(admin);
 }
 
 pub fn create_funded_escrow(
