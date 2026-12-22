@@ -62,7 +62,7 @@ function event(topics: string[], payload: Record<string, unknown>): RawEvent {
     event_index: 0,
     contract_id: "CTRUSTLINK",
     topics,
-    payload: { schema_version: 1, ...payload },
+    payload: { schema_version: 4, ...payload },
   };
 }
 
@@ -330,6 +330,27 @@ for (const testCase of CASES) {
   });
 }
 
+test("v7 auto-release materializes the canonical completion once", async () => {
+  const { client, queries } = fakeClient();
+  const payload = { escrow_id: 1, schema_version: 7, timestamp: 100, new_state: "Completed" };
+  await processEvent(client, event(["Escrow", "Released"], payload));
+  assert.equal(queries.length, 0);
+  await processEvent(client, event(["Escrow", "Completed"], { ...payload, release_type: "Auto" }));
+  assert.equal(queries.length, 1);
+  assert.ok(queries[0]!.sql.includes("completed_at"));
+});
+
+test("v7 basket settlement is retained as a raw event without changing escrow state", async () => {
+  const { client, queries } = fakeClient();
+  const warnings = await captureWarnings(async () => {
+    await processEvent(client, event(["Basket", "Settled"], {
+      schema_version: 7, escrow_id: 1, token: ADDR_A, recipient: ADDR_B, amount: "10", timestamp: 100,
+    }));
+  });
+  assert.deepEqual(warnings, []);
+  assert.equal(queries.length, 0);
+});
+
 test("unknown topics warn instead of being silently dropped", async () => {
   const { client, queries } = fakeClient();
   const warnings = await captureWarnings(async () => {
@@ -340,6 +361,15 @@ test("unknown topics warn instead of being silently dropped", async () => {
   assert.equal(warnings.length, 1);
   assert.match(warnings[0]!, /unhandled event topic "Totally:Unknown"/);
   assert.match(warnings[0]!, /unknown topic/);
+});
+
+test("schema_version 4 from the contract is accepted without a warning", async () => {
+  const { client } = fakeClient();
+  const current = event(["Escrow", "Delivered"], { escrow_id: 1, delivered_at: 1 });
+  const warnings = await captureWarnings(async () => processEvent(client, current));
+
+  assert.equal(current.payload["schema_version"], 4);
+  assert.deepEqual(warnings, []);
 });
 
 test("schema_version newer than the indexer is rejected", async () => {

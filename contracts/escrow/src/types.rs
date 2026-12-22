@@ -45,7 +45,8 @@ use soroban_sdk::{contracttype, Address, Bytes, BytesN, String, Symbol, Vec};
 /// | 39–42 | Instance | Pending Admin | Staged fee collector / treasury |
 /// | 43–47 | Instance | Admin Toggles | MaxAppeals, MaxBasketSize, appeal/recovery flags |
 /// | 48–51 | Instance | Packing & Config | GlobalConfig, timelock, upgrade log |
-/// | 52– | (future) | (reserve) | Append new keys here with documentation |
+/// | 52–54 | Instance/Persistent | Admin & Evidence | InvalidatedTimelockOp, MerchantFeeTier, EvidenceLogRound |
+/// | 55– | (future) | (reserve) | Append new keys here with documentation |
 ///
 /// **Example of upgrade BREAKING discriminants:**
 /// ```text
@@ -159,6 +160,11 @@ pub enum DataKey {
     /// Serialization: i128 (~16 bytes XDR)
     /// TTL: Extended when fees are accrued or withdrawn
     AccumulatedFees(Address),
+
+    /// Claimable fees attributed to one fee collector and token.
+    /// Discriminant: 52
+    /// Serialization: i128 (~16 bytes XDR)
+    CollectorFees(Address, Address),
 
     /// Schema version of the data currently in storage. Absent on contracts
     /// deployed before migrations existed, which is read as version 0.
@@ -305,6 +311,12 @@ pub enum DataKey {
     /// Serialization: u64 (~8 bytes XDR per shard)
     /// TTL: Extended on escrow state transitions
     ShardedCounter(u32, u32),
+
+    /// Per-token sharded arbitration fee telemetry. Keyed by `(token, bucket)`.
+    /// Persistent storage replaces the legacy instance `TotalArbitrationFees` key.
+    /// Discriminant: 51
+    /// Serialization: i128 (~16 bytes XDR per shard)
+    ArbitrationFeeShard(Address, u32),
 
     // ═══════════════════════════════════════════════════════════════════════════
     // PAGED STORAGE — Sharded Collections (Discriminants 36–50)
@@ -472,6 +484,86 @@ pub enum DataKey {
     /// `set_pending_admin`, which leaves `DataKey::Admin` unchanged until the
     /// proposed address proves key ownership by accepting.
     PendingAdmin,
+
+    /// Evidence log for a single dispute appeal round:
+    /// `EvidenceLogRound(escrow_id, round)` stores the `Vec<EvidenceEntry>`
+    /// submitted while `DisputeData::appeal_count == round`. Round 0 keeps
+    /// using the legacy `EvidenceLog(u64)` key so pre-upgrade entries remain
+    /// readable; rounds `>= 1` are namespaced here so each appeal round gets
+    /// its own `MAX_EVIDENCE_ENTRIES` budget (issue #1417). `get_dispute_evidence`
+    /// concatenates rounds `0..=appeal_count` in order.
+    /// Persistent storage per escrow per round. Bounded by
+    /// `(MAX_MAX_APPEALS + 1) * MAX_EVIDENCE_ENTRIES` entries total.
+    /// Discriminant: 54
+    /// Serialization: Vec<EvidenceEntry> (bounded, <= MAX_EVIDENCE_ENTRIES per round)
+    /// TTL: Extended when evidence is added, reviewed, or `extend_escrow_ttl` runs
+    EvidenceLogRound(u64, u32),
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // ADMIN REGISTRY MEMBERSHIP & UPGRADE HISTORY BOUNDS (Discriminants 55–61)
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Per-address membership flags plus paged enumeration for the token
+    // allowlist and the approved-resolver registry, and a monotonic counter
+    // backing the bounded `UpgradeHistory` ring buffer. Append only.
+    // ═══════════════════════════════════════════════════════════════════════════
+    /// O(1) membership flag for an allowlisted token: `AllowedToken(token)` →
+    /// `bool`. Replaces linear scans of the legacy instance-storage
+    /// `TokenAllowlist` vector on every escrow-creation path (issue #1463).
+    /// Persistent storage with per-entry TTL extended on writes and hits.
+    /// Discriminant: 55
+    /// Serialization: bool (~1 byte XDR value + ~32 byte key)
+    /// TTL: Extended on add/remove and on membership reads
+    AllowedToken(Address),
+
+    /// O(1) membership flag for an approved resolver:
+    /// `ApprovedResolver(resolver)` → `bool`. Same rationale as
+    /// [`DataKey::AllowedToken`] for the resolver registry (issue #1463).
+    /// Persistent storage with per-entry TTL.
+    /// Discriminant: 56
+    /// Serialization: bool (~1 byte XDR value + ~32 byte key)
+    /// TTL: Extended on add/remove and on membership reads
+    ApprovedResolver(Address),
+
+    /// One page of the allowlisted-token enumeration:
+    /// `AllowedTokenPage(page_index)` → `Vec<Address>` holding up to
+    /// `REGISTRY_PAGE_SIZE` entries in insertion order. Drives
+    /// `get_allowed_tokens` without reloading a single unbounded vector
+    /// (issue #1463).
+    /// Persistent storage per page.
+    /// Discriminant: 57
+    /// Serialization: Vec<Address> (bounded, REGISTRY_PAGE_SIZE max)
+    /// TTL: Extended when the page is written or enumerated
+    AllowedTokenPage(u32),
+
+    /// Total number of allowlisted tokens. Drives `AllowedTokenPage` reads.
+    /// Discriminant: 58
+    /// Serialization: u32 (~4 bytes XDR)
+    /// TTL: Extended when the allowlist is modified
+    AllowedTokenCount,
+
+    /// One page of the approved-resolver enumeration:
+    /// `ApprovedResolverPage(page_index)` → `Vec<Address>`. Drives
+    /// `get_approved_resolvers` (issue #1463).
+    /// Persistent storage per page.
+    /// Discriminant: 59
+    /// Serialization: Vec<Address> (bounded, REGISTRY_PAGE_SIZE max)
+    /// TTL: Extended when the page is written or enumerated
+    ApprovedResolverPage(u32),
+
+    /// Total number of approved resolvers. Drives `ApprovedResolverPage` reads.
+    /// Discriminant: 60
+    /// Serialization: u32 (~4 bytes XDR)
+    /// TTL: Extended when the resolver registry is modified
+    ApprovedResolverCount,
+
+    /// Total number of upgrade records ever appended to `UpgradeHistory`
+    /// (issue #1458). The bounded ring buffer caps stored records at
+    /// `MAX_UPGRADE_HISTORY_RECORDS`, so this monotonic counter — not the
+    /// vector length — is the source of each record's `version`.
+    /// Discriminant: 61
+    /// Serialization: u32 (~4 bytes XDR)
+    /// TTL: Extended on every `execute_upgrade`
+    UpgradeCount,
 }
 
 // ════════════════════════════════════════════════════════════════════════════════════════
@@ -514,6 +606,7 @@ mod discriminant_tests {
     /// a runtime type mismatch and data loss.
     #[test]
     fn test_datakey_discriminants_unchanged() {
+        let env = soroban_sdk::Env::default();
         // We validate by constructing key variants from each tier boundary.
         // If a variant is missing, reordered, or inserted in the wrong place,
         // construction will fail or discriminant mismatches will be caught at the host level.
@@ -542,21 +635,29 @@ mod discriminant_tests {
         let _basket_tokens_v2 = DataKey::BasketTokensV2(1u64);
         let _upgrade_history = DataKey::UpgradeHistory;
         let _invalidated_timelock = DataKey::InvalidatedTimelockOp(1u32);
+        let _evidence_log_round = DataKey::EvidenceLogRound(1u64, 0u32);
 
         // Versioned config (Discriminants 49–52)
         let _global_config = DataKey::GlobalConfig;
 
         // If all these construct without error, the enum is in its expected layout.
         // If a variant is missing or reordered, construction fails here.
+        let _allowed_token = DataKey::AllowedToken(crate::zero_address(&env));
+        let _approved_resolver = DataKey::ApprovedResolver(crate::zero_address(&env));
+        let _allowed_token_page = DataKey::AllowedTokenPage(0u32);
+        let _allowed_token_count = DataKey::AllowedTokenCount;
+        let _approved_resolver_page = DataKey::ApprovedResolverPage(0u32);
+        let _approved_resolver_count = DataKey::ApprovedResolverCount;
+        let _upgrade_count = DataKey::UpgradeCount;
     }
 
     /// Documents the total number of DataKey variants as of the last layout review.
     /// Update this constant when appending new variants and re-run `make check`.
     ///
-    /// **Current layout**: 54 variants (Discriminants 0–53).
+    /// **Current layout**: 62 variants (Discriminants 0–61).
     ///
     /// If you add a new variant:
-    /// 1. Append it at the very end (after `MerchantFeeTier`).
+    /// 1. Append it at the very end (after `EvidenceLogRound`).
     /// 2. Document its storage tier, discriminant, serialization, and TTL policy.
     /// 3. Add a test case above to construct it.
     /// 4. Increment this constant.
@@ -564,24 +665,28 @@ mod discriminant_tests {
     /// 6. Run `make check` to verify no clippy lints.
     #[test]
     fn test_datakey_variant_count_documentation() {
-        // Expected variant count: 54 (Discriminants 0–53)
+        // Expected variant count: 62 (Discriminants 0–61)
         // - Instance: 17 variants (Admin + config)
         // - Persistent: 19 variants (Core escrow + legacy collections)
         // - Paged: 15 variants (Message, BuyerEscrow, etc. with counts)
         // - Config: 4 variants (GlobalConfig, BasketTokensV2, UpgradeHistory, InvalidatedTimelockOp)
         // - Merchant: 1 variant (MerchantFeeTier)
-        // Total: 17 + 19 + 15 + 4 = 55 (including MerchantFeeTier = 54 starting from 0)
+        // - Evidence: 1 variant (EvidenceLogRound)
+        // - Registry/upgrade bounds: 7 variants (AllowedToken, ApprovedResolver,
+        //   AllowedTokenPage, AllowedTokenCount, ApprovedResolverPage,
+        //   ApprovedResolverCount, UpgradeCount)
+        // Total: 62 variants, discriminants 0–61.
 
         // Verify: This is a documentation check. The contract deploys if Soroban
         // successfully maps variants to XDR type codes. If you've removed a variant,
         // the discriminant of downstream variants will shift, and the host will fail
         // to deserialize storage written under the old discriminants on the first read.
-        const EXPECTED_VARIANT_COUNT: usize = 54;
+        // Rust doesn't expose enum variant counts for `#[contracttype]` macros,
+        // so the expected count (54, discriminants 0–53) lives in the doc
+        // comments above as a checklist: if you add or remove variants, update
+        // the number there and the layout table in the [`DataKey`] module docs.
+        const EXPECTED_VARIANT_COUNT: usize = 62;
         const _: () = ();
-        // This constant exists to document the layout. It's not enforced at compile time
-        // (Rust doesn't expose enum variant counts for `#[contracttype]` macros), but it
-        // serves as a checklist: if you add or remove variants, update this number and
-        // the layout table in the [`DataKey`] module docs.
     }
 
     /// Validates append-only policy: demonstrates correct placement of new variants.
@@ -738,8 +843,9 @@ pub enum DisputeStatus {
 /// fallbacks:
 ///
 /// 1. [`crate::Escrow::resolve_deadlocked_dispute`] — once a dispute has been
-///    split (threshold not met) for `DISPUTE_DEADLOCK_WINDOW`, anyone may
-///    trigger the simple-majority fallback (`tally_votes_majority`).
+///    split (threshold not met) for `DISPUTE_DEADLOCK_WINDOW` — or immediately
+///    once every committee member has voted — anyone may trigger the
+///    weighted-average fallback (`tally_votes_deadlock`).
 /// 2. [`crate::Escrow::claim_dispute_timeout`] — if the dispute stays
 ///    unresolved for the admin-configured `DisputeTimeout`, either party can
 ///    force a `Refund`.
@@ -924,6 +1030,15 @@ pub struct ResolverVote {
     pub resolver: Address,
     pub resolution: ResolutionType,
     pub voted_at: u64,
+    /// Optional standardized rationale the voter supplied via
+    /// `vote_with_reason` / `resolve_dispute_with_reason` (issue #1413).
+    /// `None` for votes cast through the plain `vote`/`resolve_dispute`
+    /// entry points and for entries written before this field existed.
+    pub reason: Option<Symbol>,
+    /// Optional free-form memo accompanying `reason` (raw bytes, bounded by
+    /// `MAX_DESCRIPTION_LEN` at the entry point). `None` when the voter
+    /// supplied none or the entry predates this field.
+    pub memo: Option<Bytes>,
 }
 
 #[contracttype]
@@ -939,8 +1054,11 @@ pub struct DisputeData {
     pub disputed_at: u64,
     pub tracking_id: Option<String>,
     /// Resolution code: 0 = not resolved, 1 = Release, 2 = Refund,
-    /// `3 + bps` = `Split(bps)` (payee share in basis points, so the valid
-    /// range is `3..=10_003`). See [`ResolutionType::to_code`].
+    /// `3 + bps` = `Split(bps)` (payee share in basis points). Votes only
+    /// accept `bps` in `1..=9_999`; the boundary codes `3` (`Split(0)`) and
+    /// `10_003` (`Split(10_000)`) remain decodable for storage compatibility
+    /// but are rejected by `finalize_dispute` via `validate_resolution`.
+    /// See [`ResolutionType::to_code`].
     pub resolution: u32,
     /// Which address made the resolution (the resolver who triggered finalization)
     pub resolved_by: Option<Address>,
@@ -1029,8 +1147,10 @@ pub enum ResolutionType {
     /// 100% of the net principal goes to the buyer.
     Refund,
     /// Partial settlement: the payee receives `bps / 10_000` of the net
-    /// principal and the buyer receives the remainder. `bps` must be
-    /// `<= 10_000` (enforced by [`ResolutionType::validate`]).
+    /// principal and the buyer receives the remainder. `bps` must be a strict
+    /// partial split in `1..=9_999` — `0` and `10_000` duplicate `Refund` and
+    /// `Release` and are rejected with `InvalidSplitBps` (enforced by
+    /// [`ResolutionType::validate`]).
     Split(u32),
 }
 
@@ -1039,10 +1159,14 @@ pub enum ResolutionType {
 const SPLIT_CODE_BASE: u32 = 3;
 
 impl ResolutionType {
-    /// Rejects a `Split` whose payee share exceeds `BASIS_POINTS`.
+    /// Rejects a `Split` whose payee share is not a strict partial split:
+    /// `bps` must lie in `1..=9_999`. `0` and `10_000` are full-refund and
+    /// full-release outcomes and must use `Refund` / `Release` instead, so
+    /// every resolution has exactly one canonical encoding and indexers can
+    /// rely on `Split` always meaning a non-trivial partial settlement.
     pub fn validate(&self) -> Result<(), crate::ContractError> {
         match self {
-            ResolutionType::Split(bps) if *bps > crate::BASIS_POINTS => {
+            ResolutionType::Split(bps) if !(1..crate::BASIS_POINTS).contains(bps) => {
                 Err(crate::ContractError::InvalidSplitBps)
             }
             _ => Ok(()),
@@ -1114,6 +1238,12 @@ pub struct GlobalConfig {
     /// Maximum seconds a dispute may stay unresolved before a forced refund.
     pub dispute_timeout: u64,
     pub ttl_extension_ledgers: u32,
+    /// Maximum number of appeals allowed per dispute (#1462).
+    pub max_appeals: u32,
+    /// Maximum number of tokens allowed in a basket escrow (#1462).
+    pub max_basket_size: u32,
+    /// Admin timelock delay in seconds (#1462).
+    pub timelock_delay: u64,
     /// Bit-packed state flags for the boolean admin toggles that previously
     /// lived as separate storage fields. The layout is a single `u32` mask.
     pub state_flags: u32,
@@ -1274,6 +1404,7 @@ pub struct UpgradeRecord {
     /// Contract version counter after the upgrade (monotonically increasing).
     pub version: u32,
 }
+
 /// Maximum number of payees per escrow. Enforced by [`BoundedPayees`] so
 /// storage cost is bounded at creation time and the length-prefix overhead of
 /// an unbounded `Vec` is eliminated.
@@ -1387,6 +1518,9 @@ pub enum TimelockOperation {
     SetMaxBasketSize = 19,
     SetAppealFee = 20,
     SetTimelockDelay = 21,
+    /// Enabling recovery mode (issue #1460). Requires the standard admin
+    /// timelock; `recovery_withdraw` additionally requires a global pause.
+    EnableRecoveryMode = 22,
 }
 
 impl TimelockOperation {
@@ -1413,6 +1547,7 @@ impl TimelockOperation {
             19 => Some(Self::SetMaxBasketSize),
             20 => Some(Self::SetAppealFee),
             21 => Some(Self::SetTimelockDelay),
+            22 => Some(Self::EnableRecoveryMode),
             _ => None,
         }
     }

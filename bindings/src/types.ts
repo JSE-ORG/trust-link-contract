@@ -28,6 +28,31 @@ export type Bytes32 = Uint8Array;
 /** A value that is either present or `null` — the TS shape of Rust's `Option<T>`. */
 export type Result<T> = T | null;
 
+/** On-chain u32 discriminants accepted by `cancel_timelock_op`. */
+export enum TimelockOperation {
+  SetAdmin = 1,
+  Upgrade = 2,
+  SetProtocolFee = 3,
+  SetArbitrationFee = 4,
+  SetPlatformFee = 5,
+  SetTreasury = 6,
+  SetFeeCollector = 7,
+  SetTtlExtension = 8,
+  SetAmountLimits = 9,
+  AddApprovedResolver = 10,
+  RemoveApprovedResolver = 11,
+  SetResolverStrict = 12,
+  SetTokenAllowlistEnabled = 13,
+  AddAllowedToken = 14,
+  RemoveAllowedToken = 15,
+  PauseContract = 16,
+  UnpauseContract = 17,
+  SetMaxAppeals = 18,
+  SetMaxBasketSize = 19,
+  SetAppealFee = 20,
+  SetTimelockDelay = 21,
+}
+
 /**
  * One call descriptor for {@link EscrowClient.multicall} / {@link EscrowBatch}.
  * `function` is the contract method name; `args` are its arguments in the same
@@ -174,6 +199,22 @@ export interface BoundedPayees {
 export interface TokenEntry {
   token: AddressLike;
   amount: bigint;
+}
+
+/** Pledged and currently held balances for one token in a basket escrow. */
+export interface TokenBalanceInfo {
+  token: AddressLike;
+  pledged_amount: bigint;
+  contract_balance: bigint;
+}
+
+/** A pending, timelocked admin operation returned by `get_timelock_op`. */
+export interface TimelockProposal {
+  operation: TimelockOperation;
+  proposer: AddressLike;
+  params_hash: Bytes32;
+  queued_at: bigint;
+  ready_at: bigint;
 }
 
 /** The full escrow record, as returned by {@link EscrowClient.get_escrow}. */
@@ -403,7 +444,7 @@ export interface DeliveryRecorded {
   delivered_at: bigint;
 }
 
-/** Emitted by `confirm_delivery` and `resolve_dispute` (release). Topic: "escrow_completed" */
+/** Emitted by `confirm_delivery`, `auto_release`, and `co_signed_release`. Topic: "escrow_completed" */
 export interface EscrowCompleted {
   schema_version: number;
   /** Zero-based state transition index, present since schema version 6. */
@@ -417,6 +458,12 @@ export interface EscrowCompleted {
   amount: bigint;
   /** Protocol fee rate in basis points that was applied to `amount`. */
   fee_bps: number;
+  /** Present from schema version 7. */
+  release_type?: "Manual" | "Auto" | "CoSigned";
+  net_amount?: bigint;
+  protocol_fee?: bigint;
+  platform_fee?: bigint;
+  co_signed_payees?: number;
   timestamp: bigint;
   prev_state: EscrowState;
   new_state: EscrowState;
@@ -531,6 +578,16 @@ export interface TokenAllowlistUpdated {
   timestamp: bigint;
 }
 
+/** Secondary-token recipient transfer. On-chain topics: Basket, Settled. */
+export interface BasketTokensSettled {
+  schema_version: number;
+  escrow_id: bigint;
+  token: AddressLike;
+  recipient: AddressLike;
+  amount: bigint;
+  timestamp: bigint;
+}
+
 /** Emitted by `create_basket_escrow`. Topic: "basket_escrow_created" */
 export interface BasketEscrowCreated {
   schema_version: number;
@@ -630,6 +687,19 @@ export interface ResolverVoteRecorded {
   vote_count: number;
   threshold: number;
   voted_at: bigint;
+}
+
+/**
+ * Emitted alongside `resolver_vote_recorded` only when the voter supplied a
+ * reason or memo. Topic: "resolver_rationale"
+ */
+export interface ResolverVoteRationale {
+  schema_version: number;
+  escrow_id: bigint;
+  resolver: AddressLike;
+  resolution: ResolutionType;
+  reason: ContractSymbol | null;
+  memo: Uint8Array | null;
 }
 
 /** Emitted by `migrate_storage`. Topic: "storage_migrated" */
@@ -738,6 +808,7 @@ export type ContractEventPayload =
   | { topic: "dispute_pending_finalization"; data: DisputePendingFinalization }
   | { topic: "dispute_appealed"; data: DisputeAppealed }
   | { topic: "resolver_vote_recorded"; data: ResolverVoteRecorded }
+  | { topic: "resolver_rationale"; data: ResolverVoteRationale }
   | { topic: "storage_migrated"; data: StorageMigrated }
   | { topic: "ttl_extension_updated"; data: TtlExtensionUpdated }
   | { topic: "amount_limits_updated"; data: AmountLimitsUpdated }

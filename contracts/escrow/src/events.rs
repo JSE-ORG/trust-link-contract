@@ -4,12 +4,12 @@ use soroban_sdk::{contracttype, symbol_short, Address, Bytes, BytesN, Env, Strin
 
 use crate::ResolutionType;
 
-/// Schema version stamped into every event payload.
+/// Authoritative schema version stamped into every event payload.
 ///
 /// Increment this constant whenever a field is added, removed, or renamed in
 /// any event struct.  Consumers can use it to guard against decoding stale
 /// snapshots with the wrong XDR shape.
-pub const EVENT_SCHEMA_VERSION: u32 = 6;
+pub const EVENT_SCHEMA_VERSION: u32 = 7;
 
 /// Event topic/data schemas used by the escrow contract.
 ///
@@ -360,6 +360,13 @@ pub struct EscrowCompleted {
     pub amount: i128,
     /// Protocol fee rate, in basis points, that was applied to `amount`.
     pub fee_bps: u32,
+    /// Aggregate primary-token payout across all payees.
+    pub net_amount: i128,
+    pub protocol_fee: i128,
+    /// Primary-token platform fee. Secondary fees are reported separately.
+    pub platform_fee: i128,
+    /// Manual, Auto, or CoSigned.
+    pub release_type: Symbol,
     /// Number of payees that co-signed this release. `0` for completions that
     /// were not driven by `co_signed_release` (e.g. `confirm_delivery`).
     pub co_signed_payees: u32,
@@ -368,6 +375,7 @@ pub struct EscrowCompleted {
     pub new_state: crate::EscrowState,
 }
 
+/// Canonical completion event for manual, automatic, and co-signed releases.
 /// Topic: `(symbol_short!("Escrow"), symbol_short!("Completed"))`, data: `EscrowCompleted`.
 pub fn emit_escrow_completed(
     env: &Env,
@@ -377,9 +385,12 @@ pub fn emit_escrow_completed(
     amount: i128,
     fee_bps: u32,
     co_signed_payees: u32,
+    release_type: Symbol,
     prev_state: crate::EscrowState,
     new_state: crate::EscrowState,
-) {
+) -> Result<(), crate::ContractError> {
+    let (protocol_fee, net_amount) =
+        crate::helpers::payout::calculate_protocol_fee(amount, fee_bps)?;
     env.events().publish(
         (symbol_short!("Escrow"), symbol_short!("Completed")),
         EscrowCompleted {
@@ -389,12 +400,17 @@ pub fn emit_escrow_completed(
             recipient,
             amount,
             fee_bps,
+            net_amount,
+            protocol_fee,
+            platform_fee: 0,
+            release_type,
             co_signed_payees,
             timestamp: env.ledger().timestamp(),
             prev_state,
             new_state,
         },
     );
+    Ok(())
 }
 
 #[contracttype]
@@ -535,6 +551,45 @@ pub fn emit_resolver_vote_recorded(
             vote_count,
             threshold,
             voted_at: env.ledger().timestamp(),
+        },
+    );
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolverVoteRationale {
+    pub schema_version: u32,
+    pub escrow_id: u64,
+    pub resolver: Address,
+    pub resolution: ResolutionType,
+    /// Standardized reason symbol the voter supplied, if any.
+    pub reason: Option<Symbol>,
+    /// Free-form memo the voter supplied, if any.
+    pub memo: Option<Bytes>,
+}
+
+/// Topic: `(symbol_short!("Resolver"), symbol_short!("Rationale"))`, data: `ResolverVoteRationale`.
+///
+/// Companion to `ResolverVoteRecorded`, emitted only when the voter supplied
+/// a reason or memo (issue #1413) so indexers capture every voter's
+/// rationale without changing the existing `Resolver:Voted` payload shape.
+pub fn emit_resolver_vote_rationale(
+    env: &Env,
+    escrow_id: u64,
+    resolver: Address,
+    resolution: ResolutionType,
+    reason: Option<Symbol>,
+    memo: Option<Bytes>,
+) {
+    env.events().publish(
+        (symbol_short!("Resolver"), symbol_short!("Rationale")),
+        ResolverVoteRationale {
+            schema_version: EVENT_SCHEMA_VERSION,
+            escrow_id,
+            resolver,
+            resolution,
+            reason,
+            memo,
         },
     );
 }
@@ -1100,6 +1155,40 @@ pub fn emit_basket_token_payout(
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BasketTokensSettled {
+    pub schema_version: u32,
+    pub escrow_id: u64,
+    pub token: Address,
+    pub recipient: Address,
+    pub amount: i128,
+    pub timestamp: u64,
+}
+
+/// Publishes the actual amount transferred to a secondary-token payout or refund recipient.
+pub fn emit_basket_token_settled(
+    env: &Env,
+    escrow_id: u64,
+    token: Address,
+    recipient: Address,
+    amount: i128,
+) {
+    if amount > 0 {
+        env.events().publish(
+            (symbol_short!("Basket"), symbol_short!("Settled")),
+            BasketTokensSettled {
+                schema_version: EVENT_SCHEMA_VERSION,
+                escrow_id,
+                token,
+                recipient,
+                amount,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+    }
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MessagePosted {
     pub schema_version: u32,
     pub escrow_id: u64,
@@ -1600,7 +1689,7 @@ pub fn emit_payee_share_skipped(
     net_pool: i128,
 ) {
     env.events().publish(
-        (symbol_short!("Payee"), symbol_short!("Skip")),
+        (symbol_short!("Payee"), symbol_short!("Skip"), payee.clone()),
         PayeeShareSkipped {
             schema_version: EVENT_SCHEMA_VERSION,
             escrow_id,

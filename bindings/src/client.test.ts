@@ -18,6 +18,7 @@ import {
   type EscrowData,
   type DisputeData,
   type FeeConfig,
+  TimelockOperation,
 } from "./types.js";
 
 // ---------------------------------------------------------------------------
@@ -144,6 +145,61 @@ describe("unpause_contract", () => {
   });
 });
 
+describe("timelock governance wrappers", () => {
+  it("invokes queue_set_admin and execute_set_admin with matching parameters", () => {
+    const { transport, calls } = makeMockTransport();
+    const client = new EscrowClient(transport);
+    client.queue_set_admin(ADMIN, BUYER);
+    client.execute_set_admin(ADMIN, BUYER);
+
+    assert.deepEqual(calls, [
+      { method: "queue_set_admin", args: [ADMIN, BUYER] },
+      { method: "execute_set_admin", args: [ADMIN, BUYER] },
+    ]);
+  });
+
+  it("invokes cancel_timelock_op with a typed operation", () => {
+    const { transport, calls } = makeMockTransport();
+    const client = new EscrowClient(transport);
+    client.cancel_timelock_op(ADMIN, TimelockOperation.SetAdmin);
+
+    assert.equal(calls[0].method, "cancel_timelock_op");
+    assert.deepEqual(calls[0].args, [ADMIN, TimelockOperation.SetAdmin]);
+  });
+
+  it("reads pending timelock proposals by operation", () => {
+    const { transport, calls } = makeMockTransport(null);
+    const client = new EscrowClient(transport);
+    const proposal = client.get_timelock_op(TimelockOperation.SetAdmin);
+
+    assert.equal(calls[0].method, "get_timelock_op");
+    assert.deepEqual(calls[0].args, [TimelockOperation.SetAdmin]);
+    assert.equal(proposal, null);
+  });
+
+  it("invokes the fee collector and treasury acceptance methods", () => {
+    const { transport, calls } = makeMockTransport();
+    const client = new EscrowClient(transport);
+    client.accept_fee_collector(FEE_COLLECTOR);
+    client.accept_treasury(FEE_COLLECTOR);
+
+    assert.deepEqual(calls, [
+      { method: "accept_fee_collector", args: [FEE_COLLECTOR] },
+      { method: "accept_treasury", args: [FEE_COLLECTOR] },
+    ]);
+  });
+
+  it("invokes claim_accumulated_fees and returns the collected amount", () => {
+    const { transport, calls } = makeMockTransport(123n);
+    const client = new EscrowClient(transport);
+    const claimed = client.claim_accumulated_fees(FEE_COLLECTOR, TOKEN);
+
+    assert.equal(calls[0].method, "claim_accumulated_fees");
+    assert.deepEqual(calls[0].args, [FEE_COLLECTOR, TOKEN]);
+    assert.equal(claimed, 123n);
+  });
+});
+
 describe("withdraw_fees", () => {
   it("invokes 'withdraw_fees' with caller, token, to, and amount", () => {
     const { transport, calls } = makeMockTransport();
@@ -208,12 +264,19 @@ describe("mark_shipped", () => {
 });
 
 describe("confirm_delivery", () => {
-  it("invokes 'confirm_delivery' with caller and escrowId", () => {
+  it("invokes 'confirm_delivery' with caller, escrowId, and waiveShippingWindow defaulting to false", () => {
     const { transport, calls } = makeMockTransport();
     const client = new EscrowClient(transport);
     client.confirm_delivery(BUYER, ESCROW_ID);
     assert.equal(calls[0].method, "confirm_delivery");
-    assert.deepEqual(calls[0].args, [BUYER, ESCROW_ID]);
+    assert.deepEqual(calls[0].args, [BUYER, ESCROW_ID, false]);
+  });
+
+  it("forwards waiveShippingWindow = true when specified", () => {
+    const { transport, calls } = makeMockTransport();
+    const client = new EscrowClient(transport);
+    client.confirm_delivery(BUYER, ESCROW_ID, true);
+    assert.deepEqual(calls[0].args, [BUYER, ESCROW_ID, true]);
   });
 });
 
@@ -419,6 +482,50 @@ describe("get_basket_tokens", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Phase 2 — vote, finalize_dispute, appeal_dispute, get_resolver_votes
+// ---------------------------------------------------------------------------
+
+describe("vote", () => {
+  it("invokes 'vote' with caller, escrowId, and resolution", () => {
+    const { transport, calls } = makeMockTransport();
+    const client = new EscrowClient(transport);
+    client.vote(RESOLVER, ESCROW_ID, ResolutionType.Release);
+    assert.equal(calls[0].method, "vote");
+    assert.deepEqual(calls[0].args, [RESOLVER, ESCROW_ID, ResolutionType.Release]);
+  });
+});
+
+describe("get_resolver_votes", () => {
+  it("invokes 'get_resolver_votes' with escrowId and returns vote list", () => {
+    const { transport, calls } = makeMockTransport([]);
+    const client = new EscrowClient(transport);
+    client.get_resolver_votes(ESCROW_ID);
+    assert.equal(calls[0].method, "get_resolver_votes");
+    assert.deepEqual(calls[0].args, [ESCROW_ID]);
+  });
+});
+
+describe("finalize_dispute", () => {
+  it("invokes 'finalize_dispute' with caller and escrowId", () => {
+    const { transport, calls } = makeMockTransport();
+    const client = new EscrowClient(transport);
+    client.finalize_dispute(RESOLVER, ESCROW_ID);
+    assert.equal(calls[0].method, "finalize_dispute");
+    assert.deepEqual(calls[0].args, [RESOLVER, ESCROW_ID]);
+  });
+});
+
+describe("appeal_dispute", () => {
+  it("invokes 'appeal_dispute' with caller and escrowId", () => {
+    const { transport, calls } = makeMockTransport();
+    const client = new EscrowClient(transport);
+    client.appeal_dispute(BUYER, ESCROW_ID);
+    assert.equal(calls[0].method, "appeal_dispute");
+    assert.deepEqual(calls[0].args, [BUYER, ESCROW_ID]);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Transport: async support
 // ---------------------------------------------------------------------------
 
@@ -522,26 +629,26 @@ describe("EscrowBatch / batch / createBatch", () => {
     const { transport } = makeMockTransport();
     const evidenceHash = new Uint8Array(32);
     const payees = [{ address: SELLER, bps: 10000 }];
-    
+
+    // Max 10 calls per batch — split across two batches
     const batch = new EscrowClient(transport).batch()
       .initialize(ADMIN, FEE_COLLECTOR, 200)
       .pause_contract(ADMIN)
       .unpause_contract(ADMIN)
-      .withdraw_fees(ADMIN, TOKEN, FEE_COLLECTOR, AMOUNT)
       .create_escrow(payees, BUYER, RESOLVER, TOKEN, AMOUNT, FEE_BPS, 0, SHIPPING_WINDOW)
       .confirm_delivery(BUYER, ESCROW_ID)
       .raise_dispute(BUYER, ESCROW_ID, "damaged", "Item arrived damaged", evidenceHash)
       .resolve_dispute(RESOLVER, ESCROW_ID, ResolutionType.Release)
       .get_dispute(ESCROW_ID)
       .get_fee_config()
-      .set_arbitration_fee(ADMIN, 200)
+      .set_arbitration_fee(ADMIN, 200);
+
+    const batch2 = new EscrowClient(transport).batch()
       .get_arbitration_fee()
       .cancel_escrow(SELLER, ESCROW_ID)
-      .rotate_resolver(SELLER, ESCROW_ID, RESOLVER)
-      .create_basket_escrow(SELLER, BUYER, RESOLVER, [TOKEN], [AMOUNT], FEE_BPS, SHIPPING_WINDOW)
-      .fund_basket_escrow(ESCROW_ID, BUYER)
-      .get_basket_tokens(ESCROW_ID);
+      .rotate_resolver(SELLER, ESCROW_ID, RESOLVER);
 
-    assert.equal(batch.pendingCalls().length, 17);
+    assert.equal(batch.pendingCalls().length, 10);
+    assert.equal(batch2.pendingCalls().length, 3);
   });
 });

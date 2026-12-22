@@ -34,7 +34,44 @@ fn setup() -> (Env, EscrowClient<'static>, Address, Address) {
     (env, client, contract_id, admin)
 }
 
-/// Returns true if a contract event with the given exact two-symbol topic pair
+#[test]
+fn historical_event_emitters_use_the_current_schema_version() {
+    assert_eq!(EVENT_SCHEMA_VERSION, 4);
+    let (env, client, contract_id, admin) = setup();
+
+    assert!(event_emitted::<ContractInitialized, _>(
+        &env,
+        &contract_id,
+        symbol_short!("Contract"),
+        symbol_short!("Init"),
+        |event| event.schema_version == EVENT_SCHEMA_VERSION && event.admin == admin,
+    ));
+
+    let token = Address::generate(&env);
+    client.add_allowed_token(&admin, &token);
+    assert!(event_emitted::<TokenAllowlistUpdated, _>(
+        &env,
+        &contract_id,
+        symbol_short!("Token"),
+        symbol_short!("Allowlist"),
+        |event| event.schema_version == EVENT_SCHEMA_VERSION && event.added,
+    ));
+
+    env.as_contract(&contract_id, || {
+        crate::events::emit_fee_updated(&env, 100, 200)
+    });
+    assert!(event_emitted::<FeeUpdated, _>(
+        &env,
+        &contract_id,
+        symbol_short!("Fee"),
+        symbol_short!("Updated"),
+        |event| event.schema_version == EVENT_SCHEMA_VERSION
+            && event.old_fee_bps == 100
+            && event.new_fee_bps == 200,
+    ));
+}
+
+/// Returns true if a contract event with the given two-symbol topic prefix
 /// was emitted whose decoded data payload satisfies `predicate`.
 fn event_emitted<T, F>(
     env: &Env,
@@ -521,7 +558,7 @@ mod golden_xdr {
 
     #[test]
     fn golden_schema_version_is_pinned() {
-        assert_eq!(EVENT_SCHEMA_VERSION, 6, "bump schema version explicitly");
+        assert_eq!(EVENT_SCHEMA_VERSION, 7, "bump schema version explicitly");
     }
 
     golden_event!(
@@ -533,7 +570,7 @@ mod golden_xdr {
             new_fee_bps: 12_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "c3766afb39438a5ca4645b9f3a9225dbcaa1c250dbbac33be40956c61a97e3d4"
+        "84ccdd6c1d6763099856f2e40da05c52bab8cd1ab107cacebaa0b63cc451cfa9"
     );
     golden_event!(
         golden_protocol_fee_updated,
@@ -544,7 +581,7 @@ mod golden_xdr {
             new_fee_bps: 12_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "c3766afb39438a5ca4645b9f3a9225dbcaa1c250dbbac33be40956c61a97e3d4"
+        "84ccdd6c1d6763099856f2e40da05c52bab8cd1ab107cacebaa0b63cc451cfa9"
     );
     golden_event!(
         golden_arbitration_fee_updated,
@@ -555,7 +592,7 @@ mod golden_xdr {
             new_fee_bps: 12_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "c3766afb39438a5ca4645b9f3a9225dbcaa1c250dbbac33be40956c61a97e3d4"
+        "84ccdd6c1d6763099856f2e40da05c52bab8cd1ab107cacebaa0b63cc451cfa9"
     );
     golden_event!(
         golden_admin_rotated,
@@ -566,7 +603,7 @@ mod golden_xdr {
             new_admin: golden_address(env, 161),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "8b8ca29a837af9002869fd0f1bd1b9caf3fa3285d84162c546f1612064e19df3"
+        "5dcac02d8bbf7b48d7dae1796fa63c049c1a752cd695cacc5880142915e97685"
     );
     golden_event!(
         golden_admin_pending,
@@ -598,7 +635,7 @@ mod golden_xdr {
             admin: golden_address(env, 60),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "18657c6a1ea03f1ee5a3d752f4168fd726ae48feb02b01e82c8825d015bde1e5"
+        "a5d003045ac0e346ae71b9d7e2205b56f644b140729945e9ea6761c8a89cdd8d"
     );
     golden_event!(
         golden_contract_unpaused_event,
@@ -608,7 +645,7 @@ mod golden_xdr {
             admin: golden_address(env, 21),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "07bec940ad21bbfab0dfe92a0f1f4cd58e139eed0742d595fa3a104192ea29bb"
+        "e36808c6d4a0ea50419ee104a79a3a49cd0048f6a2f3aaf412c1111ec78a43ec"
     );
     golden_event!(
         golden_escrow_created,
@@ -628,7 +665,7 @@ mod golden_xdr {
             timestamp: GOLDEN_TIMESTAMP,
             new_state: EscrowState::Completed
         },
-        "f8317078d491c5865b891a2a8b8a1054c85172416e3d449c25914134cb2de3e7"
+        "a3a8ba22058b004f3ac3c96c9b64f4732def96a19a786cefa7d7e956d40a006a"
     );
     golden_event!(
         golden_escrow_funded,
@@ -644,7 +681,7 @@ mod golden_xdr {
             new_state: EscrowState::Completed,
             basket_tokens: Some(golden_basket(env))
         },
-        "608d6ef98b7f1704337beec42ea4996df7c5f7c77b26900caaec19c17b3ae972"
+        "1da35505d17c3faf11099f65f02a34fd7af2fc8e05410584befd8b1c874ab784"
     );
     golden_event!(
         golden_escrow_shipped,
@@ -659,7 +696,7 @@ mod golden_xdr {
             prev_state: EscrowState::Shipped,
             new_state: EscrowState::Completed
         },
-        "22b410201eff58fbd5316aa7a46c5e436fe64c63d72400702fa2f546a0593d87"
+        "ffe5e1763a7ba256b49aed6f0f598a6a9c0378178baf888bff6123f731343fa0"
     );
     golden_event!(
         golden_delivery_recorded,
@@ -669,7 +706,7 @@ mod golden_xdr {
             escrow_id: 7_u64,
             delivered_at: GOLDEN_TIMESTAMP
         },
-        "dcd8dc9edf219c2029b4d055dce1582848beb3b59056f1c419819e9e9a97c18e"
+        "95f29f28e2cf80b4e75b8ddf1793490d663b34a79c21bec416adbda9074a08c8"
     );
     golden_event!(
         golden_escrow_completed,
@@ -682,11 +719,15 @@ mod golden_xdr {
             amount: 1_000_000_i128,
             fee_bps: 12_u32,
             co_signed_payees: 0_u32,
+            net_amount: 998_800,
+            protocol_fee: 1_200,
+            platform_fee: 0,
+            release_type: soroban_sdk::symbol_short!("Manual"),
             timestamp: GOLDEN_TIMESTAMP,
             prev_state: EscrowState::Shipped,
             new_state: EscrowState::Completed
         },
-        "a8f0294fac26973a92fb4aec7b4a0da48e7031e4fa798e668519e7f489ba625e"
+        "079d7b45d39f1f8cd643a803b5abbfa93a8b89e68f6e67d55e0c3f9e8768d5e8"
     );
     golden_event!(
         golden_dispute_raised,
@@ -703,7 +744,7 @@ mod golden_xdr {
             prev_state: EscrowState::Shipped,
             new_state: EscrowState::Completed
         },
-        "9a64344b921f23c026d6fa64865020ccb37878c7e1e9dd8762f367a31796d1a1"
+        "ff9d1bea6c81c9bf919c07c753365045208fa999abfd5141486e07df0e33dad9"
     );
     golden_event!(
         golden_dispute_resolved,
@@ -723,7 +764,7 @@ mod golden_xdr {
             prev_state: EscrowState::Shipped,
             new_state: EscrowState::Completed
         },
-        "954d77c1febda2f352e3e257beeff23825bbfc07581eabaad71fd3a3dae55419"
+        "0b2076ca2537291b0fe17524e50a0ce1260e4bd01c03d102df3b47b52e8375cb"
     );
     golden_event!(
         golden_resolver_vote_recorded,
@@ -737,7 +778,7 @@ mod golden_xdr {
             threshold: 5_u32,
             voted_at: GOLDEN_TIMESTAMP
         },
-        "18681f6a67e7f7c8ae83aa84c43e26b0d82d2f298437d0be36731244929a827a"
+        "9c7c5e2ce88e2b678710021a319c49f41093a1c3cbb4125cd3939fec18004ee3"
     );
     golden_event!(
         golden_auto_released,
@@ -753,7 +794,7 @@ mod golden_xdr {
             prev_state: EscrowState::Shipped,
             new_state: EscrowState::Completed
         },
-        "b17317016967a2cae5117f265280d803af7501f839c1410f275804ab477105dd"
+        "64eb3cb5178adf3444d61e2cc69beca7cc6dab3e620e05d6e2f493fdc5f02803"
     );
     golden_event!(
         golden_escrow_canceled,
@@ -768,7 +809,7 @@ mod golden_xdr {
             prev_state: EscrowState::Shipped,
             new_state: EscrowState::Completed
         },
-        "007876fae9b9e219f04af7ec78edac9901202c640d680c82cf25a4d90b7ffe3b"
+        "678ffb9053d179cd4aad81fb137a6d74e928cd2ccf4198f58f3062b910b38895"
     );
     golden_event!(
         golden_escrow_expired,
@@ -783,7 +824,7 @@ mod golden_xdr {
             prev_state: EscrowState::Shipped,
             new_state: EscrowState::Completed
         },
-        "fba9d7364b32199b43fdb3c9a9eb16533c663683bdc2caccaed06575bf60821d"
+        "058601fec64ac9637cfe1e631d6e40798ea2e60bef7a8702696fe2e4c0a13a78"
     );
     golden_event!(
         golden_escrow_auto_canceled,
@@ -794,7 +835,7 @@ mod golden_xdr {
             transition_index: 2,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "a25f8e7ef088f76484b915031479a1a74cafbc810692ac7e8c09794c9f0dc3a1"
+        "05bb80496957d05c9dc05c846ffc151b92cc0ac3a19cc89407095a433c697ff6"
     );
     golden_event!(
         golden_contract_initialized,
@@ -806,7 +847,7 @@ mod golden_xdr {
             arbitration_fee_bps: 11_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "0a1617682025d5ab79b5a57196d62116d393c8ffb515f068d4cf9f5f799f707c"
+        "9318bd9ddfe518e8869f973d748bea1b3211f4488c4c90652d6dc05c0a453b83"
     );
     golden_event!(
         golden_resolver_rotated,
@@ -818,7 +859,7 @@ mod golden_xdr {
             new_resolver: golden_address(env, 127),
             rotated_at: GOLDEN_TIMESTAMP
         },
-        "77cccd72bbd3024e362e27356b7672c99540f1e296a0c79706f239ef7d06e3c4"
+        "d51f8a53b230614c691d6f6357c29d96f128b5de62b5d10836fe3603c7535c12"
     );
     golden_event!(
         golden_dispute_evidence_submitted,
@@ -832,7 +873,7 @@ mod golden_xdr {
             entry_count: 2_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "25ad53b18e5357764d3c5d2e7dff10fd2e2a7452eac71e157b8df2f69e9f9ac2"
+        "926e7848167616f1588f57620cf8bdd66b5c5a33ec9a713e218b549a91a4f66c"
     );
     golden_event!(
         golden_resolver_sanctioned,
@@ -845,7 +886,7 @@ mod golden_xdr {
             sanctioned_by: golden_address(env, 167),
             sanctioned_at: GOLDEN_TIMESTAMP
         },
-        "a3bddf67f8beb48ca8cfc36cc00f3e07ffc312069467c51e0e2675cd577a04f6"
+        "db8ecaf3bd9dd978414e4437a90f627458ec05be6d10fb74fd164f4b5674baa3"
     );
     golden_event!(
         golden_token_allowlist_updated,
@@ -856,7 +897,7 @@ mod golden_xdr {
             added: true,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "21035bfa980b3fc1197618331311e66a0db30e7208563a10e586de7bf126dd25"
+        "a319c8925d6514cc06f95d22b38b07f4675a5d53cbe27737f19d27f7cc4ab334"
     );
     golden_event!(
         golden_allowlist_toggled,
@@ -866,7 +907,7 @@ mod golden_xdr {
             enabled: true,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "c9442cae58a883a7eef1029277692a029c230d61ed7979b29ba66ca277d18ff2"
+        "f3dc28a721150703f494d2f224c30e9ac69de9400177ef3386c3137b15e0b62d"
     );
     golden_event!(
         golden_dispute_pending_finalization,
@@ -882,7 +923,7 @@ mod golden_xdr {
             pending_at: GOLDEN_TIMESTAMP,
             resolution_reason: Some(Symbol::new(env, "other"))
         },
-        "c6c1029a73fb0847b932fc46d6b724df2126c9e0a88e8c93b9330e7f1bb47e28"
+        "2b1ccc9b4039437faab02cd77f8257dae80a7be4284a2d7bedc9ea3915b847f1"
     );
     golden_event!(
         golden_dispute_appealed,
@@ -897,7 +938,7 @@ mod golden_xdr {
             appeal_round: 1_u32,
             fee_basis: 10_000_i128
         },
-        "18a47544d34866b66dec007cbf80a076f5fd8d6bb08a4e30788706ede5711925"
+        "5334b7217ac159757e2d8b3d9d1f36e9cce5c5fc09f95022ad6d851a82433441"
     );
     golden_event!(
         golden_platform_fee_updated,
@@ -908,7 +949,7 @@ mod golden_xdr {
             new_fee_bps: 12_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "c3766afb39438a5ca4645b9f3a9225dbcaa1c250dbbac33be40956c61a97e3d4"
+        "84ccdd6c1d6763099856f2e40da05c52bab8cd1ab107cacebaa0b63cc451cfa9"
     );
     golden_event!(
         golden_treasury_updated,
@@ -919,7 +960,7 @@ mod golden_xdr {
             new_treasury: golden_address(env, 96),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "754faf1db513ff6a61c77528e3c56b622826c8d95657a488b3a87a9c0a838604"
+        "406278eac04e581bf3ad4e2bcca706d5f126f1ba88c3938da971c85c7942a40d"
     );
     golden_event!(
         golden_platform_fee_collected,
@@ -932,7 +973,7 @@ mod golden_xdr {
             fee_amount: 10_000_i128,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "fbd8001e09e78290aa60b9dfb1f371e942b09e7c45ae17914a3c16fc2e99aa67"
+        "d6cdbc6e829a56b537980f71f5f2627a6f52bb909af4a69a03c6745dcf292771"
     );
     golden_event!(
         golden_basket_escrow_created,
@@ -945,7 +986,7 @@ mod golden_xdr {
             token_count: 2_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "f88756292e2b6cec017b1752522aabd46682e4bd3820c0cec1030ab52ccacbae"
+        "759805eeb335f0262d2ca413de0b3237a97389d13245bad2824d6664a1765070"
     );
     golden_event!(
         golden_basket_token_payout,
@@ -959,7 +1000,7 @@ mod golden_xdr {
             fee: 10_000_i128,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "a255890e037416139313347cf2133e05369db54674de8ceee8dd37e240c39f8c"
+        "28a5046030b2c2b8a5d123269db917a77ad96b0c5af6e43e956a5cc2e1bad155"
     );
     golden_event!(
         golden_message_posted,
@@ -970,7 +1011,7 @@ mod golden_xdr {
             sender: golden_address(env, 18),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "fd6918066fc939397d7b738c509c7bdf1f4238e60b466d1cb9e5fe741ef7729a"
+        "2c87882f67e87c242d78f2b2ae82c2c03f3bf2e96990ae2a97a03b18c164ebb7"
     );
     golden_event!(
         golden_refund_requested_event,
@@ -985,7 +1026,7 @@ mod golden_xdr {
             new_state: EscrowState::Completed,
             basket_tokens: Some(golden_basket(env))
         },
-        "6ddc66ceb328beef43ff1763d31a7fcf6044358ead4881eae24d7be2026a4009"
+        "8c732d281a7f24193fa2e812f1d8f686911c41825e30fce845b7586b7b163913"
     );
     golden_event!(
         golden_refund_approved_event,
@@ -999,7 +1040,7 @@ mod golden_xdr {
             prev_state: EscrowState::Shipped,
             new_state: EscrowState::Completed
         },
-        "510c9d0c5b34bb24a26fc4eb91b44abeecb81d515d49b272c5fc01c7393656f4"
+        "371a647a268bfbe446def9f5f47af29ff4cca9f139ea5e9671977c98e6c59ece"
     );
     golden_event!(
         golden_contract_upgraded_event,
@@ -1010,7 +1051,7 @@ mod golden_xdr {
             new_wasm_hash: BytesN::from_array(env, &[7_u8; 32]),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "09cd859ee47d2918c6c5b752c15dc8cf3c1959e0344eeb6a4b9e70bce6cea401"
+        "2689f775499a0578c7816ec0e2cb4839ed80729e8b304a61107a4b50b4af71d6"
     );
     golden_event!(
         golden_storage_migrated_event,
@@ -1022,7 +1063,7 @@ mod golden_xdr {
             to_version: 4_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "ae2e18eaee51e99e5052126633caa91fa8cba051d7332c419efb6a9aced24d86"
+        "cc157a30bd78c0cb0130906e9835a88eb294d8075dac08678c88c57efa8b6d6f"
     );
     golden_event!(
         golden_ttl_extension_updated,
@@ -1034,7 +1075,7 @@ mod golden_xdr {
             caller: golden_address(env, 122),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "d4595b7a44810fafd29f0ae29747a98fec65d8279f80f952b683c0b0e3e38d67"
+        "15ae36e08eeb3b8410f9595392ad2e4ebea7ff987522f894fa998f14ec7f4866"
     );
     golden_event!(
         golden_amount_limits_updated,
@@ -1048,7 +1089,7 @@ mod golden_xdr {
             caller: golden_address(env, 24),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "90b409a822dec4903f3df786ead64d2ccedd53f22c53cdefee9038f423def5f6"
+        "59d781fbbadbddc14ed090449df9e071b4c154551558a72cf34875746c259dd5"
     );
     golden_event!(
         golden_action_paused_event,
@@ -1059,7 +1100,7 @@ mod golden_xdr {
             caller: golden_address(env, 188),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "5f3e0049617e0306839639b8ea54d827cdd8bf93cb23c30b5cf3164fcc59f9d6"
+        "9496b57f98ef5ff465179b557a7e3697c0725f7d3eeb6b01253d44863ee5a410"
     );
     golden_event!(
         golden_action_unpaused_event,
@@ -1070,7 +1111,7 @@ mod golden_xdr {
             caller: golden_address(env, 3),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "c640b62f59db815b5999a5af5753be3b5d5a16644a485d8a1de27b72da90d9dc"
+        "4902b47d82e405b050acefcd5d92cf333fea108b50144ac716eb0f60542cac68"
     );
     golden_event!(
         golden_resolver_approved,
@@ -1081,7 +1122,7 @@ mod golden_xdr {
             caller: golden_address(env, 1),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "6c0a2076ca2392910f4eecab15494ef17cd714bb5c5771ab829a21fcc257b511"
+        "8db2f3ec0404b0c3d25001569fc5001f776c8a78c2345ad9f79a50c5942d2d3e"
     );
     golden_event!(
         golden_resolver_removed,
@@ -1092,7 +1133,7 @@ mod golden_xdr {
             caller: golden_address(env, 187),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "2a87c87610868e33255f38ce53aa141de46d2c5f313af41f75322fc17fbe6532"
+        "4848b4f6d14ce4a3025c19cef248c1145238b71e0410cd440c92af6d22a67c8b"
     );
     golden_event!(
         golden_resolver_strict_updated,
@@ -1104,7 +1145,7 @@ mod golden_xdr {
             caller: golden_address(env, 198),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "7f10317fad6133a84621c68cd9d949a109751a71a96b7e4492e9b0ba2566e75f"
+        "ebdc9f0ea3341897f1b3f83f84ec67d6d21883905378860b54f98f2ed8d773ab"
     );
     golden_event!(
         golden_fee_collector_updated,
@@ -1115,7 +1156,7 @@ mod golden_xdr {
             new_collector: golden_address(env, 81),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "f8b76a1c3eb7e4825aedd8c331c04f57d72be63a17dd9b6814487bd679992d42"
+        "75e4471ef554a867a9b9f541e665d983131418f5d895f4e120362e4bf233523a"
     );
     golden_event!(
         golden_fee_collector_pending,
@@ -1126,7 +1167,7 @@ mod golden_xdr {
             pending_collector: golden_address(env, 64),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "767fdc3b9884a173fd15847a0296be8241120066331677af4e200b28432a8360"
+        "8ac9e990744acf638e252f5592c08374cc17f031403581e004171e96f70002ff"
     );
     golden_event!(
         golden_fee_collector_accepted,
@@ -1137,7 +1178,7 @@ mod golden_xdr {
             new_collector: golden_address(env, 81),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "f3f9f42908d9e42ee4cd70d349ac37ff700e411682918592445368a65fa88b2f"
+        "cfc7dbfaa90dba0f8067fbb419aa35b7a7452093503641c47cb3a06aeabaaca3"
     );
     golden_event!(
         golden_treasury_pending,
@@ -1148,7 +1189,7 @@ mod golden_xdr {
             pending_treasury: golden_address(env, 107),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "2b49ea10b24fa9c56ed48a9ef48981898e3733957c702a1f7b8abf3ae58273b9"
+        "932dfbb4525599f9e95076084867d3074131147bb20cfcd5ea932135c244659d"
     );
     golden_event!(
         golden_treasury_accepted,
@@ -1159,7 +1200,7 @@ mod golden_xdr {
             new_treasury: golden_address(env, 1),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "f80bc049c55e80d0e41fe659f55e06c33d7c1f0735a4d933fc7d179b72f296b5"
+        "c4047777e506f8e9422edb7f09a6cd4e47aeeb1a8bc77edb48205e5e7c69d9d3"
     );
     golden_event!(
         golden_emergency_drain,
@@ -1172,7 +1213,7 @@ mod golden_xdr {
             amount: 1_000_000_i128,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "ac1fa59cc54097a24b8891a437310c4b7ebaf6ce05f9557a771084ea77d8bf90"
+        "799d96dcd8234604ed018d5534caf2e4ac4376c2f4ee7d4f75a1c92044115b16"
     );
     golden_event!(
         golden_emergency_drain_blocked,
@@ -1182,7 +1223,7 @@ mod golden_xdr {
             escrow_id: 7_u64,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "1da2b6316f5225768d7ceabb08034827e9f5cb366cd8f2942de3468273ec0c54"
+        "288163061e683ebf51da5cb35a76cae68cb3a0e4e778bae67ea97ffde35f09ac"
     );
     golden_event!(
         golden_delivery_proposed,
@@ -1193,7 +1234,7 @@ mod golden_xdr {
             proposed_at: 1_700_005_000_u64,
             unlock_at: 1_700_010_000_u64
         },
-        "f593283bcd9e1686f8b67b28f9e7a5294e4873fe23f918a7d2854c17bf77c973"
+        "9963870ff56da114ed86a79a81df741a441f9cdb8c3c503b944266ad24d7955b"
     );
     golden_event!(
         golden_delivery_proposal_cancelled,
@@ -1203,7 +1244,7 @@ mod golden_xdr {
             escrow_id: 7_u64,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "1da2b6316f5225768d7ceabb08034827e9f5cb366cd8f2942de3468273ec0c54"
+        "288163061e683ebf51da5cb35a76cae68cb3a0e4e778bae67ea97ffde35f09ac"
     );
     golden_event!(
         golden_pending_expiry_clear,
@@ -1213,7 +1254,7 @@ mod golden_xdr {
             escrow_id: 7_u64,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "1da2b6316f5225768d7ceabb08034827e9f5cb366cd8f2942de3468273ec0c54"
+        "288163061e683ebf51da5cb35a76cae68cb3a0e4e778bae67ea97ffde35f09ac"
     );
     golden_event!(
         golden_timelock_queued,
@@ -1225,7 +1266,7 @@ mod golden_xdr {
             queued_at: 1_700_005_000_u64,
             ready_at: 1_700_020_000_u64
         },
-        "9406155028551bc673dd1c2fd620cd9974529efc6a2316371d45f1713ffbdcfd"
+        "8a58527cea38f6fe9c4253975861345d1ebfee8a6c37a69e99ca4d8235ec5f33"
     );
     golden_event!(
         golden_timelock_executed,
@@ -1238,7 +1279,7 @@ mod golden_xdr {
             params: golden_params(env),
             executed_at: GOLDEN_TIMESTAMP
         },
-        "9b4bc1b559582cb0fb6013cc492676cc907079bbae4bf7f24973d51908fe4430"
+        "bce6d085acafe5bf76a60890100bd4418c1adb482e483c577420b1b6d16e9b40"
     );
     golden_event!(
         golden_timelock_cancelled,
@@ -1250,7 +1291,7 @@ mod golden_xdr {
             canceller: golden_address(env, 37),
             cancelled_at: GOLDEN_TIMESTAMP
         },
-        "9f474291c0acda794b6fbe9db95c247777ef61f340901aeb28067ee1347c185d"
+        "f0e506a78114ab0a48117594378e3fbcc21c06da6c7d30e27ef95ac61c6f8a13"
     );
     golden_event!(
         golden_timelock_cancellation_reason,
@@ -1262,7 +1303,7 @@ mod golden_xdr {
             reason: Symbol::new(env, "golden_reason"),
             cancelled_at: GOLDEN_TIMESTAMP
         },
-        "a4ffcf6f7e34692435753e3f9bceca8d1b33a6b8fe53e4046a2b6f79a0d2991c"
+        "99b39d9b4dc8acd7f13aced2e2ffd951f12097a8c795e235e25333e9bf85dcc7"
     );
     golden_event!(
         golden_max_appeals_updated,
@@ -1273,7 +1314,7 @@ mod golden_xdr {
             new_max: 9_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "bf6ed6dd29b40fb14e31c6d90a035ab74c0441b6c12160c226911cb5cf381c17"
+        "3988e63b5ba6b66b9fc5076fefc1f96bb7bfc628414e34f67a8fe074e947152b"
     );
     golden_event!(
         golden_max_basket_size_updated,
@@ -1284,7 +1325,7 @@ mod golden_xdr {
             new_max: 9_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "bf6ed6dd29b40fb14e31c6d90a035ab74c0441b6c12160c226911cb5cf381c17"
+        "3988e63b5ba6b66b9fc5076fefc1f96bb7bfc628414e34f67a8fe074e947152b"
     );
     golden_event!(
         golden_recovery_withdraw,
@@ -1297,7 +1338,7 @@ mod golden_xdr {
             amount: 1_000_000_i128,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "362d283bb963403534294af393dcd788356fb5a10e591dc6fc0f14749bc90c9d"
+        "be7618852dcce78837d81d9e4b6cd11b3d8cb9cd0f380848672df7a906791f1e"
     );
     golden_event!(
         golden_timelock_delay_updated,
@@ -1309,7 +1350,7 @@ mod golden_xdr {
             caller: golden_address(env, 153),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "f1351704eb972d88bdd8a031b71d438a7d5b2f3ac69d0fc0a428e02d153a9bdd"
+        "dde3899114220266781319474bacab0b2ecf4cf9f8d0fb75efa6adb7061f08d2"
     );
     golden_event!(
         golden_appeal_fee_updated,
@@ -1320,7 +1361,7 @@ mod golden_xdr {
             new_fee_bps: 12_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "c3766afb39438a5ca4645b9f3a9225dbcaa1c250dbbac33be40956c61a97e3d4"
+        "84ccdd6c1d6763099856f2e40da05c52bab8cd1ab107cacebaa0b63cc451cfa9"
     );
     golden_event!(
         golden_recovery_mode_updated,
@@ -1331,7 +1372,7 @@ mod golden_xdr {
             caller: golden_address(env, 26),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "c4771f83a4a56a798eeeed00254ba7b8bb4616087a532575adc941d53cf846d0"
+        "c9c3b50bba0b497f63100b85a11236c873c951619559662f0ae668fbce090cb5"
     );
     golden_event!(
         golden_accumulated_fees_claimed,
@@ -1343,6 +1384,6 @@ mod golden_xdr {
             amount: 1_000_000_i128,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "70e72bf3d739a08a61b255421990ca6ba8449e844744bb899296dd491359f95b"
+        "78b460088fb4e21b58cc9f5612df4fef547f482ec7330fdb82a7614126b73e6d"
     );
 }

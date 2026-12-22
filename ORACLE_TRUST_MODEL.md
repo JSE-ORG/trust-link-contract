@@ -68,8 +68,13 @@ and the implemented escape hatches in the [`tally_votes` comments in
 [`contracts/escrow/src/types.rs`](contracts/escrow/src/types.rs):
 
 1. **`resolve_deadlocked_dispute`** — once a dispute has been split (threshold not met)
-   for `DISPUTE_DEADLOCK_WINDOW`, anyone may trigger simple-majority fallback
-   (`tally_votes_majority`).
+   for `DISPUTE_DEADLOCK_WINDOW`, anyone may trigger the weighted fallback
+   (`tally_votes_deadlock`): `Release` counts as seller weight `10_000`,
+   `Refund` as `0`, and `Split(bps)` as `bps`; the integer average maps back to
+   `Release`/`Refund` on a unanimous lean or `Split(avg)` otherwise, and the
+   ruling is marked with the canonical `DEADLOCK` resolution reason. The
+   fallback also runs *before* the window elapses once every committee member
+   has voted, since no further vote can change the outcome.
 2. **`claim_dispute_timeout`** — if the dispute stays unresolved past the admin-configured
    `DisputeTimeout`, either party can claim a forced `Refund`.
 

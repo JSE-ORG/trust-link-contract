@@ -49,7 +49,7 @@ import {
 } from "./types.js";
 
 const MINIMUM_SCHEMA_VERSION = 1;
-const SUPPORTED_SCHEMA_VERSION = 6;
+const SUPPORTED_SCHEMA_VERSION = 7;
 
 // ---------------------------------------------------------------------------
 // Entry point
@@ -88,7 +88,9 @@ export async function processEvent(client: pg.PoolClient, event: RawEvent): Prom
     case "Escrow:Canceled":
       return applyEscrowCancelled(client, event);
     case "Escrow:Released":
-      return applyAutoReleased(client, event);
+      // Starting in v7, auto-release also emits the canonical completion event.
+      if (version < 7) return applyAutoReleased(client, event);
+      return;
     case "Dispute:Raised":
       return applyDisputeRaised(client, event);
     case "Dispute:Resolved":
@@ -103,6 +105,9 @@ export async function processEvent(client: pg.PoolClient, event: RawEvent): Prom
       return applyRefundRequested(client, event);
     case "Refund:Approved":
       return applyRefundApproved(client, event);
+    case "Basket:Settled":
+      // The ingestion log retains token transfers without changing the escrow row.
+      return;
     case "Basket:Created":
       return applyBasketCreated(client, event);
     case "Resolver:Voted":

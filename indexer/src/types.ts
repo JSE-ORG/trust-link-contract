@@ -212,6 +212,12 @@ export interface EscrowCompletedPayload {
   amount: string;
   /** Protocol fee rate in basis points that was applied to `amount`. */
   fee_bps: number;
+  /** Present from schema version 7. */
+  release_type?: "Manual" | "Auto" | "CoSigned";
+  net_amount?: string;
+  protocol_fee?: string;
+  platform_fee?: string;
+  co_signed_payees?: number;
   timestamp: string | number;
   prev_state: string;
   new_state: string;
