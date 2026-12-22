@@ -533,6 +533,8 @@ fn test_direct_unpause_allowed_when_policy_disabled() {
 
     client.unpause_contract(&admin);
     assert!(!client.is_paused());
+}
+
 // ── #1237: granular pausing of administrative functions ─────────────────────
 
 mod admin_action_pausing {
@@ -687,5 +689,262 @@ mod admin_action_pausing {
         client.queue_upgrade(&admin, &wasm_hash);
         client.set_platform_fee(&admin, &30_u32);
         assert_eq!(client.get_platform_fee_bps(), 30);
+    }
+}
+
+// ── #1422: pause coverage across the dispute lifecycle ──────────────────────
+
+mod dispute_lifecycle_pause {
+    use super::{mint_tokens, setup_env};
+    use crate::{ContractError, EscrowClient, EscrowState, Payee, ResolutionType};
+    use soroban_sdk::{
+        testutils::{Address as _, Ledger as _},
+        Address, Bytes, BytesN, Env, IntoVal, String, Symbol, Vec,
+    };
+
+    struct Ctx {
+        env: Env,
+        client: EscrowClient<'static>,
+        contract_id: Address,
+        admin: Address,
+        seller: Address,
+        buyer: Address,
+        resolver: Address,
+        token: Address,
+    }
+
+    /// Registered, initialized contract plus parties; no escrow yet.
+    fn ctx() -> Ctx {
+        let (env, admin, seller, buyer, resolver, token, contract_id) = setup_env();
+        let client = EscrowClient::new(&env, &contract_id);
+        Ctx {
+            env,
+            client,
+            contract_id,
+            admin,
+            seller,
+            buyer,
+            resolver,
+            token,
+        }
+    }
+
+    /// Single-resolver escrow in `Disputed` (funded, shipped, disputed).
+    fn disputed(ctx: &Ctx) -> u64 {
+        let mut payees = Vec::new(&ctx.env);
+        payees.push_back(Payee {
+            address: ctx.seller.clone(),
+            bps: 10_000,
+        });
+        let id = ctx.client.create_escrow_8(
+            &payees.into_val(&ctx.env),
+            &None::<Address>,
+            &ctx.resolver,
+            &ctx.token,
+            &1_000_i128,
+            &0_u32,
+            &3600_u64,
+        );
+        mint_tokens(&ctx.env, &ctx.token, &ctx.buyer, 1_000);
+        ctx.client.fund_escrow(&id, &ctx.buyer);
+        ctx.client
+            .mark_shipped(&ctx.seller, &id, &String::from_str(&ctx.env, "TRACK-P"));
+        ctx.client.raise_dispute(
+            &ctx.buyer,
+            &id,
+            &Symbol::new(&ctx.env, "FRAUD"),
+            &Bytes::from_slice(&ctx.env, b"desc"),
+            &BytesN::from_array(&ctx.env, &[1u8; 32]),
+        );
+        id
+    }
+
+    /// Same escrow resolved once: `PendingFinalization`, appeal window open.
+    fn pending_finalization(ctx: &Ctx) -> u64 {
+        let id = disputed(ctx);
+        ctx.client
+            .resolve_dispute(&ctx.resolver, &id, &ResolutionType::Release);
+        assert_eq!(
+            ctx.client.get_escrow(&id).state,
+            EscrowState::PendingFinalization
+        );
+        id
+    }
+
+    /// 3-resolver escrow (threshold 2) deadlocked 1-1 past the deadlock window.
+    fn deadlocked(ctx: &Ctx) -> (u64, Address, Address) {
+        let r1 = Address::generate(&ctx.env);
+        let r2 = Address::generate(&ctx.env);
+        let mut resolvers = Vec::new(&ctx.env);
+        resolvers.push_back(ctx.resolver.clone());
+        resolvers.push_back(r1.clone());
+        resolvers.push_back(r2.clone());
+
+        let id = ctx.client.create_escrow_multi(
+            &ctx.seller,
+            &None::<Address>,
+            &resolvers,
+            &2,
+            &ctx.token,
+            &1_000_i128,
+            &0_u32,
+            &3600_u64,
+        );
+        mint_tokens(&ctx.env, &ctx.token, &ctx.buyer, 1_000);
+        ctx.client.fund_escrow(&id, &ctx.buyer);
+        ctx.client.raise_dispute(
+            &ctx.buyer,
+            &id,
+            &Symbol::new(&ctx.env, "OTHER"),
+            &Bytes::from_slice(&ctx.env, b"desc"),
+            &BytesN::from_array(&ctx.env, &[2u8; 32]),
+        );
+        // Split vote: 1 Release vs 1 Refund, threshold 2 unreachable.
+        ctx.client
+            .vote(&ctx.resolver, &id, &ResolutionType::Release);
+        ctx.client.vote(&r1, &id, &ResolutionType::Refund);
+
+        let disputed_at = ctx.client.get_dispute(&id).unwrap().disputed_at;
+        ctx.env
+            .ledger()
+            .set_timestamp(disputed_at + crate::DISPUTE_DEADLOCK_WINDOW + 1);
+        (id, r1, r2)
+    }
+
+    #[test]
+    fn global_pause_blocks_user_dispute_entry_points() {
+        let ctx = ctx();
+
+        // submit_dispute_evidence — escrow in Disputed.
+        let id = disputed(&ctx);
+        ctx.client.pause_contract(&ctx.admin);
+        let res = ctx.client.try_submit_dispute_evidence(
+            &ctx.buyer,
+            &id,
+            &BytesN::from_array(&ctx.env, &[3u8; 32]),
+            &Bytes::from_slice(&ctx.env, b"extra"),
+        );
+        assert_eq!(res, Err(Ok(ContractError::ContractPaused)));
+        ctx.client.unpause_contract(&ctx.admin);
+
+        // appeal_dispute — escrow in PendingFinalization.
+        let id = pending_finalization(&ctx);
+        ctx.client.pause_contract(&ctx.admin);
+        assert_eq!(
+            ctx.client.try_appeal_dispute(&ctx.buyer, &id),
+            Err(Ok(ContractError::ContractPaused))
+        );
+        ctx.client.unpause_contract(&ctx.admin);
+
+        // claim_dispute_timeout — Disputed past the timeout.
+        let id = disputed(&ctx);
+        let disputed_at = ctx.client.get_dispute(&id).unwrap().disputed_at;
+        ctx.env
+            .ledger()
+            .set_timestamp(disputed_at + crate::DEFAULT_DISPUTE_TIMEOUT);
+        ctx.client.pause_contract(&ctx.admin);
+        assert_eq!(
+            ctx.client.try_claim_dispute_timeout(&ctx.buyer, &id),
+            Err(Ok(ContractError::ContractPaused))
+        );
+        ctx.client.unpause_contract(&ctx.admin);
+
+        // resolve_deadlocked_dispute — split votes past the deadlock window.
+        let (id, _r1, _r2) = deadlocked(&ctx);
+        ctx.client.pause_contract(&ctx.admin);
+        assert_eq!(
+            ctx.client.try_resolve_deadlocked_dispute(&id),
+            Err(Ok(ContractError::ContractPaused))
+        );
+        ctx.client.unpause_contract(&ctx.admin);
+
+        // Sanity: with the pause lifted the deadlock fallback succeeds.
+        assert!(ctx.client.try_resolve_deadlocked_dispute(&id).is_ok());
+    }
+
+    #[test]
+    fn global_pause_does_not_block_admin_recovery_paths() {
+        let ctx = ctx();
+
+        // cancel_pending_finalization / admin_cancel_finalization stay live so
+        // governance can refund a stuck PendingFinalization escrow mid-incident.
+        let id = pending_finalization(&ctx);
+        ctx.client.pause_contract(&ctx.admin);
+        assert!(ctx.client.is_paused());
+        ctx.client.cancel_pending_finalization(&ctx.admin, &id);
+        assert_eq!(ctx.client.get_escrow(&id).state, EscrowState::Refunded);
+    }
+
+    #[test]
+    fn global_pause_does_not_block_sanction_resolver() {
+        let ctx = ctx();
+
+        let mut payees = Vec::new(&ctx.env);
+        payees.push_back(Payee {
+            address: ctx.seller.clone(),
+            bps: 10_000,
+        });
+        let id = ctx.client.create_escrow_8(
+            &payees.into_val(&ctx.env),
+            &None::<Address>,
+            &ctx.resolver,
+            &ctx.token,
+            &1_000_i128,
+            &0_u32,
+            &3600_u64,
+        );
+
+        let replacement = Address::generate(&ctx.env);
+        ctx.client.add_approved_resolver(&ctx.admin, &replacement);
+
+        ctx.client.pause_contract(&ctx.admin);
+        ctx.client.sanction_resolver(&ctx.admin, &id, &replacement);
+        let escrow = ctx.client.get_escrow(&id);
+        assert!(escrow.resolvers.contains(&replacement));
+    }
+
+    #[test]
+    fn per_action_pause_blocks_only_targeted_dispute_function() {
+        let ctx = ctx();
+
+        // Pause only appeal_dispute: it fails, but other dispute flows on a
+        // Disputed escrow are unaffected.
+        let id = pending_finalization(&ctx);
+        ctx.client
+            .pause_action(&ctx.admin, &Symbol::new(&ctx.env, "appeal_dispute"));
+        assert_eq!(
+            ctx.client.try_appeal_dispute(&ctx.buyer, &id),
+            Err(Ok(ContractError::ContractPaused))
+        );
+
+        // Admin recovery is a different action symbol — still allowed.
+        ctx.client.cancel_pending_finalization(&ctx.admin, &id);
+        assert_eq!(ctx.client.get_escrow(&id).state, EscrowState::Refunded);
+    }
+
+    #[test]
+    fn per_action_pause_on_claim_timeout_leaves_evidence_flow_open() {
+        let ctx = ctx();
+
+        let id = disputed(&ctx);
+        let disputed_at = ctx.client.get_dispute(&id).unwrap().disputed_at;
+        ctx.env
+            .ledger()
+            .set_timestamp(disputed_at + crate::DEFAULT_DISPUTE_TIMEOUT);
+
+        ctx.client
+            .pause_action(&ctx.admin, &Symbol::new(&ctx.env, "claim_dispute_timeout"));
+        assert_eq!(
+            ctx.client.try_claim_dispute_timeout(&ctx.buyer, &id),
+            Err(Ok(ContractError::ContractPaused))
+        );
+        // submit_dispute_evidence is not paused and still works.
+        ctx.client.submit_dispute_evidence(
+            &ctx.buyer,
+            &id,
+            &BytesN::from_array(&ctx.env, &[4u8; 32]),
+            &Bytes::from_slice(&ctx.env, b"still allowed"),
+        );
+        assert_eq!(ctx.client.get_dispute_evidence(&id).len(), 1);
     }
 }

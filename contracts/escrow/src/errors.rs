@@ -25,10 +25,11 @@ pub enum ContractError {
     EscrowHasNoBuyer = 8,
     /// Returned when auto-release is attempted before the configured shipping window has elapsed.
     ShippingWindowNotElapsed = 9,
-    /// Returned by `raise_dispute` when `evidence_hash` is the all-zero digest
-    /// (`[0u8; 32]`). A dispute must carry a non-zero evidence commitment (for
-    /// example a SHA-256 digest). Wrong-length digests are still rejected by
-    /// the host before the call runs, because the parameter is `BytesN<32>`.
+    /// Returned by `raise_dispute` and `submit_dispute_evidence` when
+    /// `evidence_hash` is the all-zero digest (`[0u8; 32]`). A dispute must
+    /// carry a non-zero evidence commitment (for example a SHA-256 digest).
+    /// Wrong-length digests are still rejected by the host before the call
+    /// runs, because the parameter is `BytesN<32>`.
     InvalidEvidenceHash = 10,
     /// Returned when a dispute record is missing for the requested escrow.
     DisputeNotFound = 11,
@@ -50,7 +51,7 @@ pub enum ContractError {
     SameAddress = 19,
     /// Returned when an escrow amount exceeds the maximum allowed limit.
     AmountExceedsMaximum = 20,
-    /// Returned when a tracking ID is empty or otherwise invalid for shipment.
+    /// Returned when a tracking ID is empty, whitespace-only, or contains control characters.
     InvalidTrackingId = 21,
     /// Returned when auto-release is attempted before delivery has been recorded.
     DeliveryNotRecorded = 22,
@@ -198,14 +199,27 @@ pub enum ContractError {
     /// [`ContractError::ConflictingRoles`] so telemetry can tell a duplicate
     /// resolver apart from a resolver colliding with the seller or buyer.
     DuplicateResolver = 80,
-    /// Returned when `unpause_contract` is called directly while
-    /// `GLOBAL_CONFIG_FLAG_TIMELOCKED_UNPAUSE_ONLY` is set. The caller must
-    /// use `queue_unpause_contract` → `execute_unpause_contract` instead.
-    DirectUnpauseBlocked = 81,
-    /// Returned when a `ResolutionType::Split(bps)` resolution carries a
-    /// payee share greater than `BASIS_POINTS` (`10_000`).
-    InvalidSplitBps = 81,
     /// Returned by `submit_dispute_evidence` when the escrow's evidence log
     /// already holds `MAX_EVIDENCE_ENTRIES` entries.
     EvidenceLimitReached = 81,
+    /// Returned when `unpause_contract` is called directly while
+    /// `GLOBAL_CONFIG_FLAG_TIMELOCKED_UNPAUSE_ONLY` is set. The caller must
+    /// use `queue_unpause_contract` → `execute_unpause_contract` instead.
+    DirectUnpauseBlocked = 82,
+    /// Returned when a `ResolutionType::Split(bps)` resolution carries a
+    /// payee share greater than `BASIS_POINTS` (`10_000`).
+    InvalidSplitBps = 83,
+    /// Returned when a value exists under `DataKey::Escrow` or
+    /// `DataKey::Dispute` but cannot be deserialized into its expected
+    /// storage shape — i.e. the payload is present but corrupt or written by
+    /// an incompatible layout. Distinct from `EscrowNotFound`/`DisputeNotFound`,
+    /// which are reserved for keys that do not exist at all, so monitoring
+    /// and indexers do not mistake schema corruption for a missing record
+    /// (issue #1410).
+    StorageDecodeError = 84,
+    /// Returned by `appeal_dispute` when the appeal window
+    /// (`resolved_at + APPEAL_WINDOW`) has already elapsed (issue #1415).
+    /// Distinct from `DisputeWindowStillOpen`, which covers dispute-window
+    /// timing on `raise_dispute`/`confirm_delivery`.
+    AppealWindowClosed = 85,
 }

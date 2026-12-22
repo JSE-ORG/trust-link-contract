@@ -7,7 +7,7 @@ This document details the events emitted by the Soroban TrustLink Escrow contrac
 Every event payload carries a `schema_version: u32` field whose value is the
 `EVENT_SCHEMA_VERSION` constant defined in `contracts/escrow/src/events.rs`.
 
-**Current version: `1`**
+**Current version: `5`**
 
 Indexers and consumers **must** read `schema_version` before decoding the rest
 of the payload.  A version mismatch means the XDR field layout has changed and
@@ -18,6 +18,8 @@ the consumer needs to be updated before it can safely decode the event.
 | Version | Change summary |
 |---------|---------------|
 | 1 | Initial versioned schema — `schema_version` field added to all event structs. |
+| 2–4 | Historical increments not individually recorded in this table. |
+| 5 | `EscrowCompleted` gains `co_signed_payees` (number of payees that co-signed a `co_signed_release`; `0` for other completion paths). |
 
 **Rules for contributors:**
 
@@ -52,6 +54,14 @@ By placing relevant addresses in the topics, indexers can filter directly for ev
 - **admin_rotated**: 
   - Topics: `["Admin", "Rotated"]`
   - Payload: `AdminRotated` `{ schema_version, old_admin, new_admin, timestamp }`
+- **admin_pending**:
+  - Topics: `["Admin", "Pending"]`
+  - Payload: `AdminPending` `{ schema_version, old_admin, pending_admin, timestamp }`
+  - Emitted by `set_pending_admin`; ownership does not change until the pending address accepts.
+- **admin_accepted**:
+  - Topics: `["Admin", "Accepted"]`
+  - Payload: `AdminAccepted` `{ schema_version, old_admin, new_admin, timestamp }`
+  - Emitted by `accept_admin`, immediately before `admin_rotated`.
 - **contract_paused**: 
   - Topics: `["Contract", "Paused", admin]`
   - Payload: `ContractPausedEvent` `{ schema_version, admin, timestamp }`
@@ -121,7 +131,13 @@ By placing relevant addresses in the topics, indexers can filter directly for ev
   - Payload: `DeliveryRecorded` `{ schema_version, escrow_id, delivered_at }`
 - **escrow_completed**: 
   - Topics: `["Escrow", "Completed", recipient]`
-  - Payload: `EscrowCompleted` `{ schema_version, escrow_id, recipient, amount, fee_bps, timestamp }`
+  - Payload: `EscrowCompleted` `{ schema_version, escrow_id, recipient, amount, fee_bps, co_signed_payees, timestamp }`
+  - Notes: `recipient` is the primary payee (`payees[0]`). Multi-payee net splits are not itemised in this payload; use `calculate_multi_payee_allocations` or per-payee token transfer events. Secondary payees whose floored share is zero receive no transfer.
+  - `co_signed_payees` is the number of payees that co-signed a `co_signed_release` (`0` for other completion paths such as `confirm_delivery`).
+- **payee_share_skipped** (diagnostic):
+  - Topics: `["Payee", "Skip", payee]`
+  - Payload: `PayeeShareSkipped` `{ schema_version, escrow_id, payee, bps, net_pool, timestamp }`
+  - Emitted when a secondary payee's share rounds to zero stroops during settlement; dust stays with the primary payee.
 - **auto_released**: 
   - Topics: `["Escrow", "Released", seller]`
   - Payload: `AutoReleased` `{ schema_version, escrow_id, seller, amount, fee_bps, timestamp }`
@@ -148,6 +164,10 @@ By placing relevant addresses in the topics, indexers can filter directly for ev
 - **resolver_vote_recorded**:
   - Topics: `["resolver_vote_recorded"]`
   - Payload: `ResolverVoteRecorded` `{ schema_version, escrow_id, resolver, resolution, vote_count, threshold, voted_at }`
+- **resolver_rationale**:
+  - Topics: `["resolver_rationale"]`
+  - Payload: `ResolverVoteRationale` `{ schema_version, escrow_id, resolver, resolution, reason, memo }`
+  - Emitted alongside `resolver_vote_recorded` only when the voter supplied a reason or memo (issue #1413)
 
 ### Messaging & Refunds
 - **message_posted**:

@@ -2,8 +2,8 @@
 
 use crate::{ContractError, Escrow, EscrowClient, EscrowState, Payee};
 use soroban_sdk::{
-    testutils::{Address as _, Ledger as _},
-    token, Address, Env, IntoVal, String as SorobanString,
+    testutils::{Address as _, Events as _, Ledger as _},
+    token, Address, Env, IntoVal, String as SorobanString, Symbol, TryFromVal, Val,
 };
 
 fn setup(env: &Env) -> (EscrowClient<'static>, Address, Address, Address, Address) {
@@ -180,13 +180,16 @@ fn state_history_prunes_oldest_entries_beyond_cap() {
     // Push far more than MAX_STATE_HISTORY_ENTRIES (50) transitions directly,
     // alternating between two states, to simulate a high-churn escrow.
     env.as_contract(&client.address, || {
-        for i in 0..80u64 {
+        for i in 0..80u32 {
             let state = if i % 2 == 0 {
                 EscrowState::Disputed
             } else {
                 EscrowState::PendingFinalization
             };
-            crate::internal::append_state_history(&env, escrow_id, &state);
+            assert_eq!(
+                crate::internal::append_state_history(&env, escrow_id, &state),
+                i + 1
+            );
         }
     });
 
@@ -199,4 +202,78 @@ fn state_history_prunes_oldest_entries_beyond_cap() {
     // The most recent entry reflects the final appended transition.
     let newest = history.get(history.len() - 1).unwrap();
     assert_eq!(newest.0, EscrowState::PendingFinalization);
+}
+
+pub(crate) fn event_payload<T: TryFromVal<Env, Val>>(
+    env: &Env,
+    contract_id: &Address,
+    category: Symbol,
+    action: Symbol,
+) -> T {
+    let emitted = env.events().all().filter_by_contract(contract_id);
+    emitted
+        .events()
+        .iter()
+        .find_map(|event| {
+            let soroban_sdk::xdr::ContractEventBody::V0(body) = &event.body;
+            let [first, second] = body.topics.as_slice() else {
+                return None;
+            };
+            if Symbol::try_from_val(env, first).ok()? != category
+                || Symbol::try_from_val(env, second).ok()? != action
+            {
+                return None;
+            }
+            let data = Val::try_from_val(env, &body.data).ok()?;
+            T::try_from_val(env, &data).ok()
+        })
+        .expect("matching event was published")
+}
+
+pub(crate) fn transition_index(
+    env: &Env,
+    contract_id: &Address,
+    category: Symbol,
+    action: Symbol,
+) -> u32 {
+    let payload: soroban_sdk::Map<Symbol, Val> = event_payload(env, contract_id, category, action);
+    let index = payload.get(Symbol::new(env, "transition_index")).unwrap();
+    u32::try_from_val(env, &index).unwrap()
+}
+
+#[test]
+fn lifecycle_event_indexes_order_transitions_at_the_same_timestamp() {
+    use soroban_sdk::symbol_short;
+
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(1_000);
+    let (client, seller, resolver, token, _) = setup(&env);
+    let buyer = Address::generate(&env);
+    let amount = 1_000_i128;
+    token::StellarAssetClient::new(&env, &token).mint(&buyer, &amount);
+
+    let id = client.create_escrow_8(
+        &single_payee(&env, &seller).into_val(&env),
+        &Some(buyer.clone()),
+        &resolver,
+        &token,
+        &amount,
+        &0,
+        &3_600,
+    );
+    let index = |action| transition_index(&env, &client.address, symbol_short!("Escrow"), action);
+    assert_eq!(index(symbol_short!("Created")), 0);
+    client.fund_escrow(&id, &buyer);
+    assert_eq!(index(symbol_short!("Funded")), 1);
+    client.mark_shipped(&seller, &id, &SorobanString::from_str(&env, "TRACK-INDEX"));
+    assert_eq!(index(symbol_short!("Shipped")), 2);
+    client.confirm_delivery(&buyer, &id, &true);
+    assert_eq!(index(symbol_short!("Completed")), 3);
+
+    let history = client.get_state_history(&id);
+    assert_eq!(history.len(), 4);
+    for (_, timestamp) in history {
+        assert_eq!(timestamp, 1_000);
+    }
 }

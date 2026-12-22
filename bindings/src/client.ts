@@ -6,6 +6,7 @@ import {
   type ContractCall,
   type ContractSymbol,
   type DisputeData,
+  type EvidenceEntry,
   type EscrowData,
   type EscrowInput,
   type FeeConfig,
@@ -13,7 +14,9 @@ import {
   type Payee,
   type PublicContractConfig,
   type ResolutionType,
+  type TimelockProposal,
   type TokenEntry,
+  TimelockOperation,
 } from "./types.js";
 import { EscrowBatch } from "./batch.js";
 
@@ -44,7 +47,7 @@ type Call<T> = T | Promise<T>;
  * `void`; the transport surfaces contract errors as rejected calls.
  */
 export class EscrowClient {
-  constructor(private readonly transport: ContractTransport) {}
+  constructor(private readonly transport: ContractTransport) { }
 
   // ── Lifecycle & administration ──────────────────────────────────────────
 
@@ -54,6 +57,11 @@ export class EscrowClient {
    */
   get_version(): Call<number> {
     return this.transport.invoke("get_version", []);
+  }
+
+  /** Current on-chain storage schema version. Read-only. */
+  get_storage_version(): Call<number> {
+    return this.transport.invoke("get_storage_version", []);
   }
 
   /**
@@ -84,37 +92,279 @@ export class EscrowClient {
   }
 
   /**
-   * Transfers the admin role to `newAdmin`. Admin-only. Takes effect
-   * immediately — there is no acceptance step, so double-check the address.
+   * One-time strict bootstrap (#1293). Atomically initializes the contract with
+   * the token allowlist enabled from genesis and populated with `allowedTokens`.
+   */
+  initialize_with_allowlist(
+    admin: AddressLike,
+    feeCollector: AddressLike,
+    feeBps: number,
+    allowedTokens: readonly AddressLike[],
+  ): Call<void> {
+    return this.transport.invoke("initialize_with_allowlist", [
+      admin,
+      feeCollector,
+      feeBps,
+      allowedTokens,
+    ]);
+  }
+
+  /**
+   * @deprecated Test and `testutils` builds only. Production admin rotation
+   * uses {@link queue_set_admin} followed by {@link execute_set_admin} after
+   * the timelock delay.
    */
   set_admin(newAdmin: AddressLike): Call<void> {
     return this.transport.invoke("set_admin", [newAdmin]);
   }
 
   /**
-   * Replaces the contract's Wasm with the code identified by `newWasmHash`
-   * (a 32-byte hash already uploaded to the network). Admin-only; `caller`
-   * must be the current admin and authorize the call.
+   * Replaces the contract's Wasm with the code identified by `newWasmHash`.
    *
-   * @param caller - The admin address, which must sign the transaction.
-   * @param newWasmHash - 32-byte hash of the uploaded replacement Wasm.
+   * @deprecated Test and `testutils` builds only. Production upgrades use
+   * {@link queue_upgrade} followed by {@link execute_upgrade} after the
+   * timelock delay.
    */
   upgrade(caller: AddressLike, newWasmHash: Bytes32): Call<void> {
     return this.transport.invoke("upgrade", [caller, newWasmHash]);
   }
 
+  // ── Timelocked administration ──────────────────────────────────────────
+
+  /** Queue an admin rotation; the new admin must accept after the delay. */
+  queue_set_admin(caller: AddressLike, newAdmin: AddressLike): Call<void> {
+    return this.transport.invoke("queue_set_admin", [caller, newAdmin]);
+  }
+
+  /** Execute a previously queued admin rotation after its timelock elapses. */
+  execute_set_admin(caller: AddressLike, newAdmin: AddressLike): Call<void> {
+    return this.transport.invoke("execute_set_admin", [caller, newAdmin]);
+  }
+
+  /** Queue a contract Wasm upgrade using its uploaded 32-byte hash. */
+  queue_upgrade(caller: AddressLike, newWasmHash: Bytes32): Call<void> {
+    return this.transport.invoke("queue_upgrade", [caller, newWasmHash]);
+  }
+
+  /** Execute a previously queued contract Wasm upgrade. */
+  execute_upgrade(caller: AddressLike, newWasmHash: Bytes32): Call<void> {
+    return this.transport.invoke("execute_upgrade", [caller, newWasmHash]);
+  }
+
+  /** Cancel a pending proposal using its {@link TimelockOperation} code. */
+  cancel_timelock_op(caller: AddressLike, operation: TimelockOperation): Call<void> {
+    return this.transport.invoke("cancel_timelock_op", [caller, operation]);
+  }
+
+  /** Read a queued proposal by operation; returns `null` when none is pending. */
+  get_timelock_op(operation: TimelockOperation): Call<TimelockProposal | null> {
+    return this.transport.invoke("get_timelock_op", [operation]);
+  }
+
+  queue_set_arbitration_fee(caller: AddressLike, feeBps: number): Call<void> {
+    return this.transport.invoke("queue_set_arbitration_fee", [caller, feeBps]);
+  }
+
+  execute_set_arbitration_fee(caller: AddressLike, feeBps: number): Call<void> {
+    return this.transport.invoke("execute_set_arbitration_fee", [caller, feeBps]);
+  }
+
+  queue_set_platform_fee(caller: AddressLike, feeBps: number): Call<void> {
+    return this.transport.invoke("queue_set_platform_fee", [caller, feeBps]);
+  }
+
+  execute_set_platform_fee(caller: AddressLike, feeBps: number): Call<void> {
+    return this.transport.invoke("execute_set_platform_fee", [caller, feeBps]);
+  }
+
+  /** Propose a treasury address; it must call {@link accept_treasury}. */
+  queue_set_treasury(caller: AddressLike, treasury: AddressLike): Call<void> {
+    return this.transport.invoke("queue_set_treasury", [caller, treasury]);
+  }
+
+  execute_set_treasury(caller: AddressLike, treasury: AddressLike): Call<void> {
+    return this.transport.invoke("execute_set_treasury", [caller, treasury]);
+  }
+
+  /** Propose a fee collector address; it must call {@link accept_fee_collector}. */
+  queue_set_fee_collector(caller: AddressLike, newCollector: AddressLike): Call<void> {
+    return this.transport.invoke("queue_set_fee_collector", [caller, newCollector]);
+  }
+
+  execute_set_fee_collector(caller: AddressLike, newCollector: AddressLike): Call<void> {
+    return this.transport.invoke("execute_set_fee_collector", [caller, newCollector]);
+  }
+
+  queue_set_ttl_extension(caller: AddressLike, ledgers: number): Call<void> {
+    return this.transport.invoke("queue_set_ttl_extension", [caller, ledgers]);
+  }
+
+  execute_set_ttl_extension(caller: AddressLike, ledgers: number): Call<void> {
+    return this.transport.invoke("execute_set_ttl_extension", [caller, ledgers]);
+  }
+
+  queue_set_amount_limits(caller: AddressLike, minAmount: bigint, maxAmount: bigint): Call<void> {
+    return this.transport.invoke("queue_set_amount_limits", [caller, minAmount, maxAmount]);
+  }
+
+  execute_set_amount_limits(caller: AddressLike, minAmount: bigint, maxAmount: bigint): Call<void> {
+    return this.transport.invoke("execute_set_amount_limits", [caller, minAmount, maxAmount]);
+  }
+
+  queue_add_approved_resolver(caller: AddressLike, resolver: AddressLike): Call<void> {
+    return this.transport.invoke("queue_add_approved_resolver", [caller, resolver]);
+  }
+
+  execute_add_approved_resolver(caller: AddressLike, resolver: AddressLike): Call<void> {
+    return this.transport.invoke("execute_add_approved_resolver", [caller, resolver]);
+  }
+
+  queue_remove_approved_resolver(caller: AddressLike, resolver: AddressLike): Call<void> {
+    return this.transport.invoke("queue_remove_approved_resolver", [caller, resolver]);
+  }
+
+  execute_remove_approved_resolver(caller: AddressLike, resolver: AddressLike): Call<void> {
+    return this.transport.invoke("execute_remove_approved_resolver", [caller, resolver]);
+  }
+
+  queue_set_resolver_strict(caller: AddressLike, strict: boolean): Call<void> {
+    return this.transport.invoke("queue_set_resolver_strict", [caller, strict]);
+  }
+
+  execute_set_resolver_strict(caller: AddressLike, strict: boolean): Call<void> {
+    return this.transport.invoke("execute_set_resolver_strict", [caller, strict]);
+  }
+
+  queue_set_allowlist_enabled(caller: AddressLike, enabled: boolean): Call<void> {
+    return this.transport.invoke("queue_set_allowlist_enabled", [caller, enabled]);
+  }
+
+  execute_set_allowlist_enabled(caller: AddressLike, enabled: boolean): Call<void> {
+    return this.transport.invoke("execute_set_allowlist_enabled", [caller, enabled]);
+  }
+
+  queue_add_allowed_token(caller: AddressLike, token: AddressLike): Call<void> {
+    return this.transport.invoke("queue_add_allowed_token", [caller, token]);
+  }
+
+  execute_add_allowed_token(caller: AddressLike, token: AddressLike): Call<void> {
+    return this.transport.invoke("execute_add_allowed_token", [caller, token]);
+  }
+
+  queue_remove_allowed_token(caller: AddressLike, token: AddressLike): Call<void> {
+    return this.transport.invoke("queue_remove_allowed_token", [caller, token]);
+  }
+
+  execute_remove_allowed_token(caller: AddressLike, token: AddressLike): Call<void> {
+    return this.transport.invoke("execute_remove_allowed_token", [caller, token]);
+  }
+
+  queue_pause_contract(caller: AddressLike): Call<void> {
+    return this.transport.invoke("queue_pause_contract", [caller]);
+  }
+
+  execute_pause_contract(caller: AddressLike): Call<void> {
+    return this.transport.invoke("execute_pause_contract", [caller]);
+  }
+
+  queue_unpause_contract(caller: AddressLike): Call<void> {
+    return this.transport.invoke("queue_unpause_contract", [caller]);
+  }
+
+  execute_unpause_contract(caller: AddressLike): Call<void> {
+    return this.transport.invoke("execute_unpause_contract", [caller]);
+  }
+
+  queue_set_max_appeals(caller: AddressLike, maxAppeals: number): Call<void> {
+    return this.transport.invoke("queue_set_max_appeals", [caller, maxAppeals]);
+  }
+
+  execute_set_max_appeals(caller: AddressLike, maxAppeals: number): Call<void> {
+    return this.transport.invoke("execute_set_max_appeals", [caller, maxAppeals]);
+  }
+
+  queue_set_max_basket_size(caller: AddressLike, maxBasketSize: number): Call<void> {
+    return this.transport.invoke("queue_set_max_basket_size", [caller, maxBasketSize]);
+  }
+
+  execute_set_max_basket_size(caller: AddressLike, maxBasketSize: number): Call<void> {
+    return this.transport.invoke("execute_set_max_basket_size", [caller, maxBasketSize]);
+  }
+
+  queue_set_appeal_fee(caller: AddressLike, feeBps: number): Call<void> {
+    return this.transport.invoke("queue_set_appeal_fee", [caller, feeBps]);
+  }
+
+  execute_set_appeal_fee(caller: AddressLike, feeBps: number): Call<void> {
+    return this.transport.invoke("execute_set_appeal_fee", [caller, feeBps]);
+  }
+
+  queue_set_timelock_delay(caller: AddressLike, delaySeconds: bigint): Call<void> {
+    return this.transport.invoke("queue_set_timelock_delay", [caller, delaySeconds]);
+  }
+
+  execute_set_timelock_delay(caller: AddressLike, delaySeconds: bigint): Call<void> {
+    return this.transport.invoke("execute_set_timelock_delay", [caller, delaySeconds]);
+  }
+
+  /** Accept a pending fee collector change as the proposed address. */
+  accept_fee_collector(caller: AddressLike): Call<void> {
+    return this.transport.invoke("accept_fee_collector", [caller]);
+  }
+
+  /** Accept a pending treasury change as the proposed address. */
+  accept_treasury(caller: AddressLike): Call<void> {
+    return this.transport.invoke("accept_treasury", [caller]);
+  }
+
+  /** Current treasury address, or a rejected call if no treasury is configured. */
+  get_treasury(): Call<AddressLike> {
+    return this.transport.invoke("get_treasury", []);
+  }
+
+  /** Admin emergency replacement for a resolver on an existing escrow. */
+  sanction_resolver(
+    caller: AddressLike,
+    escrowId: bigint,
+    replacementResolver: AddressLike,
+  ): Call<void> {
+    return this.transport.invoke("sanction_resolver", [caller, escrowId, replacementResolver]);
+  }
+
+  enable_recovery_mode(caller: AddressLike): Call<void> {
+    return this.transport.invoke("enable_recovery_mode", [caller]);
+  }
+
+  disable_recovery_mode(caller: AddressLike): Call<void> {
+    return this.transport.invoke("disable_recovery_mode", [caller]);
+  }
+
+  recovery_withdraw(caller: AddressLike, escrowId: bigint): Call<void> {
+    return this.transport.invoke("recovery_withdraw", [caller, escrowId]);
+  }
+
+  claim_accumulated_fees(caller: AddressLike, token: AddressLike): Call<bigint> {
+    return this.transport.invoke("claim_accumulated_fees", [caller, token]);
+  }
+
+  migrate(caller: AddressLike): Call<void> {
+    return this.transport.invoke("migrate", [caller]);
+  }
+
   // ── Pause controls ──────────────────────────────────────────────────────
 
   /**
-   * Globally pauses the contract: every state-changing entry point starts
-   * rejecting with `ContractPaused` until {@link unpause_contract}. Read
-   * accessors keep working. Admin-only (`caller` must be the admin).
+   * @deprecated Test and `testutils` builds only. Production pause changes use
+   * {@link queue_pause_contract} and {@link execute_pause_contract}.
    */
   pause_contract(caller: AddressLike): Call<void> {
     return this.transport.invoke("pause_contract", [caller]);
   }
 
-  /** Lifts a global pause set by {@link pause_contract}. Admin-only. */
+  /**
+   * @deprecated Test and `testutils` builds only. Production unpause changes
+   * use {@link queue_unpause_contract} and {@link execute_unpause_contract}.
+   */
   unpause_contract(caller: AddressLike): Call<void> {
     return this.transport.invoke("unpause_contract", [caller]);
   }
@@ -153,12 +403,16 @@ export class EscrowClient {
   // protocol + arbitration combined ≤ 10%) and a violation reverts with
   // `FeeExceedsMax` / `PlatformFeeExceedsMax`.
 
-  /** Sets the default per-escrow fee (bps) applied when a caller omits one. Admin-only. */
+  /**
+   * @deprecated Test and `testutils` builds only. Production uses the
+   * timelocked `queue_set_platform_fee` / `execute_set_platform_fee` and
+   * `queue_set_arbitration_fee` / `execute_set_arbitration_fee` entry points.
+   */
   set_fee(caller: AddressLike, feeBps: number): Call<void> {
     return this.transport.invoke("set_fee", [caller, feeBps]);
   }
 
-  /** Sets the protocol fee (bps) retained by the contract on release. Admin-only. */
+  /** @deprecated Test and `testutils` builds only; production uses timelocked fee entry points. */
   set_protocol_fee(caller: AddressLike, feeBps: number): Call<void> {
     return this.transport.invoke("set_protocol_fee", [caller, feeBps]);
   }
@@ -178,18 +432,19 @@ export class EscrowClient {
     return this.transport.invoke("get_total_arbitration_fees", [token]);
   }
 
-  /**
-   * Sets how far the contract extends storage TTL on each write, in seconds
-   * (stored as a ledger-extension value). Admin-only. Guards against entries
-   * expiring between interactions on a low-traffic deployment.
-   */
+  /** @deprecated Test and `testutils` builds only; production uses the timelocked TTL entry points. */
   set_ttl_extension(caller: AddressLike, ledgers: number): Call<void> {
     return this.transport.invoke("set_ttl_extension", [caller, ledgers]);
   }
 
-  /** Changes the address {@link withdraw_fees} pays out to. Admin-only. */
+  /** Propose a fee collector address; the new address must accept the change. */
   set_fee_collector(newCollector: AddressLike): Call<void> {
     return this.transport.invoke("set_fee_collector", [newCollector]);
+  }
+
+  /** Propose a treasury address; the new address must accept the change. */
+  set_treasury(newTreasury: AddressLike): Call<void> {
+    return this.transport.invoke("set_treasury", [newTreasury]);
   }
 
   /**
@@ -327,13 +582,20 @@ export class EscrowClient {
 
   /**
    * Buyer accepts delivery and releases the held funds to the payees (minus
-   * fees), moving the escrow to `Completed`. Only callable once the dispute
-   * window has closed; reverts with `DisputeWindowStillOpen` otherwise.
+   * fees), moving the escrow to `Completed`. By default the dispute window
+   * must have closed; pass `waiveShippingWindow: true` to skip that check
+   * (requires both buyer and all payees to co-authorise the call).
    *
    * @param caller - The buyer address, which must authorize the call.
+   * @param waiveShippingWindow - When `true`, bypasses the dispute-window
+   *   guard. Defaults to `false`. Matches the on-chain third parameter.
    */
-  confirm_delivery(caller: AddressLike, escrowId: bigint): Call<void> {
-    return this.transport.invoke("confirm_delivery", [caller, escrowId]);
+  confirm_delivery(
+    caller: AddressLike,
+    escrowId: bigint,
+    waiveShippingWindow = false,
+  ): Call<void> {
+    return this.transport.invoke("confirm_delivery", [caller, escrowId, waiveShippingWindow]);
   }
 
   /**
@@ -492,8 +754,12 @@ export class EscrowClient {
    * returns funds to the buyer. Arbitration and resolver fees are deducted
    * either way.
    *
-   * @param caller - The escrow's resolver (or, for a multi-resolver escrow, one
-   *   of them — this records a vote). Must authorize the call.
+   * For single-resolver escrows this transitions the dispute to
+   * `PendingFinalization` (not immediate settlement). For multi-resolver
+   * escrows, use {@link vote} instead — this records a vote and auto-advances
+   * to `PendingFinalization` when the threshold is reached.
+   *
+   * @param caller - The escrow's resolver. Must authorize the call.
    * @throws `NotAuthorized` (wrong resolver / strict mode), `InvalidState`
    *   (no active dispute), `DisputeNotFound`.
    */
@@ -503,6 +769,52 @@ export class EscrowClient {
     resolution: ResolutionType,
   ): Call<void> {
     return this.transport.invoke("resolve_dispute", [caller, escrowId, resolution]);
+  }
+
+  /**
+   * Cast a vote in a multi-resolver dispute. Automatically transitions to
+   * `PendingFinalization` when the resolver-set threshold is reached.
+   *
+   * @param caller - One of the escrow's configured resolvers.
+   * @param resolution - The caller's vote: `Release` or `Refund`.
+   * @throws `NotAuthorized`, `InvalidState`, `DisputeNotFound`.
+   */
+  vote(caller: AddressLike, escrowId: bigint, resolution: ResolutionType): Call<void> {
+    return this.transport.invoke("vote", [caller, escrowId, resolution]);
+  }
+
+  /**
+   * Returns the current resolver vote tally for a multi-resolver dispute.
+   * Returns an empty vector when no votes have been cast yet. Read-only.
+   *
+   * @throws `DisputeNotFound` for an escrow with no active dispute.
+   */
+  get_resolver_votes(escrowId: bigint): Call<unknown[]> {
+    return this.transport.invoke("get_resolver_votes", [escrowId]);
+  }
+
+  /**
+   * Finalizes a dispute in the `PendingFinalization` state once the appeal
+   * window has elapsed. Executes the previously recorded resolution (Release
+   * or Refund) and settles the escrow.
+   *
+   * @param caller - Any authorized caller (typically the resolver or admin).
+   * @throws `NotPendingFinalization`, `AppealWindowActive`, `DisputeNotFound`.
+   */
+  finalize_dispute(caller: AddressLike, escrowId: bigint): Call<void> {
+    return this.transport.invoke("finalize_dispute", [caller, escrowId]);
+  }
+
+  /**
+   * Appeal a pending finalization. Clears the recorded resolution, increments
+   * the appeal counter, and resets multi-resolver votes so the dispute
+   * re-enters active review. Reverts once `MaxAppealsReached`.
+   *
+   * @param caller - The buyer or seller (must be a party to the escrow).
+   * @throws `NotPendingFinalization`, `MaxAppealsReached`, `NotAuthorized`.
+   */
+  appeal_dispute(caller: AddressLike, escrowId: bigint): Call<void> {
+    return this.transport.invoke("appeal_dispute", [caller, escrowId]);
   }
 
   /**
@@ -556,6 +868,32 @@ export class EscrowClient {
     return this.transport.invoke("get_dispute", [escrowId]);
   }
 
+  /** All additional evidence entries for `escrowId`, oldest first. */
+  get_dispute_evidence(escrowId: bigint): Call<EvidenceEntry[]> {
+    return this.transport.invoke("get_dispute_evidence", [escrowId]);
+  }
+
+  /**
+   * One page of additional evidence entries. `limit` is clamped on-chain to
+   * 50; an unknown escrow fails with `EscrowNotFound`.
+   */
+  get_dispute_evidence_page(
+    escrowId: bigint,
+    start: number,
+    limit: number,
+  ): Call<EvidenceEntry[]> {
+    return this.transport.invoke("get_dispute_evidence_page", [
+      escrowId,
+      start,
+      limit,
+    ]);
+  }
+
+  /** Number of additional evidence entries. Read-only. */
+  get_dispute_evidence_count(escrowId: bigint): Call<number> {
+    return this.transport.invoke("get_dispute_evidence_count", [escrowId]);
+  }
+
   /** Ids of every escrow where `buyer` is the buyer. Read-only. */
   get_escrows_by_buyer(buyer: AddressLike): Call<bigint[]> {
     return this.transport.invoke("get_escrows_by_buyer", [buyer]);
@@ -587,9 +925,8 @@ export class EscrowClient {
   // ── Limits ──────────────────────────────────────────────────────────────
 
   /**
-   * Sets the inclusive `[minAmount, maxAmount]` range accepted by
-   * {@link create_escrow}. Admin-only. Amounts outside the range later revert
-   * with `AmountBelowMinimum` / `AmountExceedsMaximum`.
+   * @deprecated Test and `testutils` builds only. Production uses
+   * {@link queue_set_amount_limits} and {@link execute_set_amount_limits}.
    */
   set_amount_limits(caller: AddressLike, minAmount: bigint, maxAmount: bigint): Call<void> {
     return this.transport.invoke("set_amount_limits", [caller, minAmount, maxAmount]);
