@@ -334,7 +334,7 @@ make test-all
 cargo fmt --all
 cargo clippy --lib -- -D warnings -W clippy::pedantic   # = make clippy
 cargo build --lib --release
-cargo build --target wasm32v1-none --release
+stellar contract build --package trustlink-escrow         # wasm artifact (stellar-cli v30+)
 cargo test --lib                                         # = make test
 cargo test --tests --features trustlink-escrow/testutils # = make test-all
 

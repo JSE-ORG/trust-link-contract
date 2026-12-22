@@ -1,5 +1,6 @@
 #![cfg(test)]
 
+use crate::test_helpers::create_mock_token;
 use crate::{types::BoundedPayees, Escrow, EscrowClient, EscrowState, Payee};
 use soroban_sdk::{testutils::Address as _, token, Address, Env, IntoVal, Vec};
 
@@ -7,9 +8,7 @@ fn setup(env: &Env) -> (EscrowClient<'static>, Address, Address, Address, Addres
     let admin = Address::generate(env);
     let seller = Address::generate(env);
     let resolver = Address::generate(env);
-    let token = env
-        .register_stellar_asset_contract_v2(Address::generate(env))
-        .address();
+    let token = create_mock_token(env, &Address::generate(env)).address;
     let fee_collector = Address::generate(env);
 
     let contract_id = env.register(Escrow, ());
@@ -38,12 +37,8 @@ fn fund_with_wrong_token_fails() {
     let buyer = Address::generate(&env);
 
     // The escrow funds in `escrow_token`, but the buyer only holds `other_token`.
-    let escrow_token = env
-        .register_stellar_asset_contract_v2(Address::generate(&env))
-        .address();
-    let other_token = env
-        .register_stellar_asset_contract_v2(Address::generate(&env))
-        .address();
+    let escrow_token = create_mock_token(&env, &Address::generate(&env)).address;
+    let other_token = create_mock_token(&env, &Address::generate(&env)).address;
 
     let amount = 1_000_i128;
     token::StellarAssetClient::new(&env, &other_token).mint(&buyer, &amount);
@@ -71,9 +66,7 @@ fn distribute_to_payees_rounds_dust_to_primary_payee_for_equal_shares() {
     let env = Env::default();
     env.mock_all_auths();
     let contract_id = env.register(Escrow, ());
-    let token = env
-        .register_stellar_asset_contract_v2(Address::generate(&env))
-        .address();
+    let token = create_mock_token(&env, &Address::generate(&env)).address;
     let amount = 1_001_i128;
     token::StellarAssetClient::new(&env, &token).mint(&contract_id, &amount);
 
@@ -93,6 +86,7 @@ fn distribute_to_payees_rounds_dust_to_primary_payee_for_equal_shares() {
                 inner: payees.clone(),
             },
             amount,
+            None,
         )
         .unwrap();
     });

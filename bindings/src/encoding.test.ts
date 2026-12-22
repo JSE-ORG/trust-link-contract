@@ -81,6 +81,73 @@ describe("encodeArg", () => {
     );
   });
 
+  it("promotes addresses inside nested TokenEntry and EscrowInput fields", () => {
+    const calls: { value: unknown; type?: string }[] = [];
+    encodeArg(
+      {
+        buyer: ACCOUNT,
+        resolver: CONTRACT,
+        tokens: [{ token: CONTRACT, amount: 5n }],
+        payees: [{ address: ACCOUNT, bps: 10_000 }],
+        notes: "memo remains text",
+      },
+      fakeEncoder(calls),
+    );
+
+    assert.deepEqual(
+      calls.filter((call) => call.type === "address").map((call) => call.value),
+      [ACCOUNT, CONTRACT, CONTRACT, ACCOUNT],
+    );
+    assert.ok(calls.some((call) => call.value === "memo remains text" && call.type === undefined));
+  });
+
+  it("promotes addresses inside nested ContractCall arguments and preserves other strings", () => {
+    const calls: { value: unknown; type?: string }[] = [];
+    encodeArg(
+      [{ function: "fund_escrow", args: [1n, ACCOUNT], tracking_id: "TRACK-001" }],
+      fakeEncoder(calls),
+    );
+
+    assert.deepEqual(
+      calls.filter((call) => call.type === "address").map((call) => call.value),
+      [ACCOUNT],
+    );
+    assert.ok(calls.some((call) => call.value === "TRACK-001" && call.type === undefined));
+  });
+
+  it("promotes every address in Single, Multi, and Fallback resolver variants", () => {
+    const calls: { value: unknown; type?: string }[] = [];
+    encodeArg(
+      [
+        { tag: "Single", values: [ACCOUNT] },
+        { tag: "Multi", values: [{ resolvers: [ACCOUNT, CONTRACT], threshold: 2 }] },
+        {
+          tag: "Fallback",
+          values: [{ primary: ACCOUNT, backup: CONTRACT, dispute_deadline: 1_700_000_000n }],
+        },
+      ],
+      fakeEncoder(calls),
+    );
+
+    assert.deepEqual(
+      calls.filter((call) => call.type === "address").map((call) => call.value),
+      [ACCOUNT, ACCOUNT, CONTRACT, ACCOUNT, CONTRACT],
+    );
+  });
+
+  it("does not recurse into non-plain pre-encoded values", () => {
+    class PreEncodedVal {
+      constructor(readonly value: string) { }
+    }
+    const calls: { value: unknown; type?: string }[] = [];
+    const preEncoded = new PreEncodedVal("already encoded");
+
+    encodeArg(preEncoded, fakeEncoder(calls));
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].value, preEncoded);
+  });
+
   it("passes plain values straight through", () => {
     const calls: { value: unknown; type?: string }[] = [];
     encodeArg(null, fakeEncoder(calls));

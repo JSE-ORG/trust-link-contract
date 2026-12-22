@@ -104,7 +104,7 @@ where
                 let Ok(sym2) = Symbol::try_from_val(env, topic2) else {
                     return false;
                 };
-                if sym1 != t1 || sym2 != t2 {
+                if sym1 != t1 || sym2 != t2 || topics.next().is_some() {
                     return false;
                 }
                 let Ok(data) = Val::try_from_val(env, &v0.data) else {
@@ -519,41 +519,41 @@ mod golden_xdr {
 
     #[test]
     fn golden_schema_version_is_pinned() {
-        assert_eq!(EVENT_SCHEMA_VERSION, 4, "bump schema version explicitly");
+        assert_eq!(EVENT_SCHEMA_VERSION, 7, "bump schema version explicitly");
     }
 
     golden_event!(
         golden_fee_updated,
         FeeUpdated,
-        |env| FeeUpdated {
+        |_env| FeeUpdated {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             old_fee_bps: 7_u32,
             new_fee_bps: 12_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "23a3edd649b835e0700cc190060c4233070d1600566c4bf15db5df815e3960bb"
+        "84ccdd6c1d6763099856f2e40da05c52bab8cd1ab107cacebaa0b63cc451cfa9"
     );
     golden_event!(
         golden_protocol_fee_updated,
         ProtocolFeeUpdated,
-        |env| ProtocolFeeUpdated {
+        |_env| ProtocolFeeUpdated {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             old_fee_bps: 7_u32,
             new_fee_bps: 12_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "23a3edd649b835e0700cc190060c4233070d1600566c4bf15db5df815e3960bb"
+        "84ccdd6c1d6763099856f2e40da05c52bab8cd1ab107cacebaa0b63cc451cfa9"
     );
     golden_event!(
         golden_arbitration_fee_updated,
         ArbitrationFeeUpdated,
-        |env| ArbitrationFeeUpdated {
+        |_env| ArbitrationFeeUpdated {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             old_fee_bps: 7_u32,
             new_fee_bps: 12_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "23a3edd649b835e0700cc190060c4233070d1600566c4bf15db5df815e3960bb"
+        "84ccdd6c1d6763099856f2e40da05c52bab8cd1ab107cacebaa0b63cc451cfa9"
     );
     golden_event!(
         golden_admin_rotated,
@@ -564,7 +564,7 @@ mod golden_xdr {
             new_admin: golden_address(env, 161),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "be9227d2dc531badb2fd92c00db62937eff74454b0af1ab16ad46a6f5adb938e"
+        "5dcac02d8bbf7b48d7dae1796fa63c049c1a752cd695cacc5880142915e97685"
     );
     golden_event!(
         golden_contract_paused_event,
@@ -574,7 +574,7 @@ mod golden_xdr {
             admin: golden_address(env, 60),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "f45e57586fcd1709aca8b21d2619700dd6410e85bdeae9a2dbce100bfb5872a8"
+        "a5d003045ac0e346ae71b9d7e2205b56f644b140729945e9ea6761c8a89cdd8d"
     );
     golden_event!(
         golden_contract_unpaused_event,
@@ -584,7 +584,7 @@ mod golden_xdr {
             admin: golden_address(env, 21),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "a28d11078c72e76d706124bbe58657ca4b5679f519a5ac0713391717f136cab9"
+        "e36808c6d4a0ea50419ee104a79a3a49cd0048f6a2f3aaf412c1111ec78a43ec"
     );
     golden_event!(
         golden_escrow_created,
@@ -592,6 +592,7 @@ mod golden_xdr {
         |env| EscrowCreated {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
+            transition_index: 2,
             seller: golden_address(env, 102),
             resolver: golden_address(env, 127),
             token: golden_address(env, 31),
@@ -603,7 +604,7 @@ mod golden_xdr {
             timestamp: GOLDEN_TIMESTAMP,
             new_state: EscrowState::Completed
         },
-        "5a845d3792e4fd7bff638b168f7cd3b409dcb20a7b4e77180b95d256379cf579"
+        "a3a8ba22058b004f3ac3c96c9b64f4732def96a19a786cefa7d7e956d40a006a"
     );
     golden_event!(
         golden_escrow_funded,
@@ -611,6 +612,7 @@ mod golden_xdr {
         |env| EscrowFunded {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
+            transition_index: 2,
             buyer: golden_address(env, 46),
             amount: 1_000_000_i128,
             timestamp: GOLDEN_TIMESTAMP,
@@ -618,7 +620,7 @@ mod golden_xdr {
             new_state: EscrowState::Completed,
             basket_tokens: Some(golden_basket(env))
         },
-        "33d277c43afe2ffc8755b81f3cf86286dacc304eae2b6ad302cd082ee6d02a60"
+        "1da35505d17c3faf11099f65f02a34fd7af2fc8e05410584befd8b1c874ab784"
     );
     golden_event!(
         golden_escrow_shipped,
@@ -626,23 +628,24 @@ mod golden_xdr {
         |env| EscrowShipped {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
+            transition_index: 2,
             seller: golden_address(env, 174),
             tracking_id: SorobanString::from_str(env, "golden"),
             timestamp: GOLDEN_TIMESTAMP,
             prev_state: EscrowState::Shipped,
             new_state: EscrowState::Completed
         },
-        "e6fe5703446f9984df059b1f558154cfe8cac0cd0b1f72d77276ed1ad7a56728"
+        "ffe5e1763a7ba256b49aed6f0f598a6a9c0378178baf888bff6123f731343fa0"
     );
     golden_event!(
         golden_delivery_recorded,
         DeliveryRecorded,
-        |env| DeliveryRecorded {
+        |_env| DeliveryRecorded {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
             delivered_at: GOLDEN_TIMESTAMP
         },
-        "2384c6aa085b3959bda82bab16804cba883bba033befd07770f1ccf09dfd98fe"
+        "95f29f28e2cf80b4e75b8ddf1793490d663b34a79c21bec416adbda9074a08c8"
     );
     golden_event!(
         golden_escrow_completed,
@@ -650,14 +653,20 @@ mod golden_xdr {
         |env| EscrowCompleted {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
+            transition_index: 2,
             recipient: golden_address(env, 175),
             amount: 1_000_000_i128,
             fee_bps: 12_u32,
+            co_signed_payees: 0_u32,
+            net_amount: 998_800,
+            protocol_fee: 1_200,
+            platform_fee: 0,
+            release_type: soroban_sdk::symbol_short!("Manual"),
             timestamp: GOLDEN_TIMESTAMP,
             prev_state: EscrowState::Shipped,
             new_state: EscrowState::Completed
         },
-        "0b71e54692b870dc0ca546eca8d50676e6f323803eda8cfb120bab1e668f4521"
+        "079d7b45d39f1f8cd643a803b5abbfa93a8b89e68f6e67d55e0c3f9e8768d5e8"
     );
     golden_event!(
         golden_dispute_raised,
@@ -665,6 +674,7 @@ mod golden_xdr {
         |env| DisputeRaised {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
+            transition_index: 2,
             buyer: golden_address(env, 83),
             reason: Symbol::new(env, "golden_reason"),
             description: Bytes::from_slice(env, b"golden"),
@@ -673,7 +683,7 @@ mod golden_xdr {
             prev_state: EscrowState::Shipped,
             new_state: EscrowState::Completed
         },
-        "f64254a89eee5210dd378857c202b8828ebc54ea5a3aabd77b5a2b780351a8c8"
+        "ff9d1bea6c81c9bf919c07c753365045208fa999abfd5141486e07df0e33dad9"
     );
     golden_event!(
         golden_dispute_resolved,
@@ -681,6 +691,7 @@ mod golden_xdr {
         |env| DisputeResolved {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
+            transition_index: 2,
             resolver: golden_address(env, 7),
             resolution: ResolutionType::Release,
             recipient: golden_address(env, 40),
@@ -692,7 +703,7 @@ mod golden_xdr {
             prev_state: EscrowState::Shipped,
             new_state: EscrowState::Completed
         },
-        "04db1cfb82aeabdaf41a6b47eac2f9c6188348eba5325cd3f3658db562db6af9"
+        "0b2076ca2537291b0fe17524e50a0ce1260e4bd01c03d102df3b47b52e8375cb"
     );
     golden_event!(
         golden_resolver_vote_recorded,
@@ -706,7 +717,7 @@ mod golden_xdr {
             threshold: 5_u32,
             voted_at: GOLDEN_TIMESTAMP
         },
-        "5723352454d5df52890cf4e45310dade63714f87b6f3c20f0ec5ef7692ad5e2a"
+        "9c7c5e2ce88e2b678710021a319c49f41093a1c3cbb4125cd3939fec18004ee3"
     );
     golden_event!(
         golden_auto_released,
@@ -714,6 +725,7 @@ mod golden_xdr {
         |env| AutoReleased {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
+            transition_index: 2,
             seller: golden_address(env, 141),
             amount: 1_000_000_i128,
             fee_bps: 12_u32,
@@ -721,7 +733,7 @@ mod golden_xdr {
             prev_state: EscrowState::Shipped,
             new_state: EscrowState::Completed
         },
-        "688d6f7bcc018d7ff35355ad047c8f176852f1af6be1b1bacd771c04cbdc7eb7"
+        "64eb3cb5178adf3444d61e2cc69beca7cc6dab3e620e05d6e2f493fdc5f02803"
     );
     golden_event!(
         golden_escrow_canceled,
@@ -729,13 +741,14 @@ mod golden_xdr {
         |env| EscrowCanceled {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
+            transition_index: 2,
             seller: golden_address(env, 34),
             cancelled_by: golden_address(env, 154),
             timestamp: GOLDEN_TIMESTAMP,
             prev_state: EscrowState::Shipped,
             new_state: EscrowState::Completed
         },
-        "13a7e3d8314651326e846c503a921e6d4d9db6e04bf6aa131c085c450751d544"
+        "678ffb9053d179cd4aad81fb137a6d74e928cd2ccf4198f58f3062b910b38895"
     );
     golden_event!(
         golden_escrow_expired,
@@ -743,23 +756,25 @@ mod golden_xdr {
         |env| EscrowExpired {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
+            transition_index: 2,
             buyer: golden_address(env, 62),
             amount: 1_000_000_i128,
             timestamp: GOLDEN_TIMESTAMP,
             prev_state: EscrowState::Shipped,
             new_state: EscrowState::Completed
         },
-        "7247e8b2d5ccfd59e5e53e3a9ec06698ed6e6ef6640ddb1e31abc2665df5fd0e"
+        "058601fec64ac9637cfe1e631d6e40798ea2e60bef7a8702696fe2e4c0a13a78"
     );
     golden_event!(
         golden_escrow_auto_canceled,
         EscrowAutoCanceled,
-        |env| EscrowAutoCanceled {
+        |_env| EscrowAutoCanceled {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
+            transition_index: 2,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "4ee1392ef31878aca7de0f97f9f08c97866c95a618860789324cfb3989c8034d"
+        "05bb80496957d05c9dc05c846ffc151b92cc0ac3a19cc89407095a433c697ff6"
     );
     golden_event!(
         golden_contract_initialized,
@@ -771,7 +786,7 @@ mod golden_xdr {
             arbitration_fee_bps: 11_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "7fa9c29221af0f532b1dafda63d2940edecfc8e0ba27b7dde0b6cd5410fd9916"
+        "9318bd9ddfe518e8869f973d748bea1b3211f4488c4c90652d6dc05c0a453b83"
     );
     golden_event!(
         golden_resolver_rotated,
@@ -783,7 +798,7 @@ mod golden_xdr {
             new_resolver: golden_address(env, 127),
             rotated_at: GOLDEN_TIMESTAMP
         },
-        "25efba56f44d184d000d1c86e1fe81be31f95259ba571e08a7257ed94761fba6"
+        "d51f8a53b230614c691d6f6357c29d96f128b5de62b5d10836fe3603c7535c12"
     );
     golden_event!(
         golden_dispute_evidence_submitted,
@@ -797,7 +812,7 @@ mod golden_xdr {
             entry_count: 2_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "376f78c588fb23f744a8f8476a254ce72375cdbb867ec8892967bac0c0b62b61"
+        "926e7848167616f1588f57620cf8bdd66b5c5a33ec9a713e218b549a91a4f66c"
     );
     golden_event!(
         golden_resolver_sanctioned,
@@ -810,27 +825,28 @@ mod golden_xdr {
             sanctioned_by: golden_address(env, 167),
             sanctioned_at: GOLDEN_TIMESTAMP
         },
-        "37235229936d921a9fd5bc3f06171ca2aff1019f56702318e104a7cd9d19eb20"
+        "db8ecaf3bd9dd978414e4437a90f627458ec05be6d10fb74fd164f4b5674baa3"
     );
     golden_event!(
         golden_token_allowlist_updated,
         TokenAllowlistUpdated,
         |env| TokenAllowlistUpdated {
             schema_version: crate::EVENT_SCHEMA_VERSION,
+            token: golden_address(env, 81),
             added: true,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "98525bb625d804fd377a85e5a0b4fa249d750efba7848559a7abeb546365b7e0"
+        "a319c8925d6514cc06f95d22b38b07f4675a5d53cbe27737f19d27f7cc4ab334"
     );
     golden_event!(
         golden_allowlist_toggled,
         AllowlistToggled,
-        |env| AllowlistToggled {
+        |_env| AllowlistToggled {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             enabled: true,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "98e25935eef7c8770c8ae27f0c087a4153e6232e36331ca4fe79b68493e1dbe8"
+        "f3dc28a721150703f494d2f224c30e9ac69de9400177ef3386c3137b15e0b62d"
     );
     golden_event!(
         golden_dispute_pending_finalization,
@@ -838,6 +854,7 @@ mod golden_xdr {
         |env| DisputePendingFinalization {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
+            transition_index: 2,
             resolver: golden_address(env, 25),
             resolution: ResolutionType::Release,
             amount: 1_000_000_i128,
@@ -845,7 +862,7 @@ mod golden_xdr {
             pending_at: GOLDEN_TIMESTAMP,
             resolution_reason: Some(Symbol::new(env, "other"))
         },
-        "98fcf7d1587f04369cd481e2811b3a62bbd9ef3efbe1ab0e3ec4f4593c9f0903"
+        "2b1ccc9b4039437faab02cd77f8257dae80a7be4284a2d7bedc9ea3915b847f1"
     );
     golden_event!(
         golden_dispute_appealed,
@@ -853,24 +870,25 @@ mod golden_xdr {
         |env| DisputeAppealed {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
+            transition_index: 2,
             appellant: golden_address(env, 34),
             timestamp: GOLDEN_TIMESTAMP,
             appeal_fee_charged: 10_000_i128,
             appeal_round: 1_u32,
             fee_basis: 10_000_i128
         },
-        "376fd473ea668709aa1698607eac7478235756f58f908f4b8f3593a52669316e"
+        "5334b7217ac159757e2d8b3d9d1f36e9cce5c5fc09f95022ad6d851a82433441"
     );
     golden_event!(
         golden_platform_fee_updated,
         PlatformFeeUpdated,
-        |env| PlatformFeeUpdated {
+        |_env| PlatformFeeUpdated {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             old_fee_bps: 7_u32,
             new_fee_bps: 12_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "23a3edd649b835e0700cc190060c4233070d1600566c4bf15db5df815e3960bb"
+        "84ccdd6c1d6763099856f2e40da05c52bab8cd1ab107cacebaa0b63cc451cfa9"
     );
     golden_event!(
         golden_treasury_updated,
@@ -881,7 +899,7 @@ mod golden_xdr {
             new_treasury: golden_address(env, 96),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "a7723e299ab8131d6ff21ea61cfe0731f06cbc9a06af9c973712e84f1a72a5f1"
+        "406278eac04e581bf3ad4e2bcca706d5f126f1ba88c3938da971c85c7942a40d"
     );
     golden_event!(
         golden_platform_fee_collected,
@@ -894,7 +912,7 @@ mod golden_xdr {
             fee_amount: 10_000_i128,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "22b1401d0a224672f5b0e585fbe67ef6b59e2ce1ca57103a98a6189ce04cacc0"
+        "d6cdbc6e829a56b537980f71f5f2627a6f52bb909af4a69a03c6745dcf292771"
     );
     golden_event!(
         golden_basket_escrow_created,
@@ -902,11 +920,12 @@ mod golden_xdr {
         |env| BasketEscrowCreated {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
+            transition_index: 2,
             seller: golden_address(env, 199),
             token_count: 2_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "73edfd797ee67dafa29b2bf8137c26b7a24b9bf3963d6a36114c23a68957778d"
+        "759805eeb335f0262d2ca413de0b3237a97389d13245bad2824d6664a1765070"
     );
     golden_event!(
         golden_basket_token_payout,
@@ -920,7 +939,7 @@ mod golden_xdr {
             fee: 10_000_i128,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "bde0cfd16d26f95ec2d63bc1c8e2164218f6badd59e7ed9ea1ad9ed34ffa0a96"
+        "28a5046030b2c2b8a5d123269db917a77ad96b0c5af6e43e956a5cc2e1bad155"
     );
     golden_event!(
         golden_message_posted,
@@ -931,7 +950,7 @@ mod golden_xdr {
             sender: golden_address(env, 18),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "5e650b194c5c9b9660a6df8b33fe31469fccb36d4740d64ddc84d6eeac9720b0"
+        "2c87882f67e87c242d78f2b2ae82c2c03f3bf2e96990ae2a97a03b18c164ebb7"
     );
     golden_event!(
         golden_refund_requested_event,
@@ -939,13 +958,14 @@ mod golden_xdr {
         |env| RefundRequestedEvent {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
+            transition_index: 2,
             buyer: golden_address(env, 156),
             timestamp: GOLDEN_TIMESTAMP,
             prev_state: EscrowState::Shipped,
             new_state: EscrowState::Completed,
             basket_tokens: Some(golden_basket(env))
         },
-        "f7a6f425156a66c9f6222bae023cd1fe5aeeeb4002ffcc7a303cc4f342291361"
+        "8c732d281a7f24193fa2e812f1d8f686911c41825e30fce845b7586b7b163913"
     );
     golden_event!(
         golden_refund_approved_event,
@@ -953,12 +973,13 @@ mod golden_xdr {
         |env| RefundApprovedEvent {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
+            transition_index: 2,
             seller: golden_address(env, 120),
             timestamp: GOLDEN_TIMESTAMP,
             prev_state: EscrowState::Shipped,
             new_state: EscrowState::Completed
         },
-        "50143a344c2be0e6ecb0c42ca617af6041e617f77ac7980964a7e5305af46c44"
+        "371a647a268bfbe446def9f5f47af29ff4cca9f139ea5e9671977c98e6c59ece"
     );
     golden_event!(
         golden_contract_upgraded_event,
@@ -969,7 +990,7 @@ mod golden_xdr {
             new_wasm_hash: BytesN::from_array(env, &[7_u8; 32]),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "17985d96e3b4f7ee26f258b8da21001edaae9a88d519bca4ebf49b5127d0ab8b"
+        "2689f775499a0578c7816ec0e2cb4839ed80729e8b304a61107a4b50b4af71d6"
     );
     golden_event!(
         golden_storage_migrated_event,
@@ -981,7 +1002,7 @@ mod golden_xdr {
             to_version: 4_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "19c11d150fcff399c172e5c831b2fbd9153096d2051b2f5ca7e5c41b21ae7de2"
+        "cc157a30bd78c0cb0130906e9835a88eb294d8075dac08678c88c57efa8b6d6f"
     );
     golden_event!(
         golden_ttl_extension_updated,
@@ -993,7 +1014,7 @@ mod golden_xdr {
             caller: golden_address(env, 122),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "4de50a1ce40750c8242a78ca1797ffc44fe9aecc29d5172db554239dae4126d5"
+        "15ae36e08eeb3b8410f9595392ad2e4ebea7ff987522f894fa998f14ec7f4866"
     );
     golden_event!(
         golden_amount_limits_updated,
@@ -1007,7 +1028,7 @@ mod golden_xdr {
             caller: golden_address(env, 24),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "7e5400b1d7c90ccb2aa4a889a0fa1a5d324e913fa93bc35710349e7b7205e3b0"
+        "59d781fbbadbddc14ed090449df9e071b4c154551558a72cf34875746c259dd5"
     );
     golden_event!(
         golden_action_paused_event,
@@ -1018,7 +1039,7 @@ mod golden_xdr {
             caller: golden_address(env, 188),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "05e435dcb72968719889b7a1e268d5228a846c1893f3421e8486ab70cff444f9"
+        "9496b57f98ef5ff465179b557a7e3697c0725f7d3eeb6b01253d44863ee5a410"
     );
     golden_event!(
         golden_action_unpaused_event,
@@ -1029,7 +1050,7 @@ mod golden_xdr {
             caller: golden_address(env, 3),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "cfb8c29f4db0181a3b9bd77bea0896126bebe72bad75b97601ecacd19f7c31d2"
+        "4902b47d82e405b050acefcd5d92cf333fea108b50144ac716eb0f60542cac68"
     );
     golden_event!(
         golden_resolver_approved,
@@ -1040,7 +1061,7 @@ mod golden_xdr {
             caller: golden_address(env, 1),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "e403901a9a4a43382bcd08eeb3b533f1fd9c5c747d423bc1e5f448d91f74c7c6"
+        "8db2f3ec0404b0c3d25001569fc5001f776c8a78c2345ad9f79a50c5942d2d3e"
     );
     golden_event!(
         golden_resolver_removed,
@@ -1051,7 +1072,7 @@ mod golden_xdr {
             caller: golden_address(env, 187),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "80603b363362a7468d2a1da81c0328a19fa1155f1db494f45802035e3d806dc9"
+        "4848b4f6d14ce4a3025c19cef248c1145238b71e0410cd440c92af6d22a67c8b"
     );
     golden_event!(
         golden_resolver_strict_updated,
@@ -1063,7 +1084,7 @@ mod golden_xdr {
             caller: golden_address(env, 198),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "979dc5d504c00f9f4263ffe2304c32b354b72d084155e6dd83fcb9d58d5f28e5"
+        "ebdc9f0ea3341897f1b3f83f84ec67d6d21883905378860b54f98f2ed8d773ab"
     );
     golden_event!(
         golden_fee_collector_updated,
@@ -1071,9 +1092,10 @@ mod golden_xdr {
         |env| FeeCollectorUpdated {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             old_collector: golden_address(env, 132),
+            new_collector: golden_address(env, 81),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "37b239e1a01f02b4788496396fd4e645d7f38f0acf06530cdd2c70f371bb440a"
+        "75e4471ef554a867a9b9f541e665d983131418f5d895f4e120362e4bf233523a"
     );
     golden_event!(
         golden_fee_collector_pending,
@@ -1084,7 +1106,7 @@ mod golden_xdr {
             pending_collector: golden_address(env, 64),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "b94502ccf9cba0caf31333f42b1895f6bc6076f553befff7cef2b6adb3e6565e"
+        "8ac9e990744acf638e252f5592c08374cc17f031403581e004171e96f70002ff"
     );
     golden_event!(
         golden_fee_collector_accepted,
@@ -1095,7 +1117,7 @@ mod golden_xdr {
             new_collector: golden_address(env, 81),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "cc2a0052cf163eb3feabe9e1b46e2c7646676ac6104e5de7088e594753614eb6"
+        "cfc7dbfaa90dba0f8067fbb419aa35b7a7452093503641c47cb3a06aeabaaca3"
     );
     golden_event!(
         golden_treasury_pending,
@@ -1106,7 +1128,7 @@ mod golden_xdr {
             pending_treasury: golden_address(env, 107),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "efc9f6696d2f1d3e71eab5a96dd60f39c04827293a7c0d5c92c6ae7ed2b6c6b7"
+        "932dfbb4525599f9e95076084867d3074131147bb20cfcd5ea932135c244659d"
     );
     golden_event!(
         golden_treasury_accepted,
@@ -1117,7 +1139,7 @@ mod golden_xdr {
             new_treasury: golden_address(env, 1),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "24b943e55918242a659c873d7f66358c4d13b8e0d17501ed51a3c942f19d291a"
+        "c4047777e506f8e9422edb7f09a6cd4e47aeeb1a8bc77edb48205e5e7c69d9d3"
     );
     golden_event!(
         golden_emergency_drain,
@@ -1125,52 +1147,53 @@ mod golden_xdr {
         |env| EmergencyDrain {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
+            transition_index: 2,
             token: golden_address(env, 62),
             amount: 1_000_000_i128,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "17c9548a4768fc12744a0017b5293e9f1f80c3dde0b1d5b6ec2ba5446488bdfb"
+        "799d96dcd8234604ed018d5534caf2e4ac4376c2f4ee7d4f75a1c92044115b16"
     );
     golden_event!(
         golden_emergency_drain_blocked,
         EmergencyDrainBlocked,
-        |env| EmergencyDrainBlocked {
+        |_env| EmergencyDrainBlocked {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "4ee1392ef31878aca7de0f97f9f08c97866c95a618860789324cfb3989c8034d"
+        "288163061e683ebf51da5cb35a76cae68cb3a0e4e778bae67ea97ffde35f09ac"
     );
     golden_event!(
         golden_delivery_proposed,
         DeliveryProposed,
-        |env| DeliveryProposed {
+        |_env| DeliveryProposed {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
             proposed_at: 1_700_005_000_u64,
             unlock_at: 1_700_010_000_u64
         },
-        "05030971d6aef9256cc0561bd110dd2b32711396a41c11486b4652a106008338"
+        "9963870ff56da114ed86a79a81df741a441f9cdb8c3c503b944266ad24d7955b"
     );
     golden_event!(
         golden_delivery_proposal_cancelled,
         DeliveryProposalCancelled,
-        |env| DeliveryProposalCancelled {
+        |_env| DeliveryProposalCancelled {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "4ee1392ef31878aca7de0f97f9f08c97866c95a618860789324cfb3989c8034d"
+        "288163061e683ebf51da5cb35a76cae68cb3a0e4e778bae67ea97ffde35f09ac"
     );
     golden_event!(
         golden_pending_expiry_clear,
         PendingExpiryClear,
-        |env| PendingExpiryClear {
+        |_env| PendingExpiryClear {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "4ee1392ef31878aca7de0f97f9f08c97866c95a618860789324cfb3989c8034d"
+        "288163061e683ebf51da5cb35a76cae68cb3a0e4e778bae67ea97ffde35f09ac"
     );
     golden_event!(
         golden_timelock_queued,
@@ -1182,7 +1205,7 @@ mod golden_xdr {
             queued_at: 1_700_005_000_u64,
             ready_at: 1_700_020_000_u64
         },
-        "86a1ca3364cf6441fa4d909529376d42888705c60d53433b28f7fc105e674116"
+        "8a58527cea38f6fe9c4253975861345d1ebfee8a6c37a69e99ca4d8235ec5f33"
     );
     golden_event!(
         golden_timelock_executed,
@@ -1195,7 +1218,7 @@ mod golden_xdr {
             params: golden_params(env),
             executed_at: GOLDEN_TIMESTAMP
         },
-        "a9a2fe03c737f012aaae681a4695fcc0e74721c3c168e2560e197b86e9198384"
+        "bce6d085acafe5bf76a60890100bd4418c1adb482e483c577420b1b6d16e9b40"
     );
     golden_event!(
         golden_timelock_cancelled,
@@ -1207,7 +1230,7 @@ mod golden_xdr {
             canceller: golden_address(env, 37),
             cancelled_at: GOLDEN_TIMESTAMP
         },
-        "df1a86e13f5314c09cf829b67d003603203a24e2ac0160582ba8ddc2a8cba1f8"
+        "f0e506a78114ab0a48117594378e3fbcc21c06da6c7d30e27ef95ac61c6f8a13"
     );
     golden_event!(
         golden_timelock_cancellation_reason,
@@ -1219,29 +1242,29 @@ mod golden_xdr {
             reason: Symbol::new(env, "golden_reason"),
             cancelled_at: GOLDEN_TIMESTAMP
         },
-        "8a1150665290b7c4289e4ce97711a741887fff108498c1fabf71722d35bb7696"
+        "99b39d9b4dc8acd7f13aced2e2ffd951f12097a8c795e235e25333e9bf85dcc7"
     );
     golden_event!(
         golden_max_appeals_updated,
         MaxAppealsUpdated,
-        |env| MaxAppealsUpdated {
+        |_env| MaxAppealsUpdated {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             old_max: 4_u32,
             new_max: 9_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "15f0e7cb9d1a3b874561d299015d321bf04fd9034e51fbc6785248c96c9730e9"
+        "3988e63b5ba6b66b9fc5076fefc1f96bb7bfc628414e34f67a8fe074e947152b"
     );
     golden_event!(
         golden_max_basket_size_updated,
         MaxBasketSizeUpdated,
-        |env| MaxBasketSizeUpdated {
+        |_env| MaxBasketSizeUpdated {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             old_max: 4_u32,
             new_max: 9_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "15f0e7cb9d1a3b874561d299015d321bf04fd9034e51fbc6785248c96c9730e9"
+        "3988e63b5ba6b66b9fc5076fefc1f96bb7bfc628414e34f67a8fe074e947152b"
     );
     golden_event!(
         golden_recovery_withdraw,
@@ -1249,11 +1272,12 @@ mod golden_xdr {
         |env| RecoveryWithdraw {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             escrow_id: 7_u64,
+            transition_index: 2,
             buyer: golden_address(env, 46),
             amount: 1_000_000_i128,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "c02e841b8711f6c72b69a48fd1a795c05d078209d46bcb9299fb4e7fdc139764"
+        "be7618852dcce78837d81d9e4b6cd11b3d8cb9cd0f380848672df7a906791f1e"
     );
     golden_event!(
         golden_timelock_delay_updated,
@@ -1265,18 +1289,18 @@ mod golden_xdr {
             caller: golden_address(env, 153),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "18578178a8793fd6f472afefe03998a3290241d319e19a72e98737ff285cefec"
+        "dde3899114220266781319474bacab0b2ecf4cf9f8d0fb75efa6adb7061f08d2"
     );
     golden_event!(
         golden_appeal_fee_updated,
         AppealFeeUpdated,
-        |env| AppealFeeUpdated {
+        |_env| AppealFeeUpdated {
             schema_version: crate::EVENT_SCHEMA_VERSION,
             old_fee_bps: 7_u32,
             new_fee_bps: 12_u32,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "23a3edd649b835e0700cc190060c4233070d1600566c4bf15db5df815e3960bb"
+        "84ccdd6c1d6763099856f2e40da05c52bab8cd1ab107cacebaa0b63cc451cfa9"
     );
     golden_event!(
         golden_recovery_mode_updated,
@@ -1287,7 +1311,7 @@ mod golden_xdr {
             caller: golden_address(env, 26),
             timestamp: GOLDEN_TIMESTAMP
         },
-        "bab8effd9df411f16c5cce5fabd0a82e00be390809b0e6d55728b0b083fad69b"
+        "c9c3b50bba0b497f63100b85a11236c873c951619559662f0ae668fbce090cb5"
     );
     golden_event!(
         golden_accumulated_fees_claimed,
@@ -1299,6 +1323,6 @@ mod golden_xdr {
             amount: 1_000_000_i128,
             timestamp: GOLDEN_TIMESTAMP
         },
-        "ee3d75ef0ad9d3aaaa8e15c26b4b81c89d02896deb5d2f9356541dbdc613a95b"
+        "78b460088fb4e21b58cc9f5612df4fef547f482ec7330fdb82a7614126b73e6d"
     );
 }
