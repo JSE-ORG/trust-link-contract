@@ -209,6 +209,13 @@ pub enum ContractError {
     /// Returned when a `ResolutionType::Split(bps)` resolution carries a
     /// payee share greater than `BASIS_POINTS` (`10_000`).
     InvalidSplitBps = 83,
+    /// Returned by `submit_dispute_evidence` when the escrow's evidence log
+    /// already holds `MAX_EVIDENCE_ENTRIES` entries.
+    EvidenceLimitReached = 83,
+    /// Returned when execution is attempted after a timelock proposal's
+    /// post-ready grace period has elapsed.
+    TimelockProposalExpired = 84,
+    EvidenceLimitReached = 81,
     /// Returned when a value exists under `DataKey::Escrow` or
     /// `DataKey::Dispute` but cannot be deserialized into its expected
     /// storage shape — i.e. the payload is present but corrupt or written by
