@@ -696,9 +696,11 @@ pub struct EscrowExpired {
 
 /// Topic: `(symbol_short!("Escrow"), symbol_short!("Expired"))`, data: `EscrowExpired`.
 ///
-/// Emitted by `reclaim_expired` once the buyer's principal (and any basket
-/// tokens) have been transferred back and the escrow has transitioned to
-/// `EscrowState::Expired`.
+/// Emitted by `reclaim_expired` once the escrow has transitioned to
+/// `EscrowState::Expired`. For a Funded escrow the buyer's principal (and any
+/// basket tokens) have been transferred back by then, and `amount` is the
+/// principal. For a Pending escrow nothing was deposited, so no tokens move and
+/// `amount` is 0.
 pub fn emit_escrow_expired(
     env: &Env,
     escrow_id: u64,

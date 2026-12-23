@@ -680,34 +680,43 @@ impl Escrow {
         Ok(escrow_id)
     }
 
-    /// Buyer reclaims tokens from a Funded/Shipped escrow once `expires_at`
-    /// has been reached. Transitions the escrow to Expired. The grace period
-    /// is deliberately *not* applied here: it only covers the funding race for
-    /// a still-Pending escrow, so a funded-but-unshipped escrow is reclaimable
-    /// immediately at `expires_at` rather than being locked in limbo.
+    /// Buyer reclaims the escrowed funds once `expires_at` has been reached.
+    /// Transitions the escrow to Expired.
+    ///
+    /// Only `Pending` and `Funded` escrows are reclaimable; `Shipped`,
+    /// `Disputed`, and every other state are rejected. A `Funded` escrow is
+    /// reclaimable only at or after `expires_at + grace_period`; earlier calls
+    /// return `GracePeriodNotElapsed`. A `Pending` escrow was never funded, so
+    /// it is moved to Expired without any token transfer.
     pub fn reclaim_expired(env: Env, escrow_id: u64) -> Result<(), ContractError> {
         ensure_action_not_paused(&env, Symbol::new(&env, "RECLAIM"))?;
         let mut escrow = load_escrow(&env, escrow_id)?;
 
-        if escrow.state != EscrowState::Funded && escrow.state != EscrowState::Shipped {
+        if escrow.state != EscrowState::Funded && escrow.state != EscrowState::Pending {
             return Err(terminal_state_error(
                 &escrow.state,
                 ContractError::InvalidState,
             ));
         }
 
-        // `expires_at` is the hard deadline for a funded escrow. `grace_period`
-        // only exists to cover the Pending -> Funded funding race (see
-        // `ExpirySchedule`), so once the escrow is Funded or Shipped the buyer
-        // may reclaim the moment `expires_at` is reached. Previously reclaim
-        // was also gated on `expires_at + grace_period`, which trapped funds
-        // when a seller failed to ship by `expires_at`: `mark_shipped` was
-        // already rejected as expired, yet the buyer still had to wait out the
-        // grace period before recovering their principal.
         let expires_at = escrow.expires_at.ok_or(ContractError::InvalidState)?;
-
         let now = env.ledger().timestamp();
-        if now < expires_at {
+
+        // Grace gate for a Funded escrow. `grace_period` is the buffer after
+        // `expires_at` that the ExpirySchedule documents as protecting a
+        // fund/ship transaction still landing at the deadline. The buyer may
+        // reclaim only once the full buffer has elapsed. This bounds the wait
+        // to `grace_period` (validated against `MAX_GRACE_PERIOD` at creation)
+        // and is deterministic: no seller action extends it. A Pending escrow
+        // has no custody, so no grace gate applies to it.
+        if escrow.state == EscrowState::Funded {
+            let effective_deadline = expires_at
+                .checked_add(escrow.grace_period)
+                .ok_or(ContractError::ArithmeticOverflow)?;
+            if now < effective_deadline {
+                return Err(ContractError::GracePeriodNotElapsed);
+            }
+        } else if now < expires_at {
             return Err(ContractError::InvalidState);
         }
 
@@ -719,6 +728,11 @@ impl Escrow {
 
         // ── EFFECTS (state mutations) — must precede all external calls (CEI) ──
         let prev_state = escrow.state.clone();
+        let refunded_amount = if prev_state == EscrowState::Funded {
+            escrow.amount
+        } else {
+            0
+        };
         escrow.state = EscrowState::Expired;
         let transition_index = save_escrow(&env, escrow_id, &escrow, Some(&prev_state))
             .ok_or(ContractError::InvalidStateTransition)?;
@@ -734,15 +748,21 @@ impl Escrow {
         // that calls back into `reclaim_expired` (or any other entry point)
         // during the refund finds a terminal state and is rejected instead of
         // draining the same escrow twice.
-        payout(&env, &escrow.token, &buyer, escrow.amount);
-        payout_basket_tokens(&env, escrow_id, &buyer, None)?;
+        //
+        // Only a Funded escrow holds custody. A Pending escrow never received a
+        // deposit, so paying out here would release tokens that belong to other
+        // escrows sharing the contract balance. Its payouts are skipped.
+        if prev_state == EscrowState::Funded {
+            payout(&env, &escrow.token, &buyer, escrow.amount);
+            payout_basket_tokens(&env, escrow_id, &buyer, None)?;
+        }
 
         emit_escrow_expired(
             &env,
             escrow_id,
             transition_index,
             buyer,
-            escrow.amount,
+            refunded_amount,
             prev_state,
             EscrowState::Expired,
         );

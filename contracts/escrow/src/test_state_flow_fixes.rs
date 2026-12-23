@@ -417,7 +417,7 @@ fn test_execute_resolution_transition_rejects_timestamp_before_disputed_at() {
 // resolve      |    -    |   -    |    -    |     -     |PendingFin.|       -        |    -     |    -     |          -          |    -
 // appeal       |    -    |   -    |    -    |     -     |    -     |        -        |    -     |    -     |       Disputed      |    -
 // cancel       | Canceled|   -    |    -    |     -     |    -     |        -        |    -     |    -     |          -          |    -
-// reclaim      |    -    | Expired| Expired |     -     |    -     |        -        |    -     |    -     |          -          |    -
+// reclaim      | Expired| Expired|    -    |     -     |    -     |        -        |    -     |    -     |          -          |    -
 // finalize     |    -    |   -    |    -    |     -     |    -     |        -        |    -     |    -     |       Completed     |    -
 //
 // "-" means the transition is rejected. `auto_release` succeeds only from
@@ -485,7 +485,7 @@ fn expected_target(action: LifecycleAction, from: &EscrowState) -> Option<Escrow
         LifecycleAction::Resolve if disputed => Some(EscrowState::PendingFinalization),
         LifecycleAction::Appeal if pending_finalization => Some(EscrowState::Disputed),
         LifecycleAction::Cancel if pending => Some(EscrowState::Canceled),
-        LifecycleAction::Reclaim if funded || shipped => Some(EscrowState::Expired),
+        LifecycleAction::Reclaim if pending || funded => Some(EscrowState::Expired),
         LifecycleAction::Finalize if pending_finalization => Some(EscrowState::Completed),
         _ => None,
     }
