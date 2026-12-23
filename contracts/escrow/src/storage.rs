@@ -54,6 +54,14 @@ pub fn default_global_config() -> GlobalConfig {
     }
 }
 
+/// Returns whether the contract has been initialized, checking both the
+/// consolidated `GlobalConfig` entry and the legacy `Admin` key for
+/// pre-migration deployments (issue #1494).
+pub fn is_initialized(env: &Env) -> bool {
+    let instance = env.storage().instance();
+    instance.has(&DataKey::GlobalConfig) || instance.has(&DataKey::Admin)
+}
+
 /// Reads the global configuration in one storage access.
 ///
 /// Falls back to assembling it from the pre-v2 per-setting keys for
@@ -601,20 +609,68 @@ fn read_index_count(env: &Env, key: &DataKey) -> u32 {
 /// current tail page instead of rewriting the whole index.
 pub fn append_vendor_escrow_index(env: &Env, vendor: &Address, escrow_id: u64) {
     migrate_legacy_vendor_index(env, vendor);
-    let count = read_index_count(env, &DataKey::VendorEscrowCount(vendor.clone()));
-    let page_key = DataKey::VendorEscrow(vendor.clone(), count / crate::ESCROW_INDEX_PAGE_SIZE);
-    let mut page: Vec<u64> = env
-        .storage()
-        .persistent()
-        .get(&page_key)
-        .unwrap_or(Vec::new(env));
-    page.push_back(escrow_id);
-    env.storage().persistent().set(&page_key, &page);
-    extend_ttl_for_key(env, &page_key);
+    append_paged_id(
+        env,
+        |page| DataKey::VendorEscrow(vendor.clone(), page),
+        &DataKey::VendorEscrowCount(vendor.clone()),
+        escrow_id,
+    );
+    append_active_vendor_escrow_index(env, vendor, escrow_id);
+}
 
-    let count_key = DataKey::VendorEscrowCount(vendor.clone());
-    env.storage().persistent().set(&count_key, &(count + 1));
-    extend_ttl_for_key(env, &count_key);
+/// Appends `escrow_id` to `vendor`'s active (non-terminal) escrow index.
+pub fn append_active_vendor_escrow_index(env: &Env, vendor: &Address, escrow_id: u64) {
+    append_paged_id(
+        env,
+        |page| DataKey::ActiveVendorEscrow(vendor.clone(), page),
+        &DataKey::ActiveVendorEscrowCount(vendor.clone()),
+        escrow_id,
+    );
+}
+
+/// Total number of escrow ids indexed in `vendor`'s active index.
+pub fn read_active_vendor_escrow_count(env: &Env, vendor: &Address) -> u32 {
+    read_index_count(env, &DataKey::ActiveVendorEscrowCount(vendor.clone()))
+}
+
+/// Reads every escrow id in `vendor`'s active index in ascending order.
+pub fn read_active_vendor_escrow_index(env: &Env, vendor: &Address) -> Vec<u64> {
+    read_paged_ids(
+        env,
+        |page| DataKey::ActiveVendorEscrow(vendor.clone(), page),
+        read_active_vendor_escrow_count(env, vendor),
+    )
+}
+
+/// Reads at most `limit` ids of `vendor`'s active index starting at `start`.
+pub fn read_active_vendor_escrow_index_page(
+    env: &Env,
+    vendor: &Address,
+    start: u64,
+    limit: u64,
+) -> Vec<u64> {
+    read_paged_id_window(
+        env,
+        |page| DataKey::ActiveVendorEscrow(vendor.clone(), page),
+        read_active_vendor_escrow_count(env, vendor),
+        start,
+        limit,
+    )
+}
+
+/// Overwrites `vendor`'s active index with `escrow_ids`, re-sharding into pages.
+pub fn write_active_vendor_escrow_index(env: &Env, vendor: &Address, escrow_ids: &Vec<u64>) {
+    clear_pages(
+        env,
+        |page| DataKey::ActiveVendorEscrow(vendor.clone(), page),
+        read_active_vendor_escrow_count(env, vendor),
+    );
+    write_pages(
+        env,
+        |page| DataKey::ActiveVendorEscrow(vendor.clone(), page),
+        &DataKey::ActiveVendorEscrowCount(vendor.clone()),
+        escrow_ids,
+    );
 }
 
 /// Total number of escrow ids indexed for `vendor`.
@@ -753,20 +809,52 @@ fn migrate_legacy_vendor_index(env: &Env, vendor: &Address) {
 /// Appends `escrow_id` to `buyer`'s paged escrow index.
 pub fn append_buyer_escrow_index(env: &Env, buyer: &Address, escrow_id: u64) {
     migrate_legacy_buyer_index(env, buyer);
-    let count = read_index_count(env, &DataKey::BuyerEscrowCount(buyer.clone()));
-    let page_key = DataKey::BuyerEscrow(buyer.clone(), count / crate::ESCROW_INDEX_PAGE_SIZE);
-    let mut page: Vec<u64> = env
-        .storage()
-        .persistent()
-        .get(&page_key)
-        .unwrap_or(Vec::new(env));
-    page.push_back(escrow_id);
-    env.storage().persistent().set(&page_key, &page);
-    extend_ttl_for_key(env, &page_key);
+    append_paged_id(
+        env,
+        |page| DataKey::BuyerEscrow(buyer.clone(), page),
+        &DataKey::BuyerEscrowCount(buyer.clone()),
+        escrow_id,
+    );
+    append_active_buyer_escrow_index(env, buyer, escrow_id);
+}
 
-    let count_key = DataKey::BuyerEscrowCount(buyer.clone());
-    env.storage().persistent().set(&count_key, &(count + 1));
-    extend_ttl_for_key(env, &count_key);
+/// Appends `escrow_id` to `buyer`'s active (non-terminal) escrow index.
+pub fn append_active_buyer_escrow_index(env: &Env, buyer: &Address, escrow_id: u64) {
+    append_paged_id(
+        env,
+        |page| DataKey::ActiveBuyerEscrow(buyer.clone(), page),
+        &DataKey::ActiveBuyerEscrowCount(buyer.clone()),
+        escrow_id,
+    );
+}
+
+/// Total number of escrow ids indexed in `buyer`'s active index.
+pub fn read_active_buyer_escrow_count(env: &Env, buyer: &Address) -> u32 {
+    read_index_count(env, &DataKey::ActiveBuyerEscrowCount(buyer.clone()))
+}
+
+/// Reads every escrow id in `buyer`'s active index in ascending order.
+pub fn read_active_buyer_escrow_index(env: &Env, buyer: &Address) -> Vec<u64> {
+    read_paged_ids(
+        env,
+        |page| DataKey::ActiveBuyerEscrow(buyer.clone(), page),
+        read_active_buyer_escrow_count(env, buyer),
+    )
+}
+
+/// Overwrites `buyer`'s active index with `escrow_ids`, re-sharding into pages.
+pub fn write_active_buyer_escrow_index(env: &Env, buyer: &Address, escrow_ids: &Vec<u64>) {
+    clear_pages(
+        env,
+        |page| DataKey::ActiveBuyerEscrow(buyer.clone(), page),
+        read_active_buyer_escrow_count(env, buyer),
+    );
+    write_pages(
+        env,
+        |page| DataKey::ActiveBuyerEscrow(buyer.clone(), page),
+        &DataKey::ActiveBuyerEscrowCount(buyer.clone()),
+        escrow_ids,
+    );
 }
 
 /// Total number of escrow ids indexed for `buyer`.
@@ -853,6 +941,82 @@ fn clear_pages(env: &Env, page_key: impl Fn(u32) -> DataKey, count: u32) {
         env.storage().persistent().remove(&page_key(page_idx));
         page_idx += 1;
     }
+}
+
+fn append_paged_id(
+    env: &Env,
+    page_key: impl Fn(u32) -> DataKey,
+    count_key: &DataKey,
+    escrow_id: u64,
+) {
+    let count = read_index_count(env, count_key);
+    let key = page_key(count / crate::ESCROW_INDEX_PAGE_SIZE);
+    let mut page: Vec<u64> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or(Vec::new(env));
+    page.push_back(escrow_id);
+    env.storage().persistent().set(&key, &page);
+    extend_ttl_for_key(env, &key);
+
+    env.storage().persistent().set(count_key, &(count + 1));
+    extend_ttl_for_key(env, count_key);
+}
+
+fn read_paged_ids(env: &Env, page_key: impl Fn(u32) -> DataKey, count: u32) -> Vec<u64> {
+    let mut result = Vec::new(env);
+    let mut page_idx = 0;
+    while page_idx < page_count(count) {
+        let key = page_key(page_idx);
+        if let Some(page) = env.storage().persistent().get::<DataKey, Vec<u64>>(&key) {
+            for id in page.iter() {
+                result.push_back(id);
+            }
+            extend_ttl_for_key(env, &key);
+        }
+        page_idx += 1;
+    }
+    result
+}
+
+fn read_paged_id_window(
+    env: &Env,
+    page_key: impl Fn(u32) -> DataKey,
+    count: u32,
+    start: u64,
+    limit: u64,
+) -> Vec<u64> {
+    let mut result = Vec::new(env);
+    let total = u64::from(count);
+    if start >= total || limit == 0 {
+        return result;
+    }
+    let end = start.saturating_add(limit).min(total);
+    let page_size = u64::from(crate::ESCROW_INDEX_PAGE_SIZE);
+    let mut i = start;
+    while i < end {
+        let Ok(page_idx) = u32::try_from(i / page_size) else {
+            break;
+        };
+        let key = page_key(page_idx);
+        let page_end = ((i / page_size) + 1) * page_size;
+        if let Some(page) = env.storage().persistent().get::<DataKey, Vec<u64>>(&key) {
+            extend_ttl_for_key(env, &key);
+            let mut j = i;
+            while j < end.min(page_end) {
+                let Ok(offset) = u32::try_from(j % page_size) else {
+                    break;
+                };
+                if let Some(id) = page.get(offset) {
+                    result.push_back(id);
+                }
+                j += 1;
+            }
+        }
+        i = end.min(page_end);
+    }
+    result
 }
 
 /// Writes `ids` into fixed-size pages and stores the total count under

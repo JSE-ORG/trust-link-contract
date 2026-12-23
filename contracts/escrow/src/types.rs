@@ -46,7 +46,9 @@ use soroban_sdk::{contracttype, Address, Bytes, BytesN, String, Symbol, Vec};
 /// | 43–47 | Instance | Admin Toggles | `MaxAppeals`, `MaxBasketSize`, appeal/recovery flags |
 /// | 48–51 | Instance | Packing & Config | `GlobalConfig`, timelock, upgrade log |
 /// | 52–54 | Instance/Persistent | Admin & Evidence | `InvalidatedTimelockOp`, `MerchantFeeTier`, `EvidenceLogRound` |
-/// | 55– | (future) | (reserve) | Append new keys here with documentation |
+/// | 55–61 | Persistent | Registries & Upgrade | `AllowedToken*`, `ApprovedResolver*`, `UpgradeCount` |
+/// | 62–65 | Persistent/Paged | Active Indexes | `ActiveVendorEscrow*`, `ActiveBuyerEscrow*` |
+/// | 66– | (future) | (reserve) | Append new keys here with documentation |
 ///
 /// **Example of upgrade BREAKING discriminants:**
 /// ```text
@@ -564,6 +566,36 @@ pub enum DataKey {
     /// Serialization: u32 (~4 bytes XDR)
     /// TTL: Extended on every `execute_upgrade`
     UpgradeCount,
+
+    /// Bounded page of a vendor's *active* (non-terminal) escrow index:
+    /// `ActiveVendorEscrow(vendor_address, page_index)` → `Vec<u64>`.
+    /// Maintained separately from the monotonic `VendorEscrow` index so
+    /// `prune_terminal_escrows` can compact settled IDs without shifting
+    /// `get_escrows_by_vendor` cursor pagination (issue #1493).
+    /// Discriminant: 62
+    /// Serialization: Vec<u64> (bounded, `ESCROW_INDEX_PAGE_SIZE` max)
+    /// TTL: Extended on append, query, and prune
+    ActiveVendorEscrow(Address, u32),
+
+    /// Total number of entries in a vendor's active escrow index.
+    /// Discriminant: 63
+    /// Serialization: u32 (~4 bytes XDR)
+    /// TTL: Extended on append and prune
+    ActiveVendorEscrowCount(Address),
+
+    /// Bounded page of a buyer's *active* (non-terminal) escrow index:
+    /// `ActiveBuyerEscrow(buyer_address, page_index)` → `Vec<u64>`.
+    /// Separate from the monotonic `BuyerEscrow` index (issue #1493).
+    /// Discriminant: 64
+    /// Serialization: Vec<u64> (bounded, `ESCROW_INDEX_PAGE_SIZE` max)
+    /// TTL: Extended on append, query, and prune
+    ActiveBuyerEscrow(Address, u32),
+
+    /// Total number of entries in a buyer's active escrow index.
+    /// Discriminant: 65
+    /// Serialization: u32 (~4 bytes XDR)
+    /// TTL: Extended on append and prune
+    ActiveBuyerEscrowCount(Address),
 }
 
 // ════════════════════════════════════════════════════════════════════════════════════════
@@ -649,12 +681,17 @@ mod discriminant_tests {
         let _approved_resolver_page = DataKey::ApprovedResolverPage(0u32);
         let _approved_resolver_count = DataKey::ApprovedResolverCount;
         let _upgrade_count = DataKey::UpgradeCount;
+        let _active_vendor_escrow = DataKey::ActiveVendorEscrow(crate::zero_address(&env), 0u32);
+        let _active_vendor_escrow_count =
+            DataKey::ActiveVendorEscrowCount(crate::zero_address(&env));
+        let _active_buyer_escrow = DataKey::ActiveBuyerEscrow(crate::zero_address(&env), 0u32);
+        let _active_buyer_escrow_count = DataKey::ActiveBuyerEscrowCount(crate::zero_address(&env));
     }
 
     /// Documents the total number of DataKey variants as of the last layout review.
     /// Update this constant when appending new variants and re-run `make check`.
     ///
-    /// **Current layout**: 62 variants (Discriminants 0–61).
+    /// **Current layout**: 66 variants (Discriminants 0–65).
     ///
     /// If you add a new variant:
     /// 1. Append it at the very end (after `EvidenceLogRound`).
@@ -675,17 +712,19 @@ mod discriminant_tests {
         // - Registry/upgrade bounds: 7 variants (AllowedToken, ApprovedResolver,
         //   AllowedTokenPage, AllowedTokenCount, ApprovedResolverPage,
         //   ApprovedResolverCount, UpgradeCount)
-        // Total: 62 variants, discriminants 0–61.
+        // - Active escrow indexes: 4 variants (ActiveVendorEscrow,
+        //   ActiveVendorEscrowCount, ActiveBuyerEscrow, ActiveBuyerEscrowCount)
+        // Total: 66 variants, discriminants 0–65.
 
         // Verify: This is a documentation check. The contract deploys if Soroban
         // successfully maps variants to XDR type codes. If you've removed a variant,
         // the discriminant of downstream variants will shift, and the host will fail
         // to deserialize storage written under the old discriminants on the first read.
         // Rust doesn't expose enum variant counts for `#[contracttype]` macros,
-        // so the expected count (54, discriminants 0–53) lives in the doc
+        // so the expected count (66, discriminants 0–65) lives in the doc
         // comments above as a checklist: if you add or remove variants, update
         // the number there and the layout table in the [`DataKey`] module docs.
-        const EXPECTED_VARIANT_COUNT: usize = 62;
+        const EXPECTED_VARIANT_COUNT: usize = 66;
         const _: () = ();
     }
 

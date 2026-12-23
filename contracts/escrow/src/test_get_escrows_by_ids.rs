@@ -107,3 +107,53 @@ fn test_get_escrows_by_ids_truncates_beyond_cap_and_keeps_none_slots() {
     // Empty input yields an empty result.
     assert_eq!(client.get_escrows_by_ids(&Vec::new(&env)).len(), 0);
 }
+
+#[test]
+fn test_get_escrows_by_ids_optional_handles_missing_and_enforces_cap() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let token = register_token(&env);
+    let (_contract_id, client, _admin, _fee_collector) = setup_contract(&env);
+
+    let seller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let resolver = Address::generate(&env);
+
+    let id1 = create_funded_escrow(
+        &env, &client, &seller, &buyer, &resolver, &token, 100, 0, 3600,
+    );
+    let id2 = create_funded_escrow(
+        &env, &client, &seller, &buyer, &resolver, &token, 200, 0, 3600,
+    );
+
+    // [id1, 99999, id2] -> [Some(e1), None, Some(e2)]
+    let mut ids = Vec::new(&env);
+    ids.push_back(id1);
+    ids.push_back(99_999_u64);
+    ids.push_back(id2);
+
+    let res = client.get_escrows_by_ids_optional(&ids);
+    assert_eq!(res.len(), 3);
+    assert_eq!(res.get(0).unwrap().unwrap().amount, 100_i128);
+    assert!(res.get(1).unwrap().is_none());
+    assert_eq!(res.get(2).unwrap().unwrap().amount, 200_i128);
+
+    // Exact cap (50) succeeds.
+    let cap = crate::MAX_IDS_PER_QUERY;
+    let mut exact = Vec::new(&env);
+    for i in 0..cap {
+        exact.push_back(if i == 0 { id1 } else { 50_000 + u64::from(i) });
+    }
+    assert_eq!(client.get_escrows_by_ids_optional(&exact).len(), cap);
+
+    // Over cap (51) returns InputTooLong rather than silently truncating.
+    exact.push_back(id2);
+    assert_eq!(
+        client.try_get_escrows_by_ids_optional(&exact),
+        Err(Ok(crate::ContractError::InputTooLong))
+    );
+
+    // Empty input returns Ok(empty Vec).
+    assert_eq!(client.get_escrows_by_ids_optional(&Vec::new(&env)).len(), 0);
+}

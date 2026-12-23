@@ -2055,3 +2055,30 @@ pub fn emit_accumulated_fees_claimed(env: &Env, collector: Address, token: Addre
         },
     );
 }
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexPruned {
+    pub schema_version: u32,
+    pub user: Address,
+    pub pruned_count: u32,
+    pub remaining_count: u32,
+    pub timestamp: u64,
+}
+
+/// Topic: `(symbol_short!("Index"), symbol_short!("Pruned"))`, data: `IndexPruned`.
+///
+/// Emitted by `prune_terminal_escrows` when at least one terminal escrow ID is
+/// removed from a user's active index pages (issue #1493).
+pub fn emit_index_pruned(env: &Env, user: Address, pruned_count: u32, remaining_count: u32) {
+    env.events().publish(
+        (symbol_short!("Index"), symbol_short!("Pruned")),
+        IndexPruned {
+            schema_version: EVENT_SCHEMA_VERSION,
+            user,
+            pruned_count,
+            remaining_count,
+            timestamp: env.ledger().timestamp(),
+        },
+    );
+}

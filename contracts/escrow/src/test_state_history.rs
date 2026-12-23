@@ -277,3 +277,81 @@ fn lifecycle_event_indexes_order_transitions_at_the_same_timestamp() {
         assert_eq!(timestamp, 1_000);
     }
 }
+
+#[test]
+fn state_history_page_slices_accurately_and_respects_bound() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, seller, resolver, token, _admin) = setup(&env);
+    let buyer = Address::generate(&env);
+    let amount = 1_000_i128;
+    token::StellarAssetClient::new(&env, &token).mint(&buyer, &amount);
+
+    env.ledger().set_timestamp(100);
+    let escrow_id = client.create_escrow_8(
+        &single_payee(&env, &seller).into_val(&env),
+        &Some(buyer.clone()),
+        &resolver,
+        &token,
+        &amount,
+        &0_u32,
+        &3_600_u64,
+    );
+
+    // Execute 20 additional appeal/sanction-style transitions.
+    env.as_contract(&client.address, || {
+        for i in 1..=20u64 {
+            env.ledger().set_timestamp(100 + i * 10);
+            let state = if i % 2 == 1 {
+                EscrowState::Disputed
+            } else {
+                EscrowState::PendingFinalization
+            };
+            crate::internal::append_state_history(&env, escrow_id, &state);
+        }
+    });
+
+    let full = client.get_state_history(&escrow_id);
+    assert_eq!(full.len(), 21);
+
+    let p0 = client.get_state_history_page(&escrow_id, &0, &5);
+    assert_eq!(p0.len(), 5);
+    for i in 0..5 {
+        assert_eq!(p0.get(i).unwrap(), full.get(i).unwrap());
+    }
+
+    let p1 = client.get_state_history_page(&escrow_id, &5, &10);
+    assert_eq!(p1.len(), 10);
+    for i in 0..10 {
+        assert_eq!(p1.get(i).unwrap(), full.get(5 + i).unwrap());
+    }
+
+    let p2 = client.get_state_history_page(&escrow_id, &15, &20);
+    assert_eq!(p2.len(), 6);
+    for i in 0..6 {
+        assert_eq!(p2.get(i).unwrap(), full.get(15 + i).unwrap());
+    }
+
+    // Out-of-range start and zero limit return empty pages.
+    assert_eq!(client.get_state_history_page(&escrow_id, &99, &10).len(), 0);
+    assert_eq!(client.get_state_history_page(&escrow_id, &0, &0).len(), 0);
+
+    // Missing escrow returns EscrowNotFound.
+    assert_eq!(
+        client.try_get_state_history_page(&(escrow_id + 1), &0, &10),
+        Err(Ok(ContractError::EscrowNotFound))
+    );
+
+    // Push past MAX_STATE_HISTORY_ENTRIES and verify clamping + bounded storage.
+    env.as_contract(&client.address, || {
+        for i in 0..50u64 {
+            env.ledger().set_timestamp(500 + i * 10);
+            crate::internal::append_state_history(&env, escrow_id, &EscrowState::Disputed);
+        }
+    });
+    let capped = client.get_state_history(&escrow_id);
+    assert_eq!(capped.len(), crate::MAX_STATE_HISTORY_ENTRIES);
+    let page_all = client.get_state_history_page(&escrow_id, &0, &200);
+    assert_eq!(page_all.len(), crate::MAX_STATE_HISTORY_ENTRIES);
+    assert_eq!(page_all, capped);
+}

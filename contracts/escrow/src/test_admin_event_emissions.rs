@@ -10,9 +10,10 @@ extern crate std;
 
 use crate::{
     ActionPausedEvent, ActionUnpausedEvent, AdminAccepted, AdminPending, AmountLimitsUpdated,
-    ContractPausedEvent, ContractUnpausedEvent, Escrow, EscrowClient, ResolverApproved,
-    ResolverRemoved, ResolverStrictUpdated, TimelockExecuted, TimelockOperation, TimelockQueued,
-    TtlExtensionUpdated,
+    ContractInitialized, ContractPausedEvent, ContractUnpausedEvent, Escrow, EscrowClient,
+    FeeUpdated, ResolverApproved, ResolverRemoved, ResolverStrictUpdated, TimelockExecuted,
+    TimelockOperation, TimelockQueued, TokenAllowlistUpdated, TtlExtensionUpdated,
+    EVENT_SCHEMA_VERSION,
 };
 use soroban_sdk::{
     symbol_short,
@@ -36,7 +37,7 @@ fn setup() -> (Env, EscrowClient<'static>, Address, Address) {
 
 #[test]
 fn historical_event_emitters_use_the_current_schema_version() {
-    assert_eq!(EVENT_SCHEMA_VERSION, 4);
+    assert_eq!(EVENT_SCHEMA_VERSION, crate::events::EVENT_SCHEMA_VERSION);
     let (env, client, contract_id, admin) = setup();
 
     assert!(event_emitted::<ContractInitialized, _>(

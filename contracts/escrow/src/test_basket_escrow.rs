@@ -594,7 +594,7 @@ fn multi_payee_basket_distribution_emits_each_net_payout_once() {
             .storage()
             .persistent()
             .set(&crate::DataKey::Escrow(escrow_id), &escrow);
-        crate::internal::distribute_basket_tokens(&fx.env, escrow_id, &payees, None).unwrap();
+        crate::internal::distribute_basket_tokens(&fx.env, escrow_id, &payees, 0).unwrap();
     });
 
     assert!(crate::test::has_event_with_topics::<

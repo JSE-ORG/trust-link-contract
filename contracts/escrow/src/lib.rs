@@ -464,6 +464,7 @@ fn resolve_or_vote_internal(
 
 mod malicious_token;
 mod test;
+mod test_active_escrow_index;
 mod test_address_registries;
 mod test_admin;
 mod test_admin_event_emissions;

@@ -367,13 +367,15 @@ fn reject_delivery_proposal_impl(
             resolution_memo: Bytes::new(env),
         };
 
-        save_escrow(env, escrow_id, &escrow, Some(&prev_state));
+        let transition_index = save_escrow(env, escrow_id, &escrow, Some(&prev_state))
+            .ok_or(ContractError::InvalidStateTransition)?;
         save_dispute(env, escrow_id, &dispute_data);
         clear_delivery_proposal(env, escrow_id);
         increment_sharded_counter(env, COUNTER_KIND_DISPUTED, escrow_id)?;
         emit_dispute_raised(
             env,
             escrow_id,
+            transition_index,
             buyer,
             reason,
             description,
@@ -385,6 +387,10 @@ fn reject_delivery_proposal_impl(
         env.storage().persistent().remove(&key);
         emit_delivery_proposal_cancelled(env, escrow_id);
     }
+
+    Ok(())
+}
+
 fn fund_escrow_internal(
     env: &Env,
     escrow_id: u64,
@@ -1452,7 +1458,7 @@ impl Escrow {
 
     /// Buyer rejects a pending delivery proposal (issue #912). The escrow
     /// remains in its current state; use
-    /// `reject_delivery_proposal_with_dispute` to atomically open a dispute.
+    /// `reject_delivery_or_dispute` to atomically open a dispute.
     pub fn reject_delivery_proposal(
         env: Env,
         caller: Address,
@@ -1469,7 +1475,7 @@ impl Escrow {
     /// `InvalidEvidenceHash`. The escrow must still be within its dispute
     /// window. On success, the proposal is deleted and both
     /// `DeliveryProposalCancelled` and `DisputeRaised` are emitted.
-    pub fn reject_delivery_proposal_with_dispute(
+    pub fn reject_delivery_or_dispute(
         env: Env,
         caller: Address,
         escrow_id: u64,
@@ -1629,7 +1635,7 @@ impl Escrow {
 
         ensure_action_not_paused(&env, Symbol::new(&env, "co_signed_release"))?;
         crate::internal::ensure_not_expired(&env, escrow_id)?;
-        let mut escrow = load_escrow(&env, escrow_id)?;
+        let escrow = load_escrow(&env, escrow_id)?;
 
         let buyer = escrow
             .buyer
@@ -1662,8 +1668,14 @@ impl Escrow {
             return Err(ContractError::InvalidState);
         }
 
-        let fee_config = read_fee_config(&env);
         let fee_collector = crate::storage::require_fee_collector(&env)?;
+        let snapshot_fee_bps = escrow.fee_bps;
+        let first_payee_addr = escrow
+            .payees
+            .inner
+            .get(0)
+            .ok_or(ContractError::PayeeIndexOutOfBounds)?
+            .address;
 
         let prev_state = escrow.state.clone();
         let mut updated = escrow;
@@ -1676,27 +1688,22 @@ impl Escrow {
         clear_delivery_proposal(&env, escrow_id);
         record_escrow_completed(&env, escrow_id)?;
 
-        transfer_with_protocol_fee(
+        crate::helpers::payout::transfer_with_protocol_fee(
             &env,
             &updated.token,
-            &first_payee,
+            &first_payee_addr,
             &fee_collector,
             updated.amount,
-            fee_config.protocol_fee_bps,
+            snapshot_fee_bps,
         )?;
-        distribute_basket_tokens(
-            &env,
-            escrow_id,
-            &updated.payees,
-            fee_config.protocol_fee_bps,
-        )?;
+        distribute_basket_tokens(&env, escrow_id, &updated.payees, snapshot_fee_bps)?;
         let co_signed_payees = updated.payees.len();
         emit_escrow_completed(
             &env,
             escrow_id,
             transition_index,
             first_payee_addr,
-            escrow.amount,
+            updated.amount,
             snapshot_fee_bps,
             co_signed_payees,
             soroban_sdk::symbol_short!("CoSigned"),
@@ -2455,7 +2462,7 @@ impl Escrow {
             } else if call.function == s_get_dispute {
                 dispatch_get_dispute(&env, &call.args)?
             } else if call.function == s_get_fee_config {
-                dispatch_get_fee_config(&env, &call.args)
+                dispatch_get_fee_config(&env, &call.args)?
             } else if call.function == s_set_arbitration_fee {
                 dispatch_set_arbitration_fee(&env, &call.args)?
             } else if call.function == s_get_arbitration_fee {
@@ -2596,15 +2603,21 @@ fn dispatch_get_dispute(env: &Env, args: &Vec<Val>) -> Result<Val, ContractError
     Ok(res.into_val(env))
 }
 
-fn dispatch_get_fee_config(env: &Env, _args: &Vec<Val>) -> Val {
-    Escrow::get_fee_config(env.clone()).into_val(env)
+fn dispatch_get_fee_config(env: &Env, _args: &Vec<Val>) -> Result<Val, ContractError> {
+    Ok(Escrow::get_fee_config(env.clone())?.into_val(env))
 }
 
+#[cfg(any(test, feature = "testutils"))]
 fn dispatch_set_arbitration_fee(env: &Env, args: &Vec<Val>) -> Result<Val, ContractError> {
     let caller: Address = parse_arg(env, args, 0)?;
     let fee_bps: u32 = parse_arg(env, args, 1)?;
     Escrow::set_arbitration_fee(env.clone(), caller, fee_bps)?;
     Ok(().into_val(env))
+}
+
+#[cfg(not(any(test, feature = "testutils")))]
+fn dispatch_set_arbitration_fee(_env: &Env, _args: &Vec<Val>) -> Result<Val, ContractError> {
+    Err(ContractError::InvalidOperation)
 }
 
 fn dispatch_get_arbitration_fee(env: &Env, _args: &Vec<Val>) -> Val {

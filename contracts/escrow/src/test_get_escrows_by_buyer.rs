@@ -112,7 +112,7 @@ fn test_buyer_index_populated_on_fund() {
 }
 
 #[test]
-fn test_get_escrows_by_buyer_fallback_scan() {
+fn test_get_escrows_by_buyer_no_linear_scan_and_backfill() {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -124,9 +124,8 @@ fn test_get_escrows_by_buyer_fallback_scan() {
     let buyer_2 = Address::generate(&env);
     let resolver = Address::generate(&env);
 
-    // Create escrows with buyers specified but DO NOT fund them.
-    // Without fund_escrow, no BuyerEscrowIndex is written, forcing the
-    // fallback O(n) scan path in get_escrows_by_buyer.
+    // Create escrows with buyers specified but DO NOT fund them, so no
+    // BuyerEscrow index entry is written automatically.
     let id1 = client.create_escrow_8(
         &seller.clone().into_val(&env),
         &Some(buyer_1.clone()),
@@ -155,25 +154,33 @@ fn test_get_escrows_by_buyer_fallback_scan() {
         &3600_u64,
     );
 
-    // buyer_1 should find both escrows via the fallback scan (no index exists)
+    // Deterministic index read does NOT perform a linear scan.
+    assert_eq!(client.get_escrows_by_buyer(&buyer_1).len(), 0);
+    assert_eq!(client.get_escrows_by_buyer(&buyer_2).len(), 0);
+
+    // Explicit migration helper backfills the index range.
+    let backfilled = client.backfill_buyer_index_range(&id1, &id3);
+    assert_eq!(backfilled, 3);
+
+    // Calling backfill again is idempotent (no duplicate entries).
+    assert_eq!(client.backfill_buyer_index_range(&id1, &id3), 0);
+
     let escrows_1 = client.get_escrows_by_buyer(&buyer_1);
     assert_eq!(escrows_1.len(), 2);
     assert_eq!(escrows_1.get(0).unwrap(), id1);
     assert_eq!(escrows_1.get(1).unwrap(), id2);
 
-    // buyer_2 should find their escrow
     let escrows_2 = client.get_escrows_by_buyer(&buyer_2);
     assert_eq!(escrows_2.len(), 1);
     assert_eq!(escrows_2.get(0).unwrap(), id3);
 
     // Unknown buyer gets empty result
     let buyer_3 = Address::generate(&env);
-    let escrows_3 = client.get_escrows_by_buyer(&buyer_3);
-    assert_eq!(escrows_3.len(), 0);
+    assert_eq!(client.get_escrows_by_buyer(&buyer_3).len(), 0);
 }
 
 #[test]
-fn test_get_escrows_by_buyer_fallback_scan_many_escrows() {
+fn test_backfill_buyer_index_range_many_escrows() {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -184,7 +191,7 @@ fn test_get_escrows_by_buyer_fallback_scan_many_escrows() {
     let buyer = Address::generate(&env);
     let resolver = Address::generate(&env);
 
-    // Create 15 escrows for the same buyer without funding, forcing fallback scan
+    // Create 15 escrows for the same buyer without funding.
     let mut expected_ids: Vec<u64> = Vec::new(&env);
     for _ in 0..15 {
         let id = client.create_escrow_8(
@@ -213,6 +220,10 @@ fn test_get_escrows_by_buyer_fallback_scan_many_escrows() {
         );
     }
 
+    assert_eq!(client.get_escrows_by_buyer(&buyer).len(), 0);
+    let backfilled = client.backfill_buyer_index_range(&1, &20);
+    assert_eq!(backfilled, 20);
+
     let escrows = client.get_escrows_by_buyer(&buyer);
     assert_eq!(escrows.len(), 15);
     for i in 0..15 {
@@ -220,10 +231,10 @@ fn test_get_escrows_by_buyer_fallback_scan_many_escrows() {
     }
 }
 
-/// Issue #1070: with more than 10 escrows, the paged index and the fallback
-/// scan (taken when the index is empty) return the same ascending IDs.
+/// After clearing a buyer's index, `get_escrows_by_buyer` returns empty until
+/// `backfill_buyer_index_range` restores the exact ascending IDs.
 #[test]
-fn test_index_and_fallback_scan_agree_for_many_escrows() {
+fn test_backfill_restores_cleared_buyer_index() {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -251,10 +262,24 @@ fn test_index_and_fallback_scan_agree_for_many_escrows() {
     let via_index = client.get_escrows_by_buyer(&buyer);
     assert_eq!(via_index, expected);
 
-    // Empty the buyer's index so the fallback scan is used.
+    // Clear the buyer's index: deterministic read returns empty (no linear scan).
     env.as_contract(&client.address, || {
         crate::storage::write_buyer_escrow_index(&env, &buyer, &Vec::new(&env));
     });
-    let via_fallback = client.get_escrows_by_buyer(&buyer);
-    assert_eq!(via_fallback, via_index);
+    assert_eq!(client.get_escrows_by_buyer(&buyer).len(), 0);
+
+    // Backfill restores the exact IDs in ascending order.
+    let count = client.backfill_buyer_index_range(&1, &16);
+    assert_eq!(count, 12);
+    assert_eq!(client.get_escrows_by_buyer(&buyer), via_index);
+
+    // Invalid ranges are rejected cleanly.
+    assert_eq!(
+        client.try_backfill_buyer_index_range(&0, &5),
+        Err(Ok(crate::ContractError::InvalidAmount))
+    );
+    assert_eq!(
+        client.try_backfill_buyer_index_range(&10, &5),
+        Err(Ok(crate::ContractError::InvalidAmount))
+    );
 }

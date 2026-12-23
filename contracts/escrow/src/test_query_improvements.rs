@@ -145,10 +145,13 @@ fn test_get_escrows_by_buyer_fallback_without_ttl_extension() {
         );
     }
 
-    // Query should return only target buyer's escrows (in creation order)
+    // Query performs deterministic index read (no fallback linear scan).
+    assert_eq!(client.get_escrows_by_buyer(&buyer_target).len(), 0);
+
+    // Backfill the explicit range so target buyer's escrows are indexed.
+    assert_eq!(client.backfill_buyer_index_range(&1, &15), 15);
     let result = client.get_escrows_by_buyer(&buyer_target);
     assert_eq!(result.len(), 5);
-    // Results are in ascending (creation) order after the fallback scan
     for i in 0..5 {
         let expected_id = target_ids.get(i).unwrap();
         assert_eq!(result.get(i).unwrap(), expected_id);

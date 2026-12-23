@@ -965,7 +965,7 @@ fn reject_delivery_proposal_with_dispute_is_atomic() {
     let reason = Symbol::new(&env, "ITEM_NOT_RECEIVED");
     let evidence_hash = soroban_sdk::BytesN::from_array(&env, &[0x42; 32]);
 
-    client.reject_delivery_proposal_with_dispute(
+    client.reject_delivery_or_dispute(
         &buyer,
         &id,
         &true,
@@ -1016,7 +1016,7 @@ fn reject_delivery_proposal_with_invalid_dispute_leaves_proposal_pending() {
     env.mock_all_auths();
     let (_contract_id, client, admin, _fee_collector) = setup_contract(&env);
     let (id, _seller, buyer) = shipped_with_proposal(&env, &client, &admin);
-    let res = client.try_reject_delivery_proposal_with_dispute(
+    let res = client.try_reject_delivery_or_dispute(
         &buyer,
         &id,
         &true,
@@ -1029,7 +1029,7 @@ fn reject_delivery_proposal_with_invalid_dispute_leaves_proposal_pending() {
     assert!(has_delivery_proposal(&env, &client, id));
     assert!(client.get_dispute(&id).is_none());
 
-    let res = client.try_reject_delivery_proposal_with_dispute(
+    let res = client.try_reject_delivery_or_dispute(
         &buyer,
         &id,
         &true,

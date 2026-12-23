@@ -4,7 +4,7 @@ use crate::test_helpers::setup_contract;
 use crate::{ContractError, TimelockCancelled, TimelockOperation};
 use soroban_sdk::{
     symbol_short,
-    testutils::{Address as _, Events as _},
+    testutils::{Address as _, Events as _, Ledger as _},
     Address, Env, Symbol, TryFromVal, Val,
 };
 

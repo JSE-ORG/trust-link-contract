@@ -643,27 +643,6 @@ impl Escrow {
                 if accounted != escrow.amount {
                     return Err(ContractError::AmountCalculationOverflow);
                 }
-                distribute_basket_tokens(&env, escrow_id, &escrow.payees, escrow.fee_bps)?;
-            }
-            ResolutionType::Refund => {
-                payout(&env, &escrow.token, &recipient, allocation.buyer_amount);
-                payout_basket_tokens(&env, escrow_id, &recipient, None)?;
-            }
-            ResolutionType::Split(seller_bps) => {
-                let buyer = escrow
-                    .buyer
-                    .clone()
-                    .ok_or(ContractError::EscrowHasNoBuyer)?;
-                for instruction in allocation.payee_allocations.iter() {
-                    payout(
-                        &env,
-                        &escrow.token,
-                        &instruction.recipient,
-                        instruction.amount,
-                    );
-                }
-                payout(&env, &escrow.token, &buyer, allocation.buyer_amount);
-                distribute_split_basket_tokens(
                 payout(&env, &escrow.token, &recipient, payee_net);
                 payout(&env, &escrow.token, buyer, buyer_net);
                 crate::internal::distribute_split_basket_tokens(
@@ -801,7 +780,6 @@ impl Escrow {
             dispute_data.arbitration_fee,
             dispute_data.resolver_fee,
             next_appeal_count,
-            dispute_data.appeal_count,
         )?;
         let fee_collector: Option<Address> = if appeal_fee > 0 {
             Some(

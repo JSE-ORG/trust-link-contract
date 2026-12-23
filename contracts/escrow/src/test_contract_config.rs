@@ -101,3 +101,45 @@ fn test_get_contract_config_requires_admin() {
     config = client.get_contract_config();
     assert_eq!(config.admin, new_admin);
 }
+
+#[test]
+fn test_config_and_stats_queries_require_initialization() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(Escrow, ());
+    let client = EscrowClient::new(&env, &contract_id);
+
+    // Pre-init probes stay safe.
+    assert_eq!(client.get_version(), crate::CONTRACT_VERSION);
+    assert!(!client.is_contract_initialized());
+
+    // All config and stats queries fail with NotInitialized (35).
+    assert_eq!(
+        client.try_get_public_config(),
+        Err(Ok(crate::ContractError::NotInitialized))
+    );
+    assert_eq!(
+        client.try_get_contract_config(),
+        Err(Ok(crate::ContractError::NotInitialized))
+    );
+    assert_eq!(
+        client.try_get_fee_config(),
+        Err(Ok(crate::ContractError::NotInitialized))
+    );
+    assert_eq!(
+        client.try_get_stats(),
+        Err(Ok(crate::ContractError::NotInitialized))
+    );
+
+    // After initialize(), all succeed and probe returns true.
+    let admin = Address::generate(&env);
+    let fee_collector = Address::generate(&env);
+    client.initialize(&admin, &fee_collector, &0_u32);
+
+    assert!(client.is_contract_initialized());
+    assert!(client.try_get_public_config().is_ok());
+    assert!(client.try_get_contract_config().is_ok());
+    assert!(client.try_get_fee_config().is_ok());
+    assert!(client.try_get_stats().is_ok());
+}

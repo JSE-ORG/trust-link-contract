@@ -25,6 +25,7 @@ struct Setup {
     seller: Address,
     buyer: Address,
     token: Address,
+    resolvers: Vec<Address>,
     escrow_id: u64,
 }
 
@@ -100,6 +101,7 @@ fn setup_disputed(threshold: u32, resolver_count: u32) -> Setup {
         seller,
         buyer,
         token,
+        resolvers,
         escrow_id,
     }
 }

@@ -195,6 +195,22 @@
                           },
                           {
                             "key": {
+                              "symbol": "max_appeals"
+                            },
+                            "val": {
+                              "u32": 3
+                            }
+                          },
+                          {
+                            "key": {
+                              "symbol": "max_basket_size"
+                            },
+                            "val": {
+                              "u32": 20
+                            }
+                          },
+                          {
+                            "key": {
                               "symbol": "min_amount"
                             },
                             "val": {
@@ -227,6 +243,14 @@
                           },
                           {
                             "key": {
+                              "symbol": "timelock_delay"
+                            },
+                            "val": {
+                              "u64": "86400"
+                            }
+                          },
+                          {
+                            "key": {
                               "symbol": "treasury"
                             },
                             "val": "void"
@@ -251,7 +275,7 @@
                         ]
                       },
                       "val": {
-                        "u32": 2
+                        "u32": 3
                       }
                     }
                   ]

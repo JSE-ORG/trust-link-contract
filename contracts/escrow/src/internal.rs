@@ -910,11 +910,23 @@ fn decode_escrow(
     EscrowData::try_from_val(env, &val).map_err(|_| ContractError::StorageDecodeError)
 }
 
-pub(crate) fn load_escrow(env: &Env, id: u64) -> Result<EscrowData, ContractError> {
+pub(crate) fn is_terminal_state(state: &EscrowState) -> bool {
+    matches!(
+        state,
+        EscrowState::Completed
+            | EscrowState::Refunded
+            | EscrowState::Canceled
+            | EscrowState::Expired
+    )
+}
+
+/// Reads an escrow record without extending its persistent storage TTL.
+///
+/// Used by batch and simulation-oriented read queries (`get_escrows_by_ids`,
+/// `get_escrows_by_ids_optional`, `get_state_history_page`) so read paths do
+/// not incur persistent write side effects.
+pub(crate) fn peek_escrow(env: &Env, id: u64) -> Result<EscrowData, ContractError> {
     let key = DataKey::Escrow(id);
-    // Read as an untyped `Val` first: a typed `Map` read would silently
-    // return `None` for a present-but-wrong-shaped payload and masquerade as
-    // `EscrowNotFound` (issue #1410).
     let raw_val: soroban_sdk::Val = env
         .storage()
         .persistent()
@@ -922,7 +934,12 @@ pub(crate) fn load_escrow(env: &Env, id: u64) -> Result<EscrowData, ContractErro
         .ok_or(ContractError::EscrowNotFound)?;
     let raw = soroban_sdk::Map::<Symbol, soroban_sdk::Val>::try_from_val(env, &raw_val)
         .map_err(|_| ContractError::StorageDecodeError)?;
-    let escrow = decode_escrow(env, raw)?;
+    decode_escrow(env, raw)
+}
+
+pub(crate) fn load_escrow(env: &Env, id: u64) -> Result<EscrowData, ContractError> {
+    let escrow = peek_escrow(env, id)?;
+    let key = DataKey::Escrow(id);
     let ext = get_ttl_extension(env);
     env.storage()
         .persistent()
@@ -1486,7 +1503,12 @@ pub(crate) fn payout_basket_tokens(
     // fees are paid directly to the configured treasury.
     let fee_context = if let Some(fee_bps) = fee_bps {
         let config = crate::storage::read_global_config(env);
-        Some((fee_bps, escrow.platform_fee_bps, config.treasury))
+        Some((
+            fee_bps,
+            escrow.platform_fee_bps,
+            config.fee_collector,
+            config.treasury,
+        ))
     } else {
         None
     };
@@ -1501,21 +1523,23 @@ pub(crate) fn payout_basket_tokens(
         if !is_transferable_basket_entry(&entry, primary_token) {
             continue;
         }
-        let (net_amount, fee) = if let Some((fee_bps, platform_fee_bps, treasury)) = &fee_context {
-            crate::helpers::payout::transfer_basket_with_fees(
-                env,
-                escrow_id,
-                &entry.token,
-                recipient,
-                entry.amount,
-                *fee_bps,
-                *platform_fee_bps,
-                treasury.as_ref(),
-            )?
-        } else {
-            crate::helpers::payout::payout(env, &entry.token, recipient, entry.amount);
-            (entry.amount, 0)
-        };
+        let (net_amount, fee) =
+            if let Some((fee_bps, platform_fee_bps, fee_collector, treasury)) = &fee_context {
+                crate::helpers::payout::transfer_basket_with_fees(
+                    env,
+                    escrow_id,
+                    &entry.token,
+                    recipient,
+                    entry.amount,
+                    *fee_bps,
+                    *platform_fee_bps,
+                    fee_collector.as_ref(),
+                    treasury.as_ref(),
+                )?
+            } else {
+                crate::helpers::payout::payout(env, &entry.token, recipient, entry.amount);
+                (entry.amount, 0)
+            };
         crate::events::emit_basket_token_payout(
             env,
             escrow_id,
@@ -1614,7 +1638,7 @@ pub(crate) fn distribute_basket_tokens(
 ) -> Result<(), ContractError> {
     let escrow = load_escrow(env, escrow_id)?;
     let primary_token = &escrow.token;
-    let basket_tokens = load_basket_tokens(env, escrow_id);
+    let basket_tokens = load_basket_tokens(env, escrow_id)?;
 
     let config = crate::storage::read_global_config(env);
 
@@ -1648,15 +1672,9 @@ pub(crate) fn distribute_basket_tokens(
                 .inner
                 .get(payee_index)
                 .ok_or(ContractError::PayeeIndexOutOfBounds)?;
-            let payee_amount =
-                crate::helpers::payout::floored_payee_share(net_amount, payee.bps)?;
+            let payee_amount = crate::helpers::payout::floored_payee_share(net_amount, payee.bps)?;
             if payee_amount > 0 {
-                crate::helpers::payout::payout(
-                    env,
-                    &entry.token,
-                    &payee.address,
-                    payee_amount,
-                );
+                crate::helpers::payout::payout(env, &entry.token, &payee.address, payee_amount);
                 crate::events::emit_basket_token_payout(
                     env,
                     escrow_id,
@@ -1674,7 +1692,7 @@ pub(crate) fn distribute_basket_tokens(
                 escrow_id,
                 entry.token.clone(),
                 payee.address,
-                amount,
+                payee_amount,
             );
         }
         let first_payee = payees
@@ -1682,12 +1700,7 @@ pub(crate) fn distribute_basket_tokens(
             .get(0)
             .ok_or(ContractError::PayeeIndexOutOfBounds)?;
         if remaining > 0 {
-            crate::helpers::payout::payout(
-                env,
-                &entry.token,
-                &first_payee.address,
-                remaining,
-            );
+            crate::helpers::payout::payout(env, &entry.token, &first_payee.address, remaining);
             crate::events::emit_basket_token_payout(
                 env,
                 escrow_id,
@@ -1739,7 +1752,7 @@ pub(crate) fn distribute_split_basket_tokens(
         );
     }
     let basket_tokens = load_basket_tokens(env, escrow_id)?;
-    let treasury = crate::storage::get_treasury_address(env);
+    let config = crate::storage::read_global_config(env);
     for i in 0..basket_tokens.len() {
         let entry = basket_tokens
             .get(i)
@@ -1747,8 +1760,7 @@ pub(crate) fn distribute_split_basket_tokens(
         if !is_transferable_basket_entry(&entry, &escrow.token) {
             continue;
         }
-        let protocol_fee =
-            crate::helpers::payout::calculate_fee(entry.amount, fee_bps)?;
+        let protocol_fee = crate::helpers::payout::calculate_fee(entry.amount, fee_bps)?;
         let platform_fee = match config.treasury.as_ref() {
             Some(_) => {
                 crate::helpers::payout::calculate_fee(entry.amount, escrow.platform_fee_bps)?
@@ -1782,13 +1794,7 @@ pub(crate) fn distribute_split_basket_tokens(
         let buyer_net = buyer_amount
             .checked_sub(buyer_fee)
             .ok_or(ContractError::AmountCalculationOverflow)?;
-        distribute_to_payees(
-            env,
-            &entry.token,
-            payees,
-            seller_net,
-            Some(escrow_id),
-        )?;
+        distribute_to_payees(env, &entry.token, payees, seller_net, Some(escrow_id))?;
         payout(env, &entry.token, buyer, buyer_net);
         if let Some(treasury_addr) = config.treasury.as_ref() {
             crate::helpers::payout::payout_platform_fee(
@@ -1799,20 +1805,31 @@ pub(crate) fn distribute_split_basket_tokens(
                 platform_fee,
             );
         }
-        for index in 0..shares.len() {
-            let share = shares
-                .get(index)
-                .ok_or(ContractError::PayeeIndexOutOfBounds)?;
+        let mut remaining_seller = seller_net;
+        for index in 1..payees.inner.len() {
             let payee = payees
                 .inner
                 .get(index)
                 .ok_or(ContractError::PayeeIndexOutOfBounds)?;
+            let share = crate::helpers::payout::floored_payee_share(seller_net, payee.bps)?;
+            remaining_seller = remaining_seller
+                .checked_sub(share)
+                .ok_or(ContractError::ArithmeticError)?;
             crate::events::emit_basket_token_settled(
                 env,
                 escrow_id,
                 entry.token.clone(),
                 payee.address,
                 share,
+            );
+        }
+        if let Some(first_payee) = payees.inner.get(0) {
+            crate::events::emit_basket_token_settled(
+                env,
+                escrow_id,
+                entry.token.clone(),
+                first_payee.address,
+                remaining_seller,
             );
         }
         crate::events::emit_basket_token_settled(
