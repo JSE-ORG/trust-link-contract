@@ -2714,7 +2714,7 @@ fn multi_and_fallback_baskets_support_expiry_and_grace_period() {
     client.fund_basket_escrow(&fallback, &fx.buyer);
     assert_eq!(
         client.try_reclaim_expired(&fallback),
-        Err(Ok(ContractError::InvalidState))
+        Err(Ok(ContractError::GracePeriodNotElapsed))
     );
     fx.env.ledger().set_timestamp(expiry + grace);
     client.reclaim_expired(&fallback);

@@ -1070,7 +1070,7 @@ fn emergency_drain_clears_delivery_proposal() {
 }
 
 #[test]
-fn reclaim_expired_clears_delivery_proposal() {
+fn reclaim_expired_rejects_shipped_escrow_with_delivery_proposal() {
     let env = Env::default();
     env.mock_all_auths();
     let (_contract_id, client, admin, _fee_collector) = setup_contract(&env);
@@ -1101,11 +1101,17 @@ fn reclaim_expired_clears_delivery_proposal() {
     client.propose_record_delivery(&admin, &id);
     assert!(has_delivery_proposal(&env, &client, id));
 
+    // A delivery proposal requires a Shipped escrow, and Shipped escrows are
+    // not reclaimable. The rejected reclaim must leave both the escrow and its
+    // proposal untouched.
     env.ledger().set_timestamp(expires_at);
-    client.reclaim_expired(&id);
+    assert_eq!(
+        client.try_reclaim_expired(&id),
+        Err(Ok(ContractError::InvalidState))
+    );
 
-    assert_eq!(client.get_escrow(&id).state, EscrowState::Expired);
-    assert!(!has_delivery_proposal(&env, &client, id));
+    assert_eq!(client.get_escrow(&id).state, EscrowState::Shipped);
+    assert!(has_delivery_proposal(&env, &client, id));
 }
 
 #[test]
