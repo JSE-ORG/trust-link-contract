@@ -33,7 +33,6 @@ stateDiagram-v2
 
     Funded --> Shipped : mark_shipped
     Funded --> Completed : confirm_delivery
-    Funded --> Completed : auto_release
     Funded --> Disputed : raise_dispute
     Funded --> RefundRequested : request_refund
 
@@ -56,8 +55,7 @@ Key rules:
 - **Shipped → Completed**: buyer confirms delivery (after `dispute_deadline`), funds release to seller.
 - **Funded or Shipped → Disputed**: buyer raises dispute (before `dispute_deadline`).
 - **Funded or Shipped → RefundRequested**: buyer requests refund, which must be approved by seller.
-- **Shipped → Completed (auto)**: anyone triggers after `shipped_at + shipping_window` AND `dispute_deadline` elapses.
-- **Funded → Completed (auto)**: anyone triggers after `funded_at + shipping_window` AND `dispute_deadline` elapses.
+- **Shipped → Completed (auto)**: anyone triggers after delivery is recorded and the delivery-release window elapses. `auto_release` on any non-Shipped state returns `InvalidState`; a completed escrow returns `EscrowAlreadyCompleted`.
 - **Disputed → PendingFinalization**: resolver (or M-of-N multi-resolvers) decide outcome.
 - **PendingFinalization → Completed/Refunded**: anyone finalizes the dispute after 24-hour appeal window elapses.
 - **PendingFinalization → Disputed**: either party can appeal before finalization, resetting the resolution.
@@ -76,7 +74,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete state machine with guard
 | `confirm_delivery(escrow_id)` | buyer | Transfers tokens from contract to seller, state ? `Completed`. |
 | `raise_dispute(escrow_id)` | buyer | Freezes funds, state ? `Disputed`. Works from `Funded` or `Shipped`. |
 | `resolve_dispute(escrow_id, release_to_seller)` | resolver | Transfers to seller or refunds buyer. |
-| `auto_release(escrow_id)` | anyone | After `shipped_at + window`, releases to seller. |
+| `auto_release(escrow_id)` | anyone | Requires `Shipped` state, recorded delivery, and the delivery-release window to elapse; non-Shipped states return `InvalidState`, while completed escrows return `EscrowAlreadyCompleted`. |
 | `cancel_escrow(escrow_id)` | seller | Only in `Pending` state (no funds moved). |
 | `get_escrow(escrow_id) ? EscrowData` | none | Read-only view. |
 
@@ -285,12 +283,12 @@ The transition graph for these ten states is shown in the [state machine diagram
 ### Build & Test
 
 - Rust 1.75+
-- [Stellar CLI](https://developers.stellar.org/docs/tools/stellar-cli) 21+
+- [Stellar CLI](https://developers.stellar.org/docs/tools/stellar-cli) 30+
 - wasm32v1-none target (`rustup target add wasm32v1-none`)
 
 ```bash
 # Build for Soroban
-cargo build --target wasm32v1-none -p trustlink-escrow
+stellar contract build --package trustlink-escrow
 
 # Run the unit tests (fast local loop)
 make test
@@ -541,10 +539,8 @@ MIT ? TrustLink Contributors
 
 7. **Auto-release**
    - `auto_release` is permissionless.
-   - Allowed from `Funded` or `Shipped`.
-   - Requires:
-     - ledger time past dispute deadline,
-     - ledger time past `funded_at + shipping_window`.
+   - Allowed only from `Shipped` after delivery is recorded and the delivery-release window elapses.
+   - Returns `InvalidState` from non-Shipped states, except `Completed`, which returns `EscrowAlreadyCompleted`.
    - Transfers payout to the seller.
    - State becomes `Completed`.
 
@@ -735,6 +731,11 @@ Admin rotation is performed by `queue_set_admin(new_admin)` followed by
 `execute_set_admin(new_admin)` after the timelock delay (the `set_admin(new_admin)`
 helper exists only in test builds).
 
+A two-step alternative, `set_pending_admin(new_admin)` followed by
+`accept_admin()` from the new address, transfers ownership only after the
+recipient proves key ownership; the old admin stays in control until then.
+See [ADMIN.md → Two-step acceptance](ADMIN.md#two-step-acceptance-set_pending_admin--accept_admin).
+
 Only the current admin can queue a rotation; rotation emits an `AdminRotated`
 event. As part of the rotation every queued timelock proposal from the previous
 admin is purged from storage and a `TimelockCancelled` event is emitted for each
@@ -864,6 +865,12 @@ Whether clients use this function depends on the deployment; the contract also p
   - persists `DisputeData` with `BytesN<32>` evidence hash and metadata
   - emits `DisputeRaised`.
 
+#### `reject_delivery_proposal(escrow_id)` and `reject_delivery_proposal_with_dispute(escrow_id, raise_dispute, reason, evidence_hash)`
+
+- **Auth:** buyer require auth.
+- **Guards:** a delivery proposal must be pending. When `raise_dispute` is true, `reason` and `evidence_hash` are required and validated using the same allowed reason set and non-zero evidence digest rules as `raise_dispute`; the dispute window must still be open.
+- **Effects:** both entry points delete the proposal and emit `DeliveryProposalCancelled`. The original `reject_delivery_proposal` remains available for clients that only want to cancel the proposal. The enhanced entry point, when `raise_dispute` is true, also transitions the escrow to `Disputed`, records an active dispute with an empty description, and emits `DisputeRaised` in the same transaction. Invalid input leaves the proposal and escrow unchanged.
+
 ### 8.4 Resolution & auto-release
 
 #### `resolve_dispute(escrow_id, resolution)`
@@ -882,9 +889,9 @@ Whether clients use this function depends on the deployment; the contract also p
 #### `auto_release(escrow_id)`
 
 - **Auth:** none.
-- **Guards:** escrow state in `Funded` or `Shipped`, and time checks for both:
-  - dispute deadline closed,
-  - shipping window elapsed (`funded_at + shipping_window`).
+- **Guards:** escrow is `Shipped`, delivery is recorded, no dispute is active,
+  and the delivery-release window (`delivered_at + DELIVERY_RELEASE_WINDOW`)
+  has elapsed.
 - **Effects:** transfers net amount to seller, sets `state = Completed`, emits `AutoReleased`.
 
 ### 8.5 Read-only views

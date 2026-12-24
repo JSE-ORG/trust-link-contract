@@ -292,3 +292,51 @@ fn claim_on_undisputed_escrow_is_invalid_state() {
         Err(Ok(ContractError::InvalidState))
     );
 }
+
+/// Issue #1409: `claim_dispute_timeout` refunds the buyer fee-free — no
+/// protocol fee, no platform fee, even when both are configured and a
+/// treasury exists.
+#[test]
+fn claim_dispute_timeout_refunds_without_protocol_or_platform_fees() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000_000);
+    let (client, admin, seller, buyer, resolver, token) = setup(&env);
+
+    // 2% platform fee + treasury, snapshotted onto the escrow at creation.
+    let treasury = Address::generate(&env);
+    client.set_platform_fee(&admin, &200_u32);
+    client.set_treasury(&treasury);
+    client.accept_treasury(&treasury);
+
+    // 3% per-escrow protocol fee.
+    let mut resolvers = Vec::new(&env);
+    resolvers.push_back(resolver.clone());
+    let id = client.create_escrow_multi(
+        &seller,
+        &Some(buyer.clone()),
+        &resolvers,
+        &1,
+        &token,
+        &1000,
+        &300,
+        &3600,
+    );
+    client.fund_escrow(&id, &buyer);
+    client.raise_dispute(
+        &buyer,
+        &id,
+        &symbol_short!("OTHER"),
+        &soroban_sdk::Bytes::from_slice(&env, b"never arrived"),
+        &BytesN::from_array(&env, &[1; 32]),
+    );
+
+    let disputed_at = env.ledger().timestamp();
+    env.ledger()
+        .set_timestamp(disputed_at + crate::DEFAULT_DISPUTE_TIMEOUT);
+
+    client.claim_dispute_timeout(&buyer, &id);
+    assert_eq!(client.get_escrow(&id).state, EscrowState::Refunded);
+    assert_eq!(token::Client::new(&env, &token).balance(&buyer), 1000);
+    assert_eq!(token::Client::new(&env, &token).balance(&treasury), 0);
+    assert_eq!(client.get_accumulated_fees(&token), 0);
+}

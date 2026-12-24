@@ -1,8 +1,8 @@
 /**
  * Machine-readable description of the TrustLink escrow contract surface.
  *
- * Mirrors every `pub fn` inside the `#[contractimpl]` block of
- * contracts/escrow/src/lib.rs.  The implicit `env: Env` first argument is not
+ * Mirrors the `#[contractimpl]` exports in the escrow source modules.
+ * Testutils-only helpers are marked with `testOnly: true`.  The implicit `env: Env` first argument is not
  * listed — `inputs` contains only the arguments a caller actually supplies.
  *
  * NOTE: functions returning `Result<T, ContractError>` are listed with their
@@ -14,233 +14,181 @@ export const contractName = "Escrow";
 export interface AbiFunction {
   readonly name: string;
   readonly inputs: readonly string[];
+  /** Rust parameter types, kept parallel with `inputs` for ABI checks. */
+  readonly inputTypes: readonly string[];
   readonly output: string;
+  /** True when the export only exists in `test` or `testutils` builds. */
+  readonly testOnly?: true;
 }
 
 export const contractAbi = {
   contractName,
   functions: [
-    // -----------------------------------------------------------------------
-    // Metadata
-    // -----------------------------------------------------------------------
-    { name: "get_version", inputs: [], output: "u32" },
-
-    // -----------------------------------------------------------------------
-    // Initialization & admin
-    // -----------------------------------------------------------------------
-    {
-      name: "initialize",
-      inputs: ["admin", "fee_collector", "arbitration_fee_bps"],
-      output: "void",
-    },
-    { name: "set_admin", inputs: ["new_admin"], output: "void" },
-    { name: "upgrade", inputs: ["caller", "new_wasm_hash"], output: "void" },
-
-    // -----------------------------------------------------------------------
-    // Pause controls
-    // -----------------------------------------------------------------------
-    { name: "pause_contract", inputs: ["caller"], output: "void" },
-    { name: "unpause_contract", inputs: ["caller"], output: "void" },
-    { name: "is_paused", inputs: [], output: "bool" },
-    { name: "pause_action", inputs: ["caller", "action"], output: "void" },
-    { name: "unpause_action", inputs: ["caller", "action"], output: "void" },
-    { name: "is_action_paused", inputs: ["action"], output: "bool" },
-
-    // -----------------------------------------------------------------------
-    // Fee / treasury configuration
-    // -----------------------------------------------------------------------
-    { name: "set_fee", inputs: ["caller", "fee_bps"], output: "void" },
-    { name: "set_protocol_fee", inputs: ["caller", "fee_bps"], output: "void" },
-    { name: "set_platform_fee", inputs: ["caller", "fee_bps"], output: "void" },
-    { name: "set_arbitration_fee", inputs: ["caller", "fee_bps"], output: "void" },
-    { name: "set_fee_collector", inputs: ["new_collector"], output: "void" },
-    { name: "set_treasury", inputs: ["caller", "treasury"], output: "void" },
-    { name: "set_ttl_extension", inputs: ["caller", "ledgers"], output: "void" },
-    {
-      name: "set_amount_limits",
-      inputs: ["caller", "min_amount", "max_amount"],
-      output: "void",
-    },
-    { name: "get_fee_config", inputs: [], output: "FeeConfig" },
-    { name: "get_platform_fee_bps", inputs: [], output: "u32" },
-    { name: "get_arbitration_fee", inputs: [], output: "u32" },
-    { name: "get_total_arbitration_fees", inputs: ["token"], output: "i128" },
-    { name: "get_treasury", inputs: [], output: "Address" },
-
-    // -----------------------------------------------------------------------
-    // Escrow creation
-    // -----------------------------------------------------------------------
-    {
-      name: "create_escrow",
-      inputs: [
-        "seller_or_payees",
-        "buyer",
-        "resolver",
-        "token",
-        "amount",
-        "fee_bps",
-        "resolver_fee_bps",
-        "shipping_window",
-        "notes",
-      ],
-      output: "u64",
-    },
-    {
-      name: "create_escrow_8",
-      inputs: [
-        "seller_or_payees",
-        "buyer",
-        "resolver",
-        "token",
-        "amount",
-        "fee_bps",
-        "shipping_window",
-      ],
-      output: "u64",
-    },
-    {
-      name: "create_escrow_7",
-      inputs: ["seller_or_payees", "buyer", "resolver", "token", "amount", "fee_bps"],
-      output: "u64",
-    },
-    {
-      name: "create_escrow_with_expiration",
-      inputs: [
-        "seller",
-        "buyer",
-        "resolver",
-        "token",
-        "amount",
-        "fee_bps",
-        "shipping_window",
-        "expires_at",
-        "grace_period",
-      ],
-      output: "u64",
-    },
-    {
-      name: "create_escrow_multi",
-      inputs: [
-        "seller",
-        "buyer",
-        "resolvers",
-        "threshold",
-        "token",
-        "amount",
-        "fee_bps",
-        "shipping_window",
-      ],
-      output: "u64",
-    },
-    {
-      name: "create_escrow_with_fallback",
-      inputs: [
-        "seller",
-        "buyer",
-        "primary_resolver",
-        "backup_resolver",
-        "dispute_deadline",
-        "token",
-        "amount",
-        "fee_bps",
-        "shipping_window",
-      ],
-      output: "u64",
-    },
-       {
-      name: "create_basket_escrow",
-      inputs: [
-        "seller",
-        "buyer",
-        "resolver",
-        "tokens",
-        "amounts",
-        "fee_bps",
-        "shipping_window",
-        "notes",
-        "expires_at",
-        "grace_period",
-      ],
-      output: "u64",
-    },
-    { name: "batch_create_escrow", inputs: ["seller", "escrows"], output: "Vec<u64>" },
-
-    // -----------------------------------------------------------------------
-    // Escrow lifecycle
-
-    // -----------------------------------------------------------------------
-    { name: "fund_escrow", inputs: ["escrow_id", "buyer"], output: "void" },
-    { name: "fund_basket_escrow", inputs: ["escrow_id", "buyer"], output: "void" },
-    { name: "cancel_escrow", inputs: ["caller", "escrow_id"], output: "void" },
-    { name: "mutual_cancel", inputs: ["escrow_id"], output: "void" },
-    { name: "mark_shipped", inputs: ["caller", "escrow_id", "tracking_id"], output: "void" },
-    { name: "record_delivery", inputs: ["caller", "escrow_id"], output: "void" },
-    { name: "confirm_delivery", inputs: ["caller", "escrow_id"], output: "void" },
-    { name: "co_signed_release", inputs: ["caller", "escrow_id"], output: "void" },
-    { name: "extend_escrow_ttl", inputs: ["escrow_id"], output: "void" },
-    { name: "auto_release", inputs: ["escrow_id"], output: "void" },
-    { name: "request_refund", inputs: ["caller", "escrow_id"], output: "void" },
-    { name: "approve_refund", inputs: ["caller", "escrow_id"], output: "void" },
-    { name: "emergency_drain", inputs: ["escrow_id"], output: "void" },
-
-    // -----------------------------------------------------------------------
-    // Disputes & resolvers
-    // -----------------------------------------------------------------------
-    {
-      name: "raise_dispute",
-      inputs: ["caller", "escrow_id", "reason", "description", "evidence_hash"],
-      output: "void",
-    },
-    {
-      name: "resolve_dispute",
-      inputs: ["caller", "escrow_id", "resolution"],
-      output: "void",
-    },
-    { name: "vote", inputs: ["caller", "escrow_id", "resolution"], output: "void" },
-    { name: "finalize_dispute", inputs: ["caller", "escrow_id"], output: "void" },
-    { name: "appeal_dispute", inputs: ["caller", "escrow_id"], output: "void" },
-    { name: "rotate_resolver", inputs: ["caller", "escrow_id", "new_resolver"], output: "void" },
-    { name: "get_resolver_votes", inputs: ["escrow_id"], output: "Vec<ResolverVote>" },
-    { name: "add_approved_resolver", inputs: ["caller", "resolver"], output: "void" },
-    { name: "remove_approved_resolver", inputs: ["caller", "resolver"], output: "void" },
-    { name: "set_resolver_strict", inputs: ["caller", "strict"], output: "void" },
-    { name: "get_approved_resolvers", inputs: [], output: "Vec<Address>" },
-    { name: "is_resolver_strict", inputs: [], output: "bool" },
-
-    // -----------------------------------------------------------------------
-    // Token allowlist
-    // -----------------------------------------------------------------------
-    { name: "set_token_allowlist_enabled", inputs: ["caller", "enabled"], output: "void" },
-    { name: "add_allowed_token", inputs: ["caller", "token"], output: "void" },
-    { name: "remove_allowed_token", inputs: ["caller", "token"], output: "void" },
-    { name: "is_token_allowlist_enabled", inputs: [], output: "bool" },
-    { name: "get_allowed_tokens", inputs: [], output: "Vec<Address>" },
-
-    // -----------------------------------------------------------------------
-    // Messaging
-    // -----------------------------------------------------------------------
-    { name: "post_message", inputs: ["escrow_id", "sender", "content"], output: "void" },
-    { name: "get_messages", inputs: ["escrow_id", "start", "limit"], output: "Vec<Message>" },
-
-    // -----------------------------------------------------------------------
-    // Batching
-    // -----------------------------------------------------------------------
-    { name: "multicall", inputs: ["calls"], output: "Vec<Val>" },
-
-    // -----------------------------------------------------------------------
-    // Read accessors
-    // -----------------------------------------------------------------------
-    { name: "get_escrow", inputs: ["escrow_id"], output: "EscrowData" },
-    { name: "get_dispute", inputs: ["escrow_id"], output: "Option<DisputeData>" },
-    { name: "get_state_history", inputs: ["escrow_id"], output: "Vec<[EscrowState, u64]>" },
-    { name: "get_escrows_by_buyer", inputs: ["buyer"], output: "Vec<u64>" },
-    { name: "get_escrows_by_seller", inputs: ["seller", "start", "limit"], output: "Vec<u64>" },
-    { name: "get_escrows_by_vendor", inputs: ["vendor", "start", "limit"], output: "Vec<u64>" },
-    { name: "get_escrows_by_ids", inputs: ["ids"], output: "Vec<Option<EscrowData>>" },
-    { name: "get_basket_tokens", inputs: ["escrow_id"], output: "Vec<TokenEntry>" },
-    { name: "get_stats", inputs: [], output: "ContractStats" },
-    { name: "get_public_config", inputs: [], output: "PublicContractConfig" },
-    { name: "get_contract_config", inputs: [], output: "ContractConfig" },
+    // admin.rs
+    { name: "get_version", inputs: [], inputTypes: [], output: "u32" },
+    { name: "initialize", inputs: ["admin", "fee_collector", "arbitration_fee_bps"], inputTypes: ["Address", "Address", "u32"], output: "void" },
+    { name: "initialize_with_allowlist", inputs: ["admin", "fee_collector", "fee_bps", "allowed_tokens"], inputTypes: ["Address", "Address", "u32", "Vec<Address>"], output: "void" },
+    { name: "get_storage_version", inputs: [], inputTypes: [], output: "u32" },
+    { name: "migrate", inputs: ["caller"], inputTypes: ["Address"], output: "void" },
+    { name: "is_paused", inputs: [], inputTypes: [], output: "bool" },
+    { name: "is_action_paused", inputs: ["action"], inputTypes: ["Symbol"], output: "bool" },
+    { name: "set_fee_collector", inputs: ["new_collector"], inputTypes: ["Address"], output: "void" },
+    { name: "accept_fee_collector", inputs: ["caller"], inputTypes: ["Address"], output: "void" },
+    { name: "set_treasury", inputs: ["new_treasury"], inputTypes: ["Address"], output: "void" },
+    { name: "accept_treasury", inputs: ["caller"], inputTypes: ["Address"], output: "void" },
+    { name: "set_arbitration_fee", inputs: ["caller", "fee_bps"], inputTypes: ["Address", "u32"], output: "void" },
+    { name: "get_arbitration_fee", inputs: [], inputTypes: [], output: "u32" },
+    { name: "get_total_arbitration_fees", inputs: ["token"], inputTypes: ["Address"], output: "i128" },
+    { name: "get_appeal_fee", inputs: [], inputTypes: [], output: "u32" },
+    { name: "set_appeal_fee", inputs: ["caller", "fee_bps"], inputTypes: ["Address", "u32"], output: "void", testOnly: true },
+    { name: "queue_set_appeal_fee", inputs: ["caller", "fee_bps"], inputTypes: ["Address", "u32"], output: "void" },
+    { name: "execute_set_appeal_fee", inputs: ["caller", "fee_bps"], inputTypes: ["Address", "u32"], output: "void" },
+    { name: "is_recovery_mode", inputs: [], inputTypes: [], output: "bool" },
+    { name: "enable_recovery_mode", inputs: ["caller"], inputTypes: ["Address"], output: "void" },
+    { name: "disable_recovery_mode", inputs: ["caller"], inputTypes: ["Address"], output: "void" },
+    { name: "recovery_withdraw", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
+    { name: "set_token_allowlist_enabled", inputs: ["caller", "enabled"], inputTypes: ["Address", "bool"], output: "void" },
+    { name: "get_allowed_tokens", inputs: [], inputTypes: [], output: "Vec<Address>" },
+    { name: "get_platform_fee_bps", inputs: [], inputTypes: [], output: "u32" },
+    { name: "set_merchant_tier", inputs: ["caller", "merchant", "discount_bps"], inputTypes: ["Address", "Address", "u32"], output: "void" },
+    { name: "get_merchant_fee_discount", inputs: ["merchant"], inputTypes: ["Address"], output: "u32" },
+    { name: "add_allowed_token", inputs: ["caller", "token"], inputTypes: ["Address", "Address"], output: "void" },
+    { name: "remove_allowed_token", inputs: ["caller", "token"], inputTypes: ["Address", "Address"], output: "void" },
+    { name: "cancel_timelock_op", inputs: ["caller", "operation"], inputTypes: ["Address", "u32"], output: "void" },
+    { name: "get_timelock_op", inputs: ["operation"], inputTypes: ["u32"], output: "Option<TimelockProposal>" },
+    { name: "queue_set_admin", inputs: ["caller", "new_admin"], inputTypes: ["Address", "Address"], output: "void" },
+    { name: "execute_set_admin", inputs: ["caller", "new_admin"], inputTypes: ["Address", "Address"], output: "void" },
+    { name: "queue_upgrade", inputs: ["caller", "new_wasm_hash"], inputTypes: ["Address", "BytesN<32>"], output: "void" },
+    { name: "execute_upgrade", inputs: ["caller", "new_wasm_hash"], inputTypes: ["Address", "BytesN<32>"], output: "void" },
+    { name: "queue_set_arbitration_fee", inputs: ["caller", "fee_bps"], inputTypes: ["Address", "u32"], output: "void" },
+    { name: "execute_set_arbitration_fee", inputs: ["caller", "fee_bps"], inputTypes: ["Address", "u32"], output: "void" },
+    { name: "queue_set_platform_fee", inputs: ["caller", "fee_bps"], inputTypes: ["Address", "u32"], output: "void" },
+    { name: "execute_set_platform_fee", inputs: ["caller", "fee_bps"], inputTypes: ["Address", "u32"], output: "void" },
+    { name: "queue_set_treasury", inputs: ["caller", "treasury"], inputTypes: ["Address", "Address"], output: "void" },
+    { name: "execute_set_treasury", inputs: ["caller", "treasury"], inputTypes: ["Address", "Address"], output: "void" },
+    { name: "get_treasury", inputs: [], inputTypes: [], output: "Address" },
+    { name: "queue_set_fee_collector", inputs: ["caller", "new_collector"], inputTypes: ["Address", "Address"], output: "void" },
+    { name: "execute_set_fee_collector", inputs: ["caller", "new_collector"], inputTypes: ["Address", "Address"], output: "void" },
+    { name: "queue_set_ttl_extension", inputs: ["caller", "ledgers"], inputTypes: ["Address", "u32"], output: "void" },
+    { name: "execute_set_ttl_extension", inputs: ["caller", "ledgers"], inputTypes: ["Address", "u32"], output: "void" },
+    { name: "queue_set_amount_limits", inputs: ["caller", "min_amount", "max_amount"], inputTypes: ["Address", "i128", "i128"], output: "void" },
+    { name: "execute_set_amount_limits", inputs: ["caller", "min_amount", "max_amount"], inputTypes: ["Address", "i128", "i128"], output: "void" },
+    { name: "queue_add_approved_resolver", inputs: ["caller", "resolver"], inputTypes: ["Address", "Address"], output: "void" },
+    { name: "execute_add_approved_resolver", inputs: ["caller", "resolver"], inputTypes: ["Address", "Address"], output: "void" },
+    { name: "queue_remove_approved_resolver", inputs: ["caller", "resolver"], inputTypes: ["Address", "Address"], output: "void" },
+    { name: "execute_remove_approved_resolver", inputs: ["caller", "resolver"], inputTypes: ["Address", "Address"], output: "void" },
+    { name: "queue_set_resolver_strict", inputs: ["caller", "strict"], inputTypes: ["Address", "bool"], output: "void" },
+    { name: "execute_set_resolver_strict", inputs: ["caller", "strict"], inputTypes: ["Address", "bool"], output: "void" },
+    { name: "queue_set_allowlist_enabled", inputs: ["caller", "enabled"], inputTypes: ["Address", "bool"], output: "void" },
+    { name: "execute_set_allowlist_enabled", inputs: ["caller", "enabled"], inputTypes: ["Address", "bool"], output: "void" },
+    { name: "queue_add_allowed_token", inputs: ["caller", "token"], inputTypes: ["Address", "Address"], output: "void" },
+    { name: "execute_add_allowed_token", inputs: ["caller", "token"], inputTypes: ["Address", "Address"], output: "void" },
+    { name: "queue_remove_allowed_token", inputs: ["caller", "token"], inputTypes: ["Address", "Address"], output: "void" },
+    { name: "execute_remove_allowed_token", inputs: ["caller", "token"], inputTypes: ["Address", "Address"], output: "void" },
+    { name: "queue_pause_contract", inputs: ["caller"], inputTypes: ["Address"], output: "void" },
+    { name: "execute_pause_contract", inputs: ["caller"], inputTypes: ["Address"], output: "void" },
+    { name: "queue_unpause_contract", inputs: ["caller"], inputTypes: ["Address"], output: "void" },
+    { name: "execute_unpause_contract", inputs: ["caller"], inputTypes: ["Address"], output: "void" },
+    { name: "queue_set_max_appeals", inputs: ["caller", "max_appeals"], inputTypes: ["Address", "u32"], output: "void" },
+    { name: "execute_set_max_appeals", inputs: ["caller", "max_appeals"], inputTypes: ["Address", "u32"], output: "void" },
+    { name: "get_max_appeals", inputs: [], inputTypes: [], output: "u32" },
+    { name: "queue_set_max_basket_size", inputs: ["caller", "max_basket_size"], inputTypes: ["Address", "u32"], output: "void" },
+    { name: "execute_set_max_basket_size", inputs: ["caller", "max_basket_size"], inputTypes: ["Address", "u32"], output: "void" },
+    { name: "get_max_basket_size", inputs: [], inputTypes: [], output: "u32" },
+    { name: "emergency_drain", inputs: ["escrow_id"], inputTypes: ["u64"], output: "void" },
+    { name: "set_admin", inputs: ["new_admin"], inputTypes: ["Address"], output: "void", testOnly: true },
+    { name: "set_fee", inputs: ["caller", "fee"], inputTypes: ["Address", "u32"], output: "void", testOnly: true },
+    { name: "set_protocol_fee", inputs: ["caller", "fee"], inputTypes: ["Address", "u32"], output: "void", testOnly: true },
+    { name: "set_ttl_extension", inputs: ["caller", "extension_seconds"], inputTypes: ["Address", "u32"], output: "void", testOnly: true },
+    { name: "set_dispute_timeout", inputs: ["caller", "timeout_seconds"], inputTypes: ["Address", "u64"], output: "void" },
+    { name: "get_dispute_timeout", inputs: [], inputTypes: [], output: "u64" },
+    { name: "pause_contract", inputs: ["caller"], inputTypes: ["Address"], output: "void", testOnly: true },
+    { name: "unpause_contract", inputs: ["caller"], inputTypes: ["Address"], output: "void", testOnly: true },
+    { name: "set_timelocked_unpause_only", inputs: ["caller", "enabled"], inputTypes: ["Address", "bool"], output: "void" },
+    { name: "set_amount_limits", inputs: ["caller", "min", "max"], inputTypes: ["Address", "i128", "i128"], output: "void", testOnly: true },
+    { name: "set_resolver_strict", inputs: ["caller", "strict"], inputTypes: ["Address", "bool"], output: "void", testOnly: true },
+    { name: "add_approved_resolver", inputs: ["caller", "resolver"], inputTypes: ["Address", "Address"], output: "void", testOnly: true },
+    { name: "remove_approved_resolver", inputs: ["caller", "resolver"], inputTypes: ["Address", "Address"], output: "void", testOnly: true },
+    { name: "sanction_resolver", inputs: ["caller", "escrow_id", "replacement_resolver"], inputTypes: ["Address", "u64", "Address"], output: "void" },
+    { name: "get_approved_resolvers", inputs: [], inputTypes: [], output: "Vec<Address>", testOnly: true },
+    { name: "is_resolver_strict", inputs: [], inputTypes: [], output: "bool", testOnly: true },
+    { name: "upgrade", inputs: ["caller", "new_wasm_hash"], inputTypes: ["Address", "BytesN<32>"], output: "void", testOnly: true },
+    { name: "pause_action", inputs: ["caller", "action"], inputTypes: ["Address", "Symbol"], output: "void" },
+    { name: "unpause_action", inputs: ["caller", "action"], inputTypes: ["Address", "Symbol"], output: "void" },
+    { name: "set_platform_fee", inputs: ["caller", "fee"], inputTypes: ["Address", "u32"], output: "void" },
+    { name: "queue_set_timelock_delay", inputs: ["caller", "delay_seconds"], inputTypes: ["Address", "u64"], output: "void" },
+    { name: "execute_set_timelock_delay", inputs: ["caller", "delay_seconds"], inputTypes: ["Address", "u64"], output: "void" },
+    { name: "get_accumulated_fees", inputs: ["token"], inputTypes: ["Address"], output: "i128" },
+    { name: "claim_accumulated_fees", inputs: ["caller", "token"], inputTypes: ["Address", "Address"], output: "i128" },
+    // instructions.rs
+    { name: "create_escrow", inputs: ["seller_or_payees", "buyer", "resolver", "token", "amount", "fee_bps", "resolver_fee_bps", "shipping_window", "notes"], inputTypes: ["Val", "Option<Address>", "Address", "Address", "i128", "u32", "u32", "u64", "Option<String>"], output: "u64" },
+    { name: "create_escrow_8", inputs: ["seller_or_payees", "buyer", "resolver", "token", "amount", "fee_bps", "shipping_window"], inputTypes: ["Val", "Option<Address>", "Address", "Address", "i128", "u32", "u64"], output: "u64" },
+    { name: "create_escrow_7", inputs: ["seller_or_payees", "buyer", "resolver", "token", "amount", "fee_bps"], inputTypes: ["Val", "Option<Address>", "Address", "Address", "i128", "u32"], output: "u64" },
+    { name: "create_escrow_with_expiration", inputs: ["seller", "buyer", "resolver", "token", "amount", "fee_bps", "shipping_window", "expires_at", "grace_period"], inputTypes: ["Address", "Option<Address>", "Address", "Address", "i128", "u32", "u64", "Option<u64>", "u64"], output: "u64" },
+    { name: "reclaim_expired", inputs: ["escrow_id"], inputTypes: ["u64"], output: "void" },
+    { name: "batch_reclaim_expired", inputs: ["escrow_ids"], inputTypes: ["Vec<u64>"], output: "Vec<u64>" },
+    { name: "auto_cancel_pending", inputs: ["escrow_id"], inputTypes: ["u64"], output: "void" },
+    { name: "fund_escrow", inputs: ["escrow_id", "buyer"], inputTypes: ["u64", "Address"], output: "void" },
+    { name: "create_escrow_multi", inputs: ["seller", "buyer", "resolvers", "threshold", "token", "amount", "fee_bps", "shipping_window"], inputTypes: ["Address", "Option<Address>", "Vec<Address>", "u32", "Address", "i128", "u32", "u64"], output: "u64" },
+    { name: "post_message", inputs: ["escrow_id", "sender", "content"], inputTypes: ["u64", "Address", "String"], output: "void" },
+    { name: "create_escrow_with_fallback", inputs: ["seller", "buyer", "primary_resolver", "backup_resolver", "dispute_deadline", "token", "amount", "fee_bps", "shipping_window"], inputTypes: ["Address", "Option<Address>", "Address", "Address", "u64", "Address", "i128", "u32", "u64"], output: "u64" },
+    { name: "cancel_escrow", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
+    { name: "mutual_cancel", inputs: ["escrow_id"], inputTypes: ["u64"], output: "void" },
+    { name: "propose_mutual_cancel", inputs: ["caller", "escrow_id", "ttl_seconds"], inputTypes: ["Address", "u64", "u64"], output: "void" },
+    { name: "accept_mutual_cancel", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
+    { name: "mark_shipped", inputs: ["caller", "escrow_id", "tracking_id"], inputTypes: ["Address", "u64", "String"], output: "void" },
+    { name: "propose_record_delivery", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
+    { name: "cancel_delivery_proposal", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
+    { name: "reject_delivery_proposal", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
+    { name: "record_delivery", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
+    { name: "confirm_delivery", inputs: ["caller", "escrow_id", "waive_shipping_window"], inputTypes: ["Address", "u64", "bool"], output: "void" },
+    { name: "co_signed_release", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
+    { name: "extend_escrow_ttl", inputs: ["escrow_id"], inputTypes: ["u64"], output: "void" },
+    { name: "auto_release", inputs: ["escrow_id"], inputTypes: ["u64"], output: "void" },
+    { name: "create_basket_escrow", inputs: ["seller", "buyer", "resolver", "tokens", "amounts", "fee_bps", "shipping_window", "notes", "expires_at", "grace_period"], inputTypes: ["Address", "Option<Address>", "Address", "Vec<Address>", "Vec<i128>", "u32", "u64", "Option<String>", "Option<u64>", "u64"], output: "u64" },
+    { name: "create_basket_escrow_multi", inputs: ["seller", "buyer", "resolvers", "threshold", "primary_token", "primary_amount", "tokens", "amounts", "fee_bps", "resolver_fee_bps", "shipping_window", "notes", "expires_at", "grace_period"], inputTypes: ["Address", "Option<Address>", "Vec<Address>", "u32", "Address", "i128", "Vec<Address>", "Vec<i128>", "u32", "u32", "u64", "Option<String>", "Option<u64>", "u64"], output: "u64" },
+    { name: "create_basket_escrow_fallback", inputs: ["seller", "buyer", "primary_resolver", "backup_resolver", "dispute_deadline", "primary_token", "primary_amount", "tokens", "amounts", "fee_bps", "resolver_fee_bps", "shipping_window", "notes", "expires_at", "grace_period"], inputTypes: ["Address", "Option<Address>", "Address", "Address", "u64", "Address", "i128", "Vec<Address>", "Vec<i128>", "u32", "u32", "u64", "Option<String>", "Option<u64>", "u64"], output: "u64" },
+    { name: "fund_basket_escrow", inputs: ["escrow_id", "buyer"], inputTypes: ["u64", "Address"], output: "void" },
+    { name: "rotate_resolver", inputs: ["caller", "escrow_id", "new_resolver"], inputTypes: ["Address", "u64", "Address"], output: "void" },
+    { name: "request_refund", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
+    { name: "approve_refund", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
+    { name: "batch_create_escrow", inputs: ["seller", "escrows"], inputTypes: ["Address", "Vec<EscrowInput>"], output: "Vec<u64>" },
+    { name: "multicall", inputs: ["calls"], inputTypes: ["Vec<ContractCall>"], output: "Vec<Val>" },
+    // disputes.rs
+    { name: "raise_dispute", inputs: ["caller", "escrow_id", "reason", "description", "evidence_hash"], inputTypes: ["Address", "u64", "Symbol", "Bytes", "BytesN<32>"], output: "void" },
+    { name: "submit_dispute_evidence", inputs: ["caller", "escrow_id", "evidence_hash", "description"], inputTypes: ["Address", "u64", "BytesN<32>", "Bytes"], output: "void" },
+    { name: "get_dispute_evidence", inputs: ["escrow_id"], inputTypes: ["u64"], output: "Vec<EvidenceEntry>" },
+    { name: "get_dispute_evidence_page", inputs: ["escrow_id", "start", "limit"], inputTypes: ["u64", "u32", "u32"], output: "Vec<EvidenceEntry>" },
+    { name: "get_dispute_evidence_count", inputs: ["escrow_id"], inputTypes: ["u64"], output: "u32" },
+    { name: "resolve_dispute", inputs: ["caller", "escrow_id", "resolution"], inputTypes: ["Address", "u64", "ResolutionType"], output: "void" },
+    { name: "resolve_dispute_with_reason", inputs: ["caller", "escrow_id", "resolution", "reason", "memo"], inputTypes: ["Address", "u64", "ResolutionType", "Option<Symbol>", "Bytes"], output: "void" },
+    { name: "vote", inputs: ["caller", "escrow_id", "resolution"], inputTypes: ["Address", "u64", "ResolutionType"], output: "void" },
+    { name: "vote_with_reason", inputs: ["caller", "escrow_id", "resolution", "reason", "memo"], inputTypes: ["Address", "u64", "ResolutionType", "Option<Symbol>", "Bytes"], output: "void" },
+    { name: "get_resolver_votes", inputs: ["escrow_id"], inputTypes: ["u64"], output: "Vec<ResolverVote>" },
+    { name: "finalize_dispute", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
+    { name: "appeal_dispute", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
+    { name: "get_dispute", inputs: ["escrow_id"], inputTypes: ["u64"], output: "Option<DisputeData>" },
+    { name: "claim_dispute_timeout", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
+    { name: "resolve_deadlocked_dispute", inputs: ["escrow_id"], inputTypes: ["u64"], output: "void" },
+    { name: "cancel_pending_finalization", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
+    { name: "admin_cancel_finalization", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
+    // queries.rs
+    { name: "get_messages", inputs: ["escrow_id", "start", "limit"], inputTypes: ["u64", "u64", "u64"], output: "Vec<Message>" },
+    { name: "get_basket_tokens", inputs: ["escrow_id"], inputTypes: ["u64"], output: "Option<Vec<TokenEntry>>" },
+    { name: "get_basket_balances", inputs: ["escrow_id"], inputTypes: ["u64"], output: "Vec<TokenBalanceInfo>" },
+    { name: "calculate_appeal_fee", inputs: ["escrow_id"], inputTypes: ["u64"], output: "i128" },
+    { name: "get_escrow", inputs: ["escrow_id"], inputTypes: ["u64"], output: "EscrowData" },
+    { name: "get_escrow_private", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "EscrowData" },
+    { name: "get_state_history", inputs: ["escrow_id"], inputTypes: ["u64"], output: "Vec<(EscrowState, u64)>" },
+    { name: "get_escrows_by_buyer", inputs: ["buyer"], inputTypes: ["Address"], output: "Vec<u64>" },
+    { name: "get_escrows_by_ids", inputs: ["ids"], inputTypes: ["Vec<u64>"], output: "Vec<Option<EscrowData>>" },
+    { name: "get_fee_config", inputs: [], inputTypes: [], output: "FeeConfig" },
+    { name: "get_escrows_by_vendor", inputs: ["vendor", "start", "limit"], inputTypes: ["Address", "u64", "u64"], output: "Vec<u64>" },
+    { name: "get_escrows_by_seller", inputs: ["seller", "start", "limit"], inputTypes: ["Address", "u64", "u64"], output: "Vec<u64>" },
+    { name: "get_stats", inputs: [], inputTypes: [], output: "ContractStats" },
+    { name: "get_public_config", inputs: [], inputTypes: [], output: "PublicContractConfig" },
+    { name: "get_contract_config", inputs: [], inputTypes: [], output: "ContractConfig" },
+    { name: "get_upgrade_history", inputs: [], inputTypes: [], output: "Vec<UpgradeRecord>" },
   ] as const satisfies readonly AbiFunction[],
   types: [
     "ContractCall",
@@ -249,6 +197,7 @@ export const contractAbi = {
     "ContractStats",
     "DisputeData",
     "DisputeStatus",
+    "EvidenceEntry",
     "EscrowData",
     "EscrowInput",
     "EscrowState",
@@ -261,9 +210,69 @@ export const contractAbi = {
     "ResolutionType",
     "ResolverSet",
     "ResolverVote",
+    "TokenBalanceInfo",
     "TokenEntry",
+    "TimelockOperation",
+    "TimelockProposal",
+    "UpgradeRecord",
+    "BoundedPayees",
+    "CancelProposal",
   ],
 } as const;
 
 /** Every function name exposed by the contract. */
 export type ContractFunctionName = (typeof contractAbi.functions)[number]["name"];
+
+/**
+ * Explicit allowlist of ABI methods that can be simulated without a wallet.
+ * `satisfies` keeps the list tied to methods declared by `contractAbi`.
+ */
+export const READ_ONLY_METHOD_NAMES = [
+  "get_version",
+  "get_storage_version",
+  "is_paused",
+  "is_action_paused",
+  "get_arbitration_fee",
+  "get_total_arbitration_fees",
+  "get_appeal_fee",
+  "is_recovery_mode",
+  "get_allowed_tokens",
+  "get_platform_fee_bps",
+  "get_merchant_fee_discount",
+  "get_treasury",
+  "get_timelock_op",
+  "get_max_appeals",
+  "get_max_basket_size",
+  "get_dispute_timeout",
+  "get_accumulated_fees",
+  "get_approved_resolvers",
+  "is_resolver_strict",
+  "get_messages",
+  "get_basket_tokens",
+  "get_basket_balances",
+  "calculate_appeal_fee",
+  "get_dispute_evidence",
+  "get_dispute_evidence_page",
+  "get_dispute_evidence_count",
+  "get_resolver_votes",
+  "get_dispute",
+  "get_escrow",
+  "get_escrow_private",
+  "get_state_history",
+  "get_escrows_by_buyer",
+  "get_escrows_by_ids",
+  "get_fee_config",
+  "get_escrows_by_vendor",
+  "get_escrows_by_seller",
+  "get_stats",
+  "get_contract_config",
+  "get_upgrade_history",
+] as const satisfies readonly ContractFunctionName[];
+
+export const READ_ONLY_METHODS: ReadonlySet<ContractFunctionName> = new Set(
+  READ_ONLY_METHOD_NAMES,
+);
+
+export function isReadOnlyMethod(method: string): boolean {
+  return READ_ONLY_METHODS.has(method as ContractFunctionName);
+}

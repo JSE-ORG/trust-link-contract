@@ -455,13 +455,13 @@ Pending ──fund_escrow──► Funded ──confirm_delivery──► Comple
 
 **Reentrancy exposure analysis:**
 
-- **fund_escrow (Pending → Funded):** Makes a token transfer from the buyer. The buyer's address comes from the transaction, not from user input, so an attacker cannot inject a malicious contract address. The token contract has no incentive or ability to re-enter `fund_escrow()` because doing so would require a different buyer address (due to `require_auth()`) and would encounter a state already in the `Funded` state (assertion would fail).
+- **fund_escrow / fund_basket_escrow (Pending → Funded):** Both entry points use the same funding pipeline. It enforces the current token allowlist and snapshots each token balance before committing the buyer, `Funded` state, timestamps, and buyer index before any transfer. After each transfer, it verifies the contract received the full pledged amount. A reentrant funding attempt encounters the already-persisted `Funded` state, while a fee-on-transfer token causes the entire invocation to revert on the balance-delta check.
 
 - **confirm_delivery (Funded → Completed):** Makes a token transfer to the seller. The seller's address is stored in the escrow, set at creation time. The token contract cannot re-enter and call `confirm_delivery()` again with the same escrow ID because the state is now `Completed`, failing the assertion `assert!(escrow.state == EscrowState::Funded)`.
 
 - **resolve_dispute (Disputed → Completed/Refunded):** Makes a token transfer. Similar reasoning: the state machine prevents further transitions from terminal states.
 
-- **auto_release (Funded → Completed):** Makes a token transfer. The state machine prevents re-execution on the same escrow ID.
+- **auto_release (Shipped → Completed):** Makes a token transfer. The state machine prevents re-execution on the same escrow ID.
 
 ### No Callback Patterns
 

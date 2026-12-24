@@ -266,13 +266,20 @@ fn set_treasury_rejects_intruder() {
     let env = Env::default();
     let ctx = setup(&env);
     let intruder = Address::generate(&env);
-    // 2-step treasury flow (`set_treasury` propose + `accept_treasury`): with
-    // no treasury configured, proposals fail with `NotInitialized` before any
-    // state change, so an intruder cannot install themselves as treasury.
+    // `set_treasury` has no caller parameter: it authenticates the stored
+    // admin key (`admin.require_auth()`), so under `mock_all_auths` the
+    // proposal itself succeeds. What an intruder cannot do is *accept* a
+    // pending treasury they were never registered as.
+    ctx.client.set_treasury(&intruder);
+    let other = Address::generate(&env);
     assert_eq!(
-        ctx.client.try_set_treasury(&intruder),
-        Err(Ok(ContractError::NotInitialized))
+        ctx.client.try_accept_treasury(&other),
+        Err(Ok(ContractError::NotAuthorized))
     );
+    // The pending proposal is still the intruder's address, so only they can
+    // finalize it — completing the round-trip proves the pending slot works.
+    ctx.client.accept_treasury(&intruder);
+    assert_eq!(ctx.client.get_treasury(), intruder);
 }
 
 #[test]
@@ -832,12 +839,10 @@ fn resolve_dispute_rejects_resolver_in_shipped_state() {
 }
 
 // ─── Section 6: Terminal-state errors (Completed vs Refunded) ────────────────
-// A lifecycle guard that used to return the generic InvalidState /
-// InvalidStateTransition now returns EscrowAlreadyCompleted / EscrowAlreadyRefunded
-// once the escrow has actually settled, across every module that guards on
-// escrow state (instructions.rs, disputes.rs, lib.rs, internal.rs, admin.rs).
-// Section 5 above pins the generic codes for every *other* wrong state, so
-// together they prove `terminal_state_error` only sharpens these two cases.
+// Most lifecycle guards use EscrowAlreadyCompleted / EscrowAlreadyRefunded
+// after settlement. Section 5 pins the generic errors for their other wrong
+// states. Issue #1270 specifies that auto_release instead returns InvalidState
+// for every non-Shipped state other than Completed.
 
 #[test]
 fn mark_shipped_rejects_completed_escrow() {
@@ -1009,7 +1014,7 @@ fn auto_release_rejects_refunded_escrow() {
     let (id, _, _, _) = refunded(&ctx);
     assert_eq!(
         ctx.client.try_auto_release(&id),
-        Err(Ok(ContractError::EscrowAlreadyRefunded))
+        Err(Ok(ContractError::InvalidState))
     );
 }
 

@@ -15,6 +15,7 @@
  */
 
 import type { ContractTransport } from "./client.js";
+import { isReadOnlyMethod } from "./abi.js";
 import { encodeArgs } from "./encoding.js";
 
 // ---------------------------------------------------------------------------
@@ -55,6 +56,14 @@ export interface SorobanTransportOptions {
   rpcUrl?: string;
   /** Network passphrase. Falls back to `context.activeNetwork`. */
   networkPassphrase?: string;
+}
+
+/** A mutating contract call was attempted without a connected signing wallet. */
+export class WalletNotConnectedError extends Error {
+  constructor(method: string) {
+    super(`A connected wallet is required to invoke mutating method '${method}'.`);
+    this.name = "WalletNotConnectedError";
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -121,9 +130,9 @@ interface InvokeParams {
 /**
  * Simulate or sign-and-submit a contract call via Soroban RPC.
  *
- * For read-only contract methods (`get_*`) this performs a simulation and
- * returns the decoded result. For mutating methods it builds, signs, and
- * submits the transaction.
+ * For ABI-listed read-only contract methods this performs a simulation and
+ * returns the decoded result. Mutating methods require both a wallet address
+ * and a signing function.
  *
  * @internal
  */
@@ -136,6 +145,11 @@ async function invokeSoroban<TReturn>({
   callerAddress,
   signTransaction,
 }: InvokeParams): Promise<TReturn> {
+  const isReadOnly = isReadOnlyMethod(method);
+  if (!isReadOnly && (!callerAddress || !signTransaction)) {
+    throw new WalletNotConnectedError(method);
+  }
+
   // Dynamic import keeps Stellar SDK out of the module graph for consumers
   // that only use the type definitions.
   const {
@@ -172,12 +186,23 @@ async function invokeSoroban<TReturn>({
     .setTimeout(30)
     .build();
 
-  // Read-only path: simulate and decode
-  const isReadOnly = method.startsWith("get_");
-  if (isReadOnly || !signTransaction) {
+  // Read-only path: simulate and decode without requesting wallet approval.
+  if (isReadOnly) {
     const sim = await server.simulateTransaction(tx);
     if (rpc.Api.isSimulationError(sim)) {
-      throw new Error(`Simulation failed: ${sim.error}`);
+      // Preserve the full Soroban diagnostic string so parseContractError
+      // can extract the Error(Contract, #N) code downstream (#1506).
+      const err = new Error(`Simulation failed: ${sim.error}`) as Error & {
+        simulationError?: string;
+        diagnosticEvents?: unknown[];
+      };
+      err.simulationError = sim.error;
+      // Attach diagnostic events when present (Soroban SDK ≥ v12).
+      const simAny = sim as unknown as Record<string, unknown>;
+      if (Array.isArray(simAny["events"])) {
+        err.diagnosticEvents = simAny["events"] as unknown[];
+      }
+      throw err;
     }
     if (!rpc.Api.isSimulationSuccess(sim) || !sim.result) {
       throw new Error("Simulation returned no result.");
@@ -186,6 +211,9 @@ async function invokeSoroban<TReturn>({
   }
 
   // Mutating path: prepare → sign → submit → poll
+  if (!signTransaction) {
+    throw new WalletNotConnectedError(method);
+  }
   const prepared = await server.prepareTransaction(tx);
   const signedXdr = await signTransaction(prepared.toXDR(), {
     networkPassphrase,
@@ -196,7 +224,16 @@ async function invokeSoroban<TReturn>({
   const sendResult = await server.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
-    throw new Error(`Transaction failed: ${JSON.stringify(sendResult.errorResult)}`);
+    // Attach the full errorResult so parseContractError can inspect it.
+    const err = new Error(
+      `Transaction failed: ${JSON.stringify(sendResult.errorResult)}`,
+    ) as Error & { errorResult?: unknown; diagnosticEvents?: unknown[] };
+    err.errorResult = sendResult.errorResult;
+    const sendAny = sendResult as unknown as Record<string, unknown>;
+    if (Array.isArray(sendAny["diagnosticEvents"])) {
+      err.diagnosticEvents = sendAny["diagnosticEvents"] as unknown[];
+    }
+    throw err;
   }
 
   // Poll until finality
@@ -207,7 +244,13 @@ async function invokeSoroban<TReturn>({
   }
 
   if (getResult.status === "FAILED") {
-    throw new Error(`Transaction failed on-chain: ${sendResult.hash}`);
+    // Attach the raw result so parseContractError can walk it (#1506).
+    const err = new Error(
+      `Transaction failed on-chain: ${sendResult.hash}`,
+    ) as Error & { txHash?: string; getTransactionResult?: unknown };
+    err.txHash = sendResult.hash;
+    err.getTransactionResult = getResult;
+    throw err;
   }
 
   // Decode return value when present

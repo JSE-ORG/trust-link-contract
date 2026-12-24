@@ -10,7 +10,7 @@
 //! legitimately reach.
 
 use crate::malicious_token::{Attack, MaliciousToken, MaliciousTokenClient};
-use crate::{Escrow, EscrowState, Payee};
+use crate::{ContractError, Escrow, EscrowState, Payee};
 extern crate alloc;
 extern crate std;
 use alloc::boxed::Box;
@@ -312,6 +312,75 @@ fn always_failing_token_cannot_fund() {
     assert_eq!(f.client.get_escrow(&f.id).state, EscrowState::Pending);
     assert_eq!(f.mclient.balance(&f.buyer), AMOUNT);
     assert_eq!(f.mclient.balance(&f.contract_id), 0);
+}
+
+#[test]
+fn fee_on_transfer_token_cannot_underfund_single_escrow() {
+    let f = setup();
+    f.mclient.set_attack(&Attack::FeeOnTransfer);
+
+    let result = f.client.try_fund_escrow(&f.id, &f.buyer);
+    assert_eq!(result, Err(Ok(ContractError::InsufficientBalance)));
+    assert_eq!(f.client.get_escrow(&f.id).state, EscrowState::Pending);
+    assert_eq!(f.mclient.balance(&f.buyer), AMOUNT);
+    assert_eq!(f.mclient.balance(&f.contract_id), 0);
+}
+
+#[test]
+fn fund_escrow_applies_cei_and_balance_checks_to_baskets() {
+    let env = Box::leak(Box::new(Env::default()));
+    env.mock_all_auths();
+
+    let contract_id = env.register(Escrow, ());
+    let client = crate::EscrowClient::new(env, &contract_id);
+    let admin = Address::generate(env);
+    let fee_collector = Address::generate(env);
+    client.initialize(&admin, &fee_collector, &0_u32);
+
+    let primary = env.register(MaliciousToken, ());
+    let secondary = env.register(MaliciousToken, ());
+    let primary_client = MaliciousTokenClient::new(env, &primary);
+    let secondary_client = MaliciousTokenClient::new(env, &secondary);
+    let seller = Address::generate(env);
+    let buyer = Address::generate(env);
+    let resolver = Address::generate(env);
+    primary_client.set_attack(&Attack::None);
+    secondary_client.set_attack(&Attack::None);
+    primary_client.mint(&buyer, &AMOUNT);
+    secondary_client.mint(&buyer, &AMOUNT);
+
+    let tokens = Vec::from_array(env, [primary.clone(), secondary.clone()]);
+    let amounts = Vec::from_array(env, [AMOUNT, AMOUNT]);
+    let escrow_id = client.create_basket_escrow(
+        &seller,
+        &Some(buyer.clone()),
+        &resolver,
+        &tokens,
+        &amounts,
+        &0_u32,
+        &3_600_u64,
+        &None::<SorobanString>,
+        &None::<u64>,
+        &0_u64,
+    );
+
+    secondary_client.set_attack(&Attack::FeeOnTransfer);
+    let skimmed = client.try_fund_escrow(&escrow_id, &buyer);
+    assert_eq!(skimmed, Err(Ok(ContractError::InsufficientBalance)));
+    assert_eq!(client.get_escrow(&escrow_id).state, EscrowState::Pending);
+    assert_eq!(primary_client.balance(&buyer), AMOUNT);
+    assert_eq!(secondary_client.balance(&buyer), AMOUNT);
+    assert_eq!(primary_client.balance(&contract_id), 0);
+    assert_eq!(secondary_client.balance(&contract_id), 0);
+
+    secondary_client.set_reentry(&contract_id, &buyer, &escrow_id);
+    secondary_client.set_attack(&Attack::ReenterFund);
+    assert!(client.try_fund_escrow(&escrow_id, &buyer).is_err());
+    assert_eq!(client.get_escrow(&escrow_id).state, EscrowState::Pending);
+    assert_eq!(primary_client.balance(&buyer), AMOUNT);
+    assert_eq!(secondary_client.balance(&buyer), AMOUNT);
+    assert_eq!(primary_client.balance(&contract_id), 0);
+    assert_eq!(secondary_client.balance(&contract_id), 0);
 }
 
 // 6. An always-failing token on payout leaves the funds escrowed.

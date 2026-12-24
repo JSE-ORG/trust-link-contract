@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::test_helpers::{create_mock_token, MockToken};
     use crate::{Escrow, EscrowClient, Payee, PlatformFeeCollected, ResolutionType};
     use soroban_sdk::{
         testutils::{Address as _, Events as _, Ledger},
@@ -15,10 +16,7 @@ mod tests {
         let fee_collector = Address::generate(env);
 
         let token_admin = Address::generate(env);
-        let token_id = env
-            .register_stellar_asset_contract_v2(token_admin.clone())
-            .address();
-        let _token_client = soroban_sdk::token::StellarAssetClient::new(env, &token_id);
+        let _token = create_mock_token(env, &token_admin);
 
         let contract_id = env.register(Escrow, ());
         let client = EscrowClient::new(env, &contract_id);
@@ -83,10 +81,11 @@ mod tests {
         let fee_collector = Address::generate(&env);
 
         let token_admin = Address::generate(&env);
-        let token_id = env
-            .register_stellar_asset_contract_v2(token_admin.clone())
-            .address();
-        let token_client = soroban_sdk::token::StellarAssetClient::new(&env, &token_id);
+        let MockToken {
+            address: token_id,
+            admin: token_client,
+            ..
+        } = create_mock_token(&env, &token_admin);
         token_client.mint(&buyer, &1_000_000_000_i128);
 
         let contract_id = env.register(Escrow, ());
@@ -156,10 +155,11 @@ mod tests {
         let fee_collector = Address::generate(&env);
 
         let token_admin = Address::generate(&env);
-        let token_id = env
-            .register_stellar_asset_contract_v2(token_admin.clone())
-            .address();
-        let token_client = soroban_sdk::token::StellarAssetClient::new(&env, &token_id);
+        let MockToken {
+            address: token_id,
+            admin: token_client,
+            ..
+        } = create_mock_token(&env, &token_admin);
         token_client.mint(&buyer, &1_000_000_000_i128);
 
         let contract_id = env.register(Escrow, ());
@@ -231,10 +231,11 @@ mod tests {
         let fee_collector = Address::generate(&env);
 
         let token_admin = Address::generate(&env);
-        let token_id = env
-            .register_stellar_asset_contract_v2(token_admin.clone())
-            .address();
-        let token_client = soroban_sdk::token::StellarAssetClient::new(&env, &token_id);
+        let MockToken {
+            address: token_id,
+            admin: token_client,
+            ..
+        } = create_mock_token(&env, &token_admin);
         token_client.mint(&buyer, &1_000_000_000_i128);
 
         let contract_id = env.register(Escrow, ());
@@ -302,10 +303,11 @@ mod tests {
         let treasury = Address::generate(&env);
 
         let token_admin = Address::generate(&env);
-        let token_id = env
-            .register_stellar_asset_contract_v2(token_admin.clone())
-            .address();
-        let token_client = soroban_sdk::token::StellarAssetClient::new(&env, &token_id);
+        let MockToken {
+            address: token_id,
+            admin: token_client,
+            ..
+        } = create_mock_token(&env, &token_admin);
         token_client.mint(&buyer, &1_000_000_000_i128);
 
         let contract_id = env.register(Escrow, ());
@@ -372,10 +374,11 @@ mod tests {
         let treasury = Address::generate(&env);
 
         let token_admin = Address::generate(&env);
-        let token_id = env
-            .register_stellar_asset_contract_v2(token_admin.clone())
-            .address();
-        let token_client = soroban_sdk::token::StellarAssetClient::new(&env, &token_id);
+        let MockToken {
+            address: token_id,
+            admin: token_client,
+            ..
+        } = create_mock_token(&env, &token_admin);
         token_client.mint(&buyer, &1_000_000_000_i128);
 
         let contract_id = env.register(Escrow, ());
@@ -432,6 +435,84 @@ mod tests {
     }
 
     #[test]
+    fn split_basket_finalization_emits_platform_fee_event_for_each_token() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let seller = Address::generate(&env);
+        let buyer = Address::generate(&env);
+        let resolver = Address::generate(&env);
+        let fee_collector = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let primary = create_mock_token(&env, &Address::generate(&env));
+        let secondary = create_mock_token(&env, &Address::generate(&env));
+
+        let contract_id = env.register(Escrow, ());
+        let client = EscrowClient::new(&env, &contract_id);
+        client.initialize(&admin, &fee_collector, &0_u32);
+        client.set_platform_fee(&admin, &150_u32);
+        env.as_contract(&contract_id, || {
+            crate::internal::write_treasury(&env, &treasury);
+        });
+
+        let amount = 1_000_000_i128;
+        primary.admin.mint(&buyer, &amount);
+        secondary.admin.mint(&buyer, &amount);
+        let tokens = Vec::from_array(&env, [primary.address.clone(), secondary.address.clone()]);
+        let amounts = Vec::from_array(&env, [amount, amount]);
+        let escrow_id = client.create_basket_escrow(
+            &seller,
+            &Some(buyer.clone()),
+            &resolver,
+            &tokens,
+            &amounts,
+            &0_u32,
+            &604_800_u64,
+            &None::<soroban_sdk::String>,
+            &None::<u64>,
+            &0_u64,
+        );
+        client.fund_escrow(&escrow_id, &buyer);
+        client.mark_shipped(
+            &seller,
+            &escrow_id,
+            &soroban_sdk::String::from_str(&env, "TRACK-SPLIT-FEE"),
+        );
+        client.raise_dispute(
+            &buyer,
+            &escrow_id,
+            &Symbol::new(&env, "OTHER"),
+            &Bytes::from_slice(&env, b"desc"),
+            &BytesN::from_array(&env, &[3u8; 32]),
+        );
+        client.resolve_dispute(&resolver, &escrow_id, &ResolutionType::Split(6_000));
+        env.ledger()
+            .set_timestamp(env.ledger().timestamp() + crate::APPEAL_WINDOW + 1);
+        client.finalize_dispute(&resolver, &escrow_id);
+
+        let fee_events = platform_fee_events(&env, &contract_id);
+        let expected_fee = amount * 150 / 10_000;
+        assert_eq!(fee_events.len(), 2);
+        for event in fee_events.iter() {
+            assert_eq!(event.schema_version, crate::EVENT_SCHEMA_VERSION);
+            assert_eq!(event.escrow_id, escrow_id);
+            assert_eq!(event.treasury, treasury);
+            assert_eq!(event.fee_amount, expected_fee);
+            assert_eq!(event.timestamp, env.ledger().timestamp());
+            assert!(event.token == primary.address || event.token == secondary.address);
+        }
+        assert_eq!(
+            soroban_sdk::token::Client::new(&env, &primary.address).balance(&treasury),
+            expected_fee
+        );
+        assert_eq!(
+            soroban_sdk::token::Client::new(&env, &secondary.address).balance(&treasury),
+            expected_fee
+        );
+    }
+
+    #[test]
     fn settle_escrow_to_payees_emits_platform_fee_collected_event() {
         let env = Env::default();
         env.mock_all_auths();
@@ -444,15 +525,17 @@ mod tests {
         let treasury = Address::generate(&env);
 
         let primary_admin = Address::generate(&env);
-        let primary_id = env
-            .register_stellar_asset_contract_v2(primary_admin.clone())
-            .address();
+        let MockToken {
+            address: primary_id,
+            admin: primary_token,
+            ..
+        } = create_mock_token(&env, &primary_admin);
         let secondary_admin = Address::generate(&env);
-        let secondary_id = env
-            .register_stellar_asset_contract_v2(secondary_admin.clone())
-            .address();
-        let primary_token = soroban_sdk::token::StellarAssetClient::new(&env, &primary_id);
-        let secondary_token = soroban_sdk::token::StellarAssetClient::new(&env, &secondary_id);
+        let MockToken {
+            address: secondary_id,
+            admin: secondary_token,
+            ..
+        } = create_mock_token(&env, &secondary_admin);
 
         let contract_id = env.register(Escrow, ());
         let client = EscrowClient::new(&env, &contract_id);
@@ -499,18 +582,24 @@ mod tests {
         let secondary_client = soroban_sdk::token::Client::new(&env, &secondary_id);
         assert_eq!(
             primary_client.balance(&treasury),
-            0,
-            "no primary platform fee"
+            primary_amount * 200 / 10_000,
+            "primary token platform fee"
         );
         assert_eq!(secondary_client.balance(&treasury), expected_fee);
 
-        assert_eq!(events.len(), 1, "one secondary-token platform fee transfer");
-        let event = events.get(0).unwrap();
-        assert_eq!(event.schema_version, crate::EVENT_SCHEMA_VERSION);
-        assert_eq!(event.escrow_id, escrow_id);
-        assert_eq!(event.token, secondary_id);
-        assert_eq!(event.treasury, treasury);
-        assert_eq!(event.fee_amount, expected_fee);
-        assert_eq!(event.timestamp, env.ledger().timestamp());
+        assert_eq!(events.len(), 2, "one platform fee event per settled token");
+        for (token_id, fee_amount) in [
+            (&primary_id, primary_amount * 200 / 10_000),
+            (&secondary_id, expected_fee),
+        ] {
+            assert!(events.iter().any(|event| {
+                event.schema_version == crate::EVENT_SCHEMA_VERSION
+                    && event.escrow_id == escrow_id
+                    && event.token == *token_id
+                    && event.treasury == treasury
+                    && event.fee_amount == fee_amount
+                    && event.timestamp == env.ledger().timestamp()
+            }));
+        }
     }
 }

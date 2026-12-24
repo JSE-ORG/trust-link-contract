@@ -18,7 +18,6 @@ stateDiagram-v2
 
     Funded --> Shipped : mark_shipped
     Funded --> Completed : confirm_delivery (after dispute_deadline)
-    Funded --> Completed : auto_release (after dispute_deadline + shipping_window)
     Funded --> Disputed : raise_dispute (before dispute_deadline)
     Funded --> RefundRequested : request_refund
 
@@ -50,11 +49,10 @@ stateDiagram-v2
 | `Pending` | `Expired` | `reclaim_expired` | `now > expiration` (if set) |
 | `Funded` | `Shipped` | `mark_shipped` | Seller authorizes |
 | `Funded` | `Completed` | `confirm_delivery` | Buyer authorizes, `now >= dispute_deadline` |
-| `Funded` | `Completed` | `auto_release` | Permissionless, `now >= dispute_deadline`, `now >= funded_at + shipping_window` |
 | `Funded` | `Disputed` | `raise_dispute` | Buyer authorizes, `now < dispute_deadline` |
 | `Funded` | `RefundRequested` | `request_refund` | Buyer authorizes |
 | `Shipped` | `Completed` | `confirm_delivery` | Buyer authorizes, `now >= dispute_deadline` |
-| `Shipped` | `Completed` | `auto_release` | Permissionless, `now >= dispute_deadline`, `now >= shipped_at + shipping_window` |
+| `Shipped` | `Completed` | `auto_release` | Permissionless, delivery recorded, `now >= delivered_at + DELIVERY_RELEASE_WINDOW`, no active dispute |
 | `Shipped` | `Disputed` | `raise_dispute` | Buyer authorizes, `now < dispute_deadline` |
 | `RefundRequested` | `Refunded` | `approve_refund` | Seller authorizes |
 | `RefundRequested` | `Funded` | `deny_refund` | Seller authorizes |
@@ -66,11 +64,10 @@ stateDiagram-v2
 **Terminal States:** `Completed`, `Refunded`, `Canceled`, `Expired` — no further transitions are possible.
 
 **Guard Condition Details** (see `contracts/escrow/src/instructions.rs`):
-- `auto_release` timing: lines 1157-1181
-  - For `Funded` escrows: requires `now >= dispute_deadline` AND `now >= funded_at + shipping_window`
-  - For `Shipped` escrows: requires `now >= dispute_deadline` AND `now >= shipped_at + shipping_window`
-  - Returns error code 13 (`DeliveryBeforeDisputeWindow`) if `dispute_deadline` not yet passed
-  - Returns error code 9 (`ShippingWindowNotElapsed`) if `shipping_window` not yet elapsed
+- `auto_release` requires `Shipped` state, recorded delivery, and no active
+  dispute. It returns `InvalidState` for non-Shipped states (except
+  `Completed`, which returns `EscrowAlreadyCompleted`) and
+  `ShippingWindowNotElapsed` until `delivered_at + DELIVERY_RELEASE_WINDOW`.
 - `confirm_delivery` timing: lines 1016+
   - Requires `now >= dispute_deadline`
   - Returns error code 24 (`DisputeWindowStillOpen`) if called too early
@@ -176,6 +173,7 @@ An escrow's dispute resolver is not always a single address. `EscrowData.resolve
 For all three variants, the same entry points are used to resolve a dispute:
 
 - `resolve_dispute(escrow_id, resolution)` or `vote(escrow_id, resolution)` — either name may be used; both call into the same voting logic. The caller must be authorized by the escrow's `ResolverSet`; fallback authorization uses `can_resolve_now` so the backup is gated by its deadline.
+- `resolve_dispute_with_reason(escrow_id, resolution, reason, memo)` and `vote_with_reason(escrow_id, resolution, reason, memo)` — same voting logic plus an optional standardized reason symbol and free-form memo (≤ `MAX_DESCRIPTION_LEN` bytes, else `InputTooLong` before any state changes). The rationale is persisted on `DisputeData.resolution_reason` / `resolution_memo` (readable via `get_dispute`) and included in the `DisputePendingFinalization` event when the vote completes the quorum; below threshold only the vote itself is recorded.
 - Each call records or overwrites that resolver's vote (`ResolverVote { resolver, resolution, voted_at }`) — a resolver changing their mind simply votes again.
 - Votes are tallied separately per `ResolutionType` (`Release` vs `Refund`). Once either tally reaches `ResolverSet::threshold()`, the resolution executes automatically in the same transaction and the escrow moves to `PendingFinalization` (see [Appeal Flow](#appeal-flow)) — no separate "finalize the vote" step is needed to reach that state.
 - Full vote history for an escrow is queryable via `get_resolver_votes(escrow_id) -> Vec<ResolverVote>`.
@@ -221,7 +219,7 @@ Key rules (`finalize_dispute` / `appeal_dispute` in `lib.rs`):
 
 - The appeal window is `APPEAL_WINDOW` (86,400 seconds / 24 hours), measured from `DisputeData.resolved_at`.
 - `finalize_dispute` reverts with `AppealWindowActive` if called before `appeal_deadline`. It is permissionless (any caller may trigger it) once the window has elapsed, and pays out the previously-recorded resolution (minus platform and protocol fees) to the seller (`Release`) or buyer (`Refund`).
-- `appeal_dispute` reverts with `NotPendingFinalization` if the escrow isn't in `PendingFinalization`, and with `DisputeWindowStillOpen` if called after `appeal_deadline`. Only the escrow's buyer or (first) seller payee may call it.
+- `appeal_dispute` reverts with `NotPendingFinalization` if the escrow isn't in `PendingFinalization`, and with `AppealWindowClosed` (84) if called at or after `appeal_deadline` — distinct from `DisputeWindowStillOpen` (24), which covers dispute-window timing on `raise_dispute`/`confirm_delivery`. Only the escrow's buyer or (first) seller payee may call it.
 - A successful appeal clears the stored resolution and, for `Multi` resolver sets, deletes all recorded votes — resolvers must vote again from a clean slate. `DisputeData.appeal_count` is incremented so the number of appeal rounds is queryable via `get_dispute`.
 - Appeals are limited by the admin-configured maximum (`MAX_APPEALS`, default 3;
   configurable within the contract's allowed 1–10 range). Each permitted appeal
@@ -264,7 +262,8 @@ flowchart LR
 | `fund_basket_escrow` | Buyer | Locks all basket tokens into the contract in one call |
 | `confirm_delivery` | Buyer | Releases funds to seller on satisfied delivery |
 | `raise_dispute` | Buyer | Moves escrow to `Disputed` with a 32-byte evidence hash |
-| `resolve_dispute` / `vote` | Resolver (any member of the escrow's `ResolverSet`) | Casts a resolution vote; once the threshold is met, moves to `PendingFinalization` — see [Multi-Resolver Dispute Resolution](#multi-resolver-dispute-resolution-m-of-n-voting) |
+| `resolve_dispute` / `vote` / `vote_with_reason` (`resolve_dispute_with_reason` alias) | Resolver (any member of the escrow's `ResolverSet`) | Casts a resolution vote; once the threshold is met, moves to `PendingFinalization` — see [Multi-Resolver Dispute Resolution](#multi-resolver-dispute-resolution-m-of-n-voting). The `_with_reason` variants additionally record an optional rationale |
+| `calculate_appeal_fee` | Anyone | Read-only preview of the exact appeal fee the next `appeal_dispute` would charge |
 | `finalize_dispute` | Anyone (permissionless) | After the appeal window elapses, pays out the recorded resolution — see [Appeal Flow](#appeal-flow) |
 | `appeal_dispute` | Buyer or seller | Reopens a `PendingFinalization` dispute back to `Disputed` within the appeal window |
 | `get_resolver_votes` | Anyone | Read-only view of an escrow's vote history |
@@ -443,7 +442,7 @@ Selected admin entry points can additionally be paused one at a time with `pause
 | `fund_escrow` / `fund_basket_escrow` | `buyer` |
 | `confirm_delivery` | `buyer` (retrieved from stored `EscrowData`) |
 | `raise_dispute` | `buyer` (retrieved from stored `EscrowData`) |
-| `resolve_dispute` / `vote` | caller must be authorized by `EscrowData.resolvers` (any resolver for `Multi`, primary always or backup at/after its fallback deadline for `Fallback`, the single resolver for `Single`) |
+| `resolve_dispute` / `vote` / `vote_with_reason` / `resolve_dispute_with_reason` | caller must be authorized by `EscrowData.resolvers` (any resolver for `Multi`, primary always or backup at/after its fallback deadline for `Fallback`, the single resolver for `Single`) |
 | `finalize_dispute` | No auth restriction beyond signing the transaction — permissionless once the appeal window has elapsed |
 | `appeal_dispute` | `buyer` or the first `payees` entry (seller), retrieved from stored `EscrowData` |
 | `add_approved_resolver` / `remove_approved_resolver` / `set_resolver_strict` | `admin` |

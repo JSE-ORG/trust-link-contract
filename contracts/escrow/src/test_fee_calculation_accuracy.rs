@@ -475,12 +475,21 @@ fn test_dispute_allocations_include_protocol_fee() {
         0_i128,
         &fee_collector,
     );
+    let result = calculate_dispute_allocations(
+        &env,
+        &escrow,
+        &resolution,
+        arbitration_fee,
+        0_i128,
+        &fee_collector,
+    );
 
     assert!(result.is_ok());
     let transfers = result.unwrap();
 
-    // Should have 2 transfers: net to seller + protocol fee to fee_collector
-    assert_eq!(transfers.len(), 2);
+    // The simulator reports net to seller, protocol fee, and the separately
+    // collected arbitration fee.
+    assert_eq!(transfers.len(), 3);
 
     // Verify amounts (#1250 aligned):
     // escrow.amount = 1,000,000 (already has arbitration deducted externally)
@@ -495,8 +504,12 @@ fn test_dispute_allocations_include_protocol_fee() {
     let fee_transfer = &transfers.get(1).unwrap();
     assert_eq!(fee_transfer.recipient, fee_collector);
     assert_eq!(fee_transfer.amount, 10_500);
+    let arbitration_transfer = &transfers.get(2).unwrap();
+    assert_eq!(arbitration_transfer.recipient, fee_collector);
+    assert_eq!(arbitration_transfer.amount, arbitration_fee);
 
     // Verify invariant: net + protocol_fee == escrow.amount
+    assert_eq!(seller_transfer.amount + fee_transfer.amount, escrow.amount);
     assert_eq!(seller_transfer.amount + fee_transfer.amount, escrow.amount);
 }
 
@@ -556,17 +569,28 @@ fn test_dispute_allocations_zero_fee_no_fee_transfer() {
         0_i128,
         &fee_collector,
     );
+    let result = calculate_dispute_allocations(
+        &env,
+        &escrow,
+        &resolution,
+        arbitration_fee,
+        0_i128,
+        &fee_collector,
+    );
 
     assert!(result.is_ok());
     let transfers = result.unwrap();
 
-    // With 0% fee, should only have 1 transfer (to buyer)
-    assert_eq!(transfers.len(), 1);
+    // Refunds are fee-free, but the separately collected arbitration fee is
+    // still reported in the allocation.
+    assert_eq!(transfers.len(), 2);
 
     let buyer_transfer = &transfers.get(0).unwrap();
     assert_eq!(buyer_transfer.recipient, buyer);
-    // net = escrow.amount (protocol fee is 0)
     assert_eq!(buyer_transfer.amount, 1_000_000);
+    let arbitration_transfer = &transfers.get(1).unwrap();
+    assert_eq!(arbitration_transfer.recipient, fee_collector);
+    assert_eq!(arbitration_transfer.amount, arbitration_fee);
 }
 
 /// Tests that `calculate_fee` correctly floors sub-stroop remainders when
@@ -693,8 +717,7 @@ fn test_multi_payee_zero_share_rounded_down() {
     token::StellarAssetClient::new(&env, &token).mint(&contract_id, &net);
 
     env.as_contract(&contract_id, || {
-        crate::internal::distribute_to_payees(&env, &token, &payees, net, Some(1))
-            .unwrap();
+        crate::internal::distribute_to_payees(&env, &token, &payees, net, Some(1)).unwrap();
     });
 
     let token_client = token::Client::new(&env, &token);
