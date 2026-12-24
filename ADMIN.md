@@ -15,6 +15,26 @@ flow:
 | `queue_<op>(caller, params)` | Current admin (`require_auth`) | Stores a proposal with `ready_at = now + delay` and a domain-separated `params_hash`. |
 | `execute_<op>(caller, params)` | **Anyone** (admin or keeper), signing for their own address | Reverts with `TimelockNotElapsed` before `ready_at`, `NotAuthorized` if the proposer is no longer admin, `InvalidProposalHash` if `params` differ from what was queued. |
 | `cancel_timelock_op(caller, op)` | Current admin | Removes a pending proposal. |
+| `get_timelock_op(op)` | Anyone | Returns the pending proposal, or `None` when no proposal is queued. |
+
+### TypeScript client
+
+`EscrowClient` in `bindings` exposes typed `queue_*` and `execute_*` methods.
+Keep the caller and operation parameters identical between the two calls:
+
+```ts
+await client.queue_set_platform_fee(admin, 150);
+// Wait for the configured delay, then anyone can execute the same parameters.
+await client.execute_set_platform_fee(keeper, 150);
+```
+
+`get_timelock_op(operation)` returns a pending proposal or `null`, and
+`cancel_timelock_op` accepts a `TimelockOperation` value. Fee collector and
+treasury changes also require the proposed address to call
+`accept_fee_collector` or `accept_treasury` after the change is executed.
+Immediate helpers such as `set_admin`, `set_fee`, and `pause_contract` exist
+only in test and `testutils` builds; production changes go through the queued
+methods above.
 
 ### Automatic invalidation on admin rotation
 
@@ -39,6 +59,22 @@ Consequences:
 
 Because reversible host calls roll back on error, a failed rotation leaves the
 existing proposals untouched.
+
+### Two-step acceptance (`set_pending_admin` → `accept_admin`)
+
+Ownership can also be transferred with an explicit acceptance step, which
+guarantees the recipient holds a working key before the old admin loses
+control (issue #1239):
+
+| Step | Who | Effect |
+|---|---|---|
+| `set_pending_admin(caller, new_admin)` | Current admin | Stores `DataKey::PendingAdmin`; `DataKey::Admin` is unchanged. Reverts with `InvalidAddress` for the zero address or `SameAddress` for the current admin. Emits `AdminPending`. |
+| `accept_admin(caller)` | The pending address only | Rejects any other caller with `NotAuthorized`. Writes `DataKey::Admin`, clears `DataKey::PendingAdmin`, purges all queued timelock proposals (same invariant as `execute_set_admin`), and emits `AdminAccepted` then `AdminRotated`. |
+
+Until `accept_admin` succeeds the outgoing admin retains full control and can
+replace the pending address with another `set_pending_admin` call. The
+timelocked `queue_set_admin` → `execute_set_admin` flow above is unchanged; the
+`set_admin` helper remains test-only.
 
 ### Running a keeper
 
@@ -88,6 +124,8 @@ immediately for both admins and keepers:
 | `queue_set_arbitration_fee` | `queue_set_arbitration_fee` | |
 | `execute_set_arbitration_fee` | `execute_set_arbitration_fee` | |
 | `set_fee` | `set_fee` | Test/`testutils` builds only. |
+| `cancel_pending_finalization` | `cancel_pending_finalization` / `admin_cancel_finalization` | Admin dispute-recovery override. Ignores the **global** pause so governance can unstick a `PendingFinalization` escrow during an incident; still honours a per-action pause. |
+| `sanction_resolver` | `sanction_resolver` | Admin resolver-rotation override. Same semantics: per-action pause only, never blocked by the global pause. |
 
 Example (Stellar CLI):
 

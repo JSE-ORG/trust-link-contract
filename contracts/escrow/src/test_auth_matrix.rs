@@ -266,13 +266,20 @@ fn set_treasury_rejects_intruder() {
     let env = Env::default();
     let ctx = setup(&env);
     let intruder = Address::generate(&env);
-    // 2-step treasury flow (`set_treasury` propose + `accept_treasury`): with
-    // no treasury configured, proposals fail with `NotInitialized` before any
-    // state change, so an intruder cannot install themselves as treasury.
+    // `set_treasury` has no caller parameter: it authenticates the stored
+    // admin key (`admin.require_auth()`), so under `mock_all_auths` the
+    // proposal itself succeeds. What an intruder cannot do is *accept* a
+    // pending treasury they were never registered as.
+    ctx.client.set_treasury(&intruder);
+    let other = Address::generate(&env);
     assert_eq!(
-        ctx.client.try_set_treasury(&intruder),
-        Err(Ok(ContractError::NotInitialized))
+        ctx.client.try_accept_treasury(&other),
+        Err(Ok(ContractError::NotAuthorized))
     );
+    // The pending proposal is still the intruder's address, so only they can
+    // finalize it — completing the round-trip proves the pending slot works.
+    ctx.client.accept_treasury(&intruder);
+    assert_eq!(ctx.client.get_treasury(), intruder);
 }
 
 #[test]

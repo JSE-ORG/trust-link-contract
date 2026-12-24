@@ -71,7 +71,7 @@ fn ship_and_record_delivery(fix: &TestFixture, seller: &Address, escrow_id: u64)
 }
 
 #[test]
-fn test_auto_release_rejects_funded_after_shipping_window() {
+fn test_auto_release_shipped_success_after_delivery_window() {
     let fix = setup_fixture();
     let amount = 10_000_i128;
     let shipping_window = 3600_u64;
@@ -90,19 +90,42 @@ fn test_auto_release_rejects_funded_after_shipping_window() {
     mint(&fix.env, &fix.token, &fix.buyer, amount);
     fix.client.fund_escrow(&escrow_id, &fix.buyer);
 
-    let now = fix.env.ledger().timestamp();
-    // Default dispute window is 172_800. Move past dispute_deadline and shipping window:
-    fix.env
-        .ledger()
-        .set_timestamp(now + 172_800 + shipping_window + 10);
-
-    assert_eq!(
-        fix.client.try_auto_release(&escrow_id),
-        Err(Ok(ContractError::InvalidState))
+    fix.client.mark_shipped(
+        &fix.seller,
+        &escrow_id,
+        &soroban_sdk::String::from_str(&fix.env, "TRK-STRICT-RELEASE"),
     );
-    assert_eq!(fix.client.get_escrow(&escrow_id).state, EscrowState::Funded);
-    assert_eq!(balance(&fix.env, &fix.token, &fix.seller), 0);
-    assert_eq!(balance(&fix.env, &fix.token, &fix.client.address), amount);
+    crate::test_helpers::record_delivery_timelocked(&fix.env, &fix.client, &fix.admin, escrow_id);
+    fix.client.set_protocol_fee(&fix.admin, &250_u32);
+    let delivered_at = fix.client.get_escrow(&escrow_id).delivered_at.unwrap();
+    fix.env.ledger().set_timestamp(delivered_at + 172_800);
+    fix.client.auto_release(&escrow_id);
+
+    assert!(crate::test::has_event_with_topics::<
+        crate::EscrowCompleted,
+        _,
+    >(
+        &fix.env,
+        &fix.client.address,
+        &["Escrow", "Completed"],
+        |event| event.schema_version == crate::EVENT_SCHEMA_VERSION
+            && event.escrow_id == escrow_id
+            && event.recipient == fix.seller
+            && event.amount == amount
+            && event.fee_bps == 250
+            && event.protocol_fee == 250
+            && event.net_amount == amount - 250
+            && event.platform_fee == 0
+            && event.co_signed_payees == 0
+            && event.release_type == soroban_sdk::symbol_short!("Auto")
+            && event.prev_state == EscrowState::Shipped
+            && event.new_state == EscrowState::Completed,
+    ));
+
+    let escrow = fix.client.get_escrow(&escrow_id);
+    assert_eq!(escrow.state, EscrowState::Completed);
+    assert_eq!(balance(&fix.env, &fix.token, &fix.seller), amount - 250);
+    assert_eq!(balance(&fix.env, &fix.token, &fix.client.address), 250);
 }
 
 #[test]
@@ -450,13 +473,13 @@ fn test_auto_release_completed_is_idempotent_and_emits_no_duplicate_event() {
             })
             .count()
     };
-    let event_count = count_events();
+    assert_eq!(count_events(), 1);
 
     assert_eq!(
         fix.client.try_auto_release(&escrow_id),
         Err(Ok(ContractError::EscrowAlreadyCompleted))
     );
-    assert_eq!(count_events(), event_count);
+    assert_eq!(count_events(), 0);
     assert_eq!(balance(&fix.env, &fix.token, &fix.seller), amount);
     assert_eq!(balance(&fix.env, &fix.token, &fix.client.address), 0);
 }

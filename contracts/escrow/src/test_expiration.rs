@@ -5,7 +5,7 @@ use crate::{
 };
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
-    token, Address, BytesN, Env, Symbol, Vec,
+    token, Address, BytesN, Env, IntoVal, Symbol, Vec,
 };
 
 fn setup_env() -> (Env, Address, Address, Address, Address, Address, Address) {
@@ -116,10 +116,81 @@ fn test_cannot_ship_expired_escrow() {
     mint_tokens(&env, &token, &buyer, 1000);
     client.fund_escrow(&id, &buyer);
 
-    // Advance time past expiration (to timestamp 10)
+    // At the deadline, shipping must be rejected.
     env.ledger().set_timestamp(10);
 
     // Shipping should fail with EscrowExpired.
+    let res = client.try_mark_shipped(
+        &seller,
+        &id,
+        &soroban_sdk::String::from_str(&env, "TRACK001"),
+    );
+    assert!(matches!(res, Err(Ok(ContractError::EscrowExpired))));
+}
+
+#[test]
+fn test_can_ship_before_expiration_deadline() {
+    let (env, _admin, seller, buyer, resolver, token, contract_id) = setup_env();
+    let client = EscrowClient::new(&env, &contract_id);
+
+    let expires_at = 10_u64;
+    let id = client.create_escrow_with_expiration(
+        &seller,
+        &None::<Address>,
+        &resolver,
+        &token,
+        &1000_i128,
+        &0_u32,
+        &3600_u64,
+        &Some(expires_at),
+        &5_u64,
+    );
+
+    mint_tokens(&env, &token, &buyer, 1000);
+    client.fund_escrow(&id, &buyer);
+    env.ledger().set_timestamp(expires_at - 1);
+
+    client.mark_shipped(
+        &seller,
+        &id,
+        &soroban_sdk::String::from_str(&env, "TRACK001"),
+    );
+
+    assert_eq!(client.get_escrow(&id).state, EscrowState::Shipped);
+}
+
+#[test]
+fn test_cannot_ship_with_expired_legacy_pending_schedule() {
+    let (env, _admin, seller, buyer, resolver, token, contract_id) = setup_env();
+    let client = EscrowClient::new(&env, &contract_id);
+
+    let id = client.create_escrow(
+        &seller.into_val(&env),
+        &None::<Address>,
+        &resolver,
+        &token,
+        &1000_i128,
+        &0_u32,
+        &0_u32,
+        &3600_u64,
+        &None::<soroban_sdk::String>,
+    );
+
+    mint_tokens(&env, &token, &buyer, 1000);
+    client.fund_escrow(&id, &buyer);
+
+    // Simulate a legacy record whose pending schedule remained after funding.
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().set(
+            &crate::types::DataKey::PendingExpiry(id),
+            &crate::types::ExpirySchedule {
+                expires_at: 10,
+                grace_period: 5,
+            },
+        );
+    });
+    env.ledger().set_timestamp(10);
+
     let res = client.try_mark_shipped(
         &seller,
         &id,
@@ -153,14 +224,19 @@ fn test_reclaim_lifecycle() {
     assert_eq!(token::Client::new(&env, &token).balance(&buyer), 0);
     assert_eq!(token::Client::new(&env, &token).balance(&contract_id), 1000);
 
-    // 1. Try to reclaim immediately (before expiration) -> should fail with InvalidState
+    // 1. Try to reclaim immediately (before expiration). A Funded escrow is
+    //    gated on expires_at + grace_period (10 + 5 = 15), so this is blocked.
     let res = client.try_reclaim_expired(&id);
-    assert_eq!(res, Err(Ok(ContractError::InvalidState)));
+    assert_eq!(res, Err(Ok(ContractError::GracePeriodNotElapsed)));
 
-    // 2. Advance to timestamp 10 (exactly expires_at). The escrow is Funded
-    //    but unshipped, so it is immediately reclaimable: the grace period
-    //    only covers the pending-funding race and must not trap funds here.
+    // 2. Advance to timestamp 10 (exactly expires_at). The grace period has
+    //    not elapsed yet, so reclaim is still blocked.
     env.ledger().set_timestamp(10);
+    let res = client.try_reclaim_expired(&id);
+    assert_eq!(res, Err(Ok(ContractError::GracePeriodNotElapsed)));
+
+    // 3. Advance to timestamp 15 (expires_at + grace_period). Reclaim succeeds.
+    env.ledger().set_timestamp(15);
     client.reclaim_expired(&id);
 
     // Verify state transition to Expired
@@ -217,7 +293,7 @@ fn test_reclaim_with_active_dispute() {
     let escrow = client.get_escrow(&id);
     assert_eq!(escrow.state, EscrowState::PendingFinalization);
 
-    // Subsequent reclaim should fail with InvalidState (not in Funded/Shipped state).
+    // Subsequent reclaim should fail with InvalidState (not in Pending/Funded state).
     let res2 = client.try_reclaim_expired(&id);
     assert!(matches!(res2, Err(Ok(ContractError::InvalidState))));
 }
@@ -256,8 +332,8 @@ fn test_reclaim_expired_grace_period_boundary() {
     env.ledger().set_timestamp(expires_at - 1); // 99
     let res = client.try_reclaim_expired(&id);
     assert!(
-        matches!(res, Err(Ok(ContractError::InvalidState))),
-        "expected InvalidState at tick {}, got {:?}",
+        matches!(res, Err(Ok(ContractError::GracePeriodNotElapsed))),
+        "expected GracePeriodNotElapsed at tick {}, got {:?}",
         expires_at - 1,
         res
     );
@@ -283,6 +359,147 @@ fn test_reclaim_expired_grace_period_boundary() {
         0,
         "contract should hold zero tokens after reclaim"
     );
+}
+
+#[test]
+fn test_reclaim_blocked_during_grace_period() {
+    // Funded escrow: expires_at = 100, grace_period = 50, so the buyer can
+    // reclaim only at or after 150. Every tick in [100, 150) must be blocked.
+    let (env, _admin, seller, buyer, resolver, token, contract_id) = setup_env();
+    let client = EscrowClient::new(&env, &contract_id);
+
+    let id = client.create_escrow_with_expiration(
+        &seller,
+        &None::<Address>,
+        &resolver,
+        &token,
+        &1000_i128,
+        &0_u32,
+        &3600_u64,
+        &Some(100_u64),
+        &50_u64,
+    );
+
+    mint_tokens(&env, &token, &buyer, 1000);
+    client.fund_escrow(&id, &buyer);
+
+    for tick in [100_u64, 125, 149] {
+        env.ledger().set_timestamp(tick);
+        assert_eq!(
+            client.try_reclaim_expired(&id),
+            Err(Ok(ContractError::GracePeriodNotElapsed)),
+            "expected GracePeriodNotElapsed at tick {tick}"
+        );
+    }
+
+    // Blocked calls leave the escrow Funded with the principal still custodied.
+    assert_eq!(client.get_escrow(&id).state, EscrowState::Funded);
+    assert_eq!(token::Client::new(&env, &token).balance(&contract_id), 1000);
+}
+
+#[test]
+fn test_reclaim_succeeds_at_grace_deadline() {
+    // Same schedule as above: expires_at = 100, grace_period = 50.
+    let (env, _admin, seller, buyer, resolver, token, contract_id) = setup_env();
+    let client = EscrowClient::new(&env, &contract_id);
+
+    let id = client.create_escrow_with_expiration(
+        &seller,
+        &None::<Address>,
+        &resolver,
+        &token,
+        &1000_i128,
+        &0_u32,
+        &3600_u64,
+        &Some(100_u64),
+        &50_u64,
+    );
+
+    mint_tokens(&env, &token, &buyer, 1000);
+    client.fund_escrow(&id, &buyer);
+
+    // Exactly at expires_at + grace_period (150) the reclaim succeeds.
+    env.ledger().set_timestamp(150);
+    client.reclaim_expired(&id);
+
+    assert_eq!(client.get_escrow(&id).state, EscrowState::Expired);
+    assert_eq!(token::Client::new(&env, &token).balance(&buyer), 1000);
+    assert_eq!(token::Client::new(&env, &token).balance(&contract_id), 0);
+}
+
+#[test]
+fn test_reclaim_pending_escrow_expires_without_transfer() {
+    // A Pending escrow never received a deposit. Reclaim after expires_at
+    // moves it to Expired and must not transfer any tokens, because the
+    // contract balance may belong to other escrows.
+    let (env, _admin, seller, buyer, resolver, token, contract_id) = setup_env();
+    let client = EscrowClient::new(&env, &contract_id);
+
+    let id = client.create_escrow_with_expiration(
+        &seller,
+        &Some(buyer.clone()),
+        &resolver,
+        &token,
+        &1000_i128,
+        &0_u32,
+        &3600_u64,
+        &Some(10_u64),
+        &5_u64,
+    );
+
+    // The buyer holds tokens but has not funded the escrow.
+    mint_tokens(&env, &token, &buyer, 1000);
+
+    env.ledger().set_timestamp(9);
+    assert_eq!(
+        client.try_reclaim_expired(&id),
+        Err(Ok(ContractError::InvalidState))
+    );
+
+    env.ledger().set_timestamp(10);
+    client.reclaim_expired(&id);
+
+    assert_eq!(client.get_escrow(&id).state, EscrowState::Expired);
+    assert_eq!(token::Client::new(&env, &token).balance(&buyer), 1000);
+    assert_eq!(token::Client::new(&env, &token).balance(&contract_id), 0);
+}
+
+#[test]
+fn test_reclaim_rejects_shipped_escrow() {
+    // Shipped escrows are not reclaimable, even past expires_at + grace_period.
+    let (env, _admin, seller, buyer, resolver, token, contract_id) = setup_env();
+    let client = EscrowClient::new(&env, &contract_id);
+
+    let id = client.create_escrow_with_expiration(
+        &seller,
+        &None::<Address>,
+        &resolver,
+        &token,
+        &1000_i128,
+        &0_u32,
+        &3600_u64,
+        &Some(10_u64),
+        &5_u64,
+    );
+
+    mint_tokens(&env, &token, &buyer, 1000);
+    client.fund_escrow(&id, &buyer);
+
+    env.ledger().set_timestamp(5);
+    client.mark_shipped(
+        &seller,
+        &id,
+        &soroban_sdk::String::from_str(&env, "TRACK001"),
+    );
+
+    env.ledger().set_timestamp(15);
+    assert_eq!(
+        client.try_reclaim_expired(&id),
+        Err(Ok(ContractError::InvalidState))
+    );
+
+    assert_eq!(client.get_escrow(&id).state, EscrowState::Shipped);
+    assert_eq!(token::Client::new(&env, &token).balance(&contract_id), 1000);
 }
 
 #[test]
@@ -360,7 +577,10 @@ fn test_batch_reclaim_expired_skips_ineligible_escrows() {
     assert_eq!(client.get_escrow(&expired).state, EscrowState::Expired);
     assert_eq!(client.get_escrow(&active).state, EscrowState::Funded);
     assert_eq!(token::Client::new(&env, &token).balance(&buyer), 1_000);
-    assert_eq!(token::Client::new(&env, &token).balance(&contract_id), 1_000);
+    assert_eq!(
+        token::Client::new(&env, &token).balance(&contract_id),
+        1_000
+    );
 }
 
 #[test]

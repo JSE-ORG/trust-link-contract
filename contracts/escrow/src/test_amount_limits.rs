@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use crate::{ContractError, EscrowClient, Payee};
+use crate::{ContractError, EscrowClient, Payee, MAX_ESCROW_AMOUNT, MIN_ESCROW_AMOUNT};
 use soroban_sdk::testutils::Address as _;
 use soroban_sdk::{Address, Env, IntoVal, String as SorobanString, Vec};
 
@@ -236,4 +236,65 @@ fn test_set_amount_limits_auth() {
     // Seller tries to set limits
     let res = client.try_set_amount_limits(&seller, &500, &5000);
     assert_eq!(res, Err(Ok(ContractError::NotAuthorized)));
+}
+
+#[test]
+fn amount_limit_admin_paths_enforce_maximum_ceiling() {
+    let (env, admin, _seller, _buyer, _resolver, _token, fee_collector) = setup_env();
+    let contract_id = env.register(crate::Escrow, ());
+    let client = EscrowClient::new(&env, &contract_id);
+    client.initialize(&admin, &fee_collector, &0_u32);
+
+    assert_eq!(
+        client.try_set_amount_limits(&admin, &MIN_ESCROW_AMOUNT, &MAX_ESCROW_AMOUNT),
+        Ok(Ok(()))
+    );
+    assert_eq!(
+        client.try_set_amount_limits(&admin, &MIN_ESCROW_AMOUNT, &(MAX_ESCROW_AMOUNT + 1)),
+        Err(Ok(ContractError::AmountExceedsMaximum))
+    );
+    assert_eq!(
+        client.try_queue_set_amount_limits(&admin, &MIN_ESCROW_AMOUNT, &(MAX_ESCROW_AMOUNT + 1),),
+        Err(Ok(ContractError::AmountExceedsMaximum))
+    );
+}
+
+#[test]
+fn execute_set_amount_limits_rejects_maximum_ceiling_bypass() {
+    let (env, admin, _seller, _buyer, _resolver, _token, fee_collector) = setup_env();
+    let contract_id = env.register(crate::Escrow, ());
+    let client = EscrowClient::new(&env, &contract_id);
+    client.initialize(&admin, &fee_collector, &0_u32);
+
+    let min_amount = MIN_ESCROW_AMOUNT;
+    let max_amount = i128::MAX;
+    let mut params = Vec::new(&env);
+    params.push_back(min_amount.into_val(&env));
+    params.push_back(max_amount.into_val(&env));
+    let params_hash = env.as_contract(&contract_id, || {
+        crate::admin::compute_proposal_hash(
+            &env,
+            crate::TimelockOperation::SetAmountLimits,
+            &params,
+        )
+    });
+    let proposal = crate::TimelockProposal {
+        operation: crate::TimelockOperation::SetAmountLimits,
+        proposer: admin.clone(),
+        params_hash,
+        queued_at: env.ledger().timestamp(),
+        ready_at: env.ledger().timestamp(),
+    };
+    env.as_contract(&contract_id, || {
+        crate::storage::write_timelock_proposal(
+            &env,
+            crate::TimelockOperation::SetAmountLimits as u32,
+            &proposal,
+        );
+    });
+
+    assert_eq!(
+        client.try_execute_set_amount_limits(&admin, &min_amount, &max_amount),
+        Err(Ok(ContractError::AmountExceedsMaximum))
+    );
 }

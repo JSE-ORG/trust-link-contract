@@ -1,15 +1,22 @@
 #![no_std]
 #![allow(clippy::too_many_arguments)]
+#![allow(
+    clippy::doc_markdown,
+    clippy::single_match_else,
+    clippy::useless_conversion
+)]
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 use crate::internal::{
     add_or_update_vote, ensure_action_not_paused, execute_resolution_transition, get_ttl_extension,
-    load_escrow, save_resolver_votes, tally_votes, terminal_state_error,
+    load_escrow, quorum_rationale, save_resolver_votes, tally_votes, terminal_state_error,
+    validate_resolution,
 };
 use soroban_sdk::{contract, contracttype, Address, Env, Symbol, Val, Vec};
 
+pub mod auth_guard;
 pub mod errors;
 pub mod events;
 pub mod helpers;
@@ -17,7 +24,6 @@ pub mod storage;
 pub mod types;
 
 mod admin;
-mod dispute_state_machine;
 mod disputes;
 pub use crate::disputes::DISPUTE_REASONS;
 mod instructions;
@@ -27,9 +33,10 @@ pub use crate::errors::ContractError;
 pub use crate::events::*;
 pub use crate::types::{
     BoundedBasket, CancelProposal, ContractConfig, ContractStats, DataKey, DisputeData,
-    DisputeStatus, Escrow as EscrowData, EscrowInput, EscrowState, ExpirySchedule, FeeConfig,
-    GlobalConfig, Payee, PublicContractConfig, ResolutionType, ResolverSet, ResolverVote,
-    TimelockOperation, TimelockProposal, TokenBalanceInfo, TokenEntry, BASKET_CAPACITY,
+    DisputeStatus, Escrow as EscrowData, EscrowInput, EscrowState, EvidenceEntry, ExpirySchedule,
+    FallbackResolver, FeeConfig, GlobalConfig, MultiResolver, Payee, PublicContractConfig,
+    ResolutionType, ResolverSet, ResolverVote, TimelockOperation, TimelockProposal,
+    TokenBalanceInfo, TokenEntry, UpgradeRecord, BASKET_CAPACITY,
 };
 
 /// A single call descriptor used by the `multicall` batching function.
@@ -82,9 +89,9 @@ pub const CONTRACT_VERSION: u32 = 1;
 /// The on-chain storage schema version this build expects.
 ///
 /// Bump this whenever the layout of a stored type changes, and extend
-/// [`Escrow::migrate`] with the corresponding step. Contracts deployed before
-/// versioning existed report `0`; see `docs/UPGRADES.md`.
-pub const STORAGE_VERSION: u32 = 2;
+/// [`Escrow::migrate`] with the corresponding step. Initialized contracts
+/// deployed before versioning existed report version 1; see `docs/UPGRADES.md`.
+pub const STORAGE_VERSION: u32 = 3;
 
 /// Maximum platform fee in basis points (200 = 2%).
 ///
@@ -255,6 +262,12 @@ pub const MAX_IDS_PER_QUERY: u32 = 50;
 /// and `get_escrows_by_seller`, regardless of the caller-supplied `limit`.
 pub const MAX_ESCROWS_PER_PAGE: u64 = 50;
 
+/// Maximum number of [`UpgradeRecord`] entries retained in the bounded
+/// `DataKey::UpgradeHistory` ring buffer (issue #1458). Once the buffer is
+/// full, appending a new record evicts the oldest so the single persistent
+/// entry can never grow past Soroban's per-entry serialization budget.
+pub const MAX_UPGRADE_HISTORY_RECORDS: u32 = 50;
+
 /// Default maximum escrow amount, capped to preserve arithmetic safety for fee
 /// calculations and aggregate accounting operations.
 ///
@@ -288,21 +301,21 @@ pub const MAX_MAX_APPEALS: u32 = 10;
 pub const MIN_MAX_BASKET_SIZE: u32 = 1;
 
 /// Returns the admin-configured maximum number of appeals, falling back to
-/// `MAX_APPEALS` if the admin has not overridden it.
+/// `GlobalConfig::max_appeals`.
 pub(crate) fn read_max_appeals(env: &Env) -> u32 {
     env.storage()
         .instance()
         .get(&DataKey::MaxAppeals)
-        .unwrap_or(MAX_APPEALS)
+        .unwrap_or_else(|| storage::read_global_config(env).max_appeals)
 }
 
 /// Returns the admin-configured maximum basket size, falling back to
-/// `MAX_BASKET_SIZE` if the admin has not overridden it.
+/// `GlobalConfig::max_basket_size`.
 pub(crate) fn read_max_basket_size(env: &Env) -> u32 {
     env.storage()
         .instance()
         .get(&DataKey::MaxBasketSize)
-        .unwrap_or(MAX_BASKET_SIZE)
+        .unwrap_or_else(|| storage::read_global_config(env).max_basket_size)
 }
 
 /// Default maximum duration (in seconds) a dispute may remain unresolved
@@ -369,7 +382,7 @@ fn resolve_or_vote_internal(
     memo: soroban_sdk::Bytes,
 ) -> Result<(), ContractError> {
     ensure_action_not_paused(env, Symbol::new(env, "RESOLVE"))?;
-    resolution.validate()?;
+    validate_resolution(&resolution)?;
     let escrow = load_escrow(env, escrow_id)?;
 
     if escrow.state != EscrowState::Disputed {
@@ -386,7 +399,21 @@ fn resolve_or_vote_internal(
         return Err(ContractError::NotAuthorized);
     }
 
-    let votes = add_or_update_vote(env, escrow_id, &caller, resolution.clone());
+    // Persist the voter's rationale on the vote itself (issue #1413) so
+    // pre-quorum reasons/memos survive until the resolution completes.
+    let vote_memo = if memo.is_empty() {
+        None
+    } else {
+        Some(memo.clone())
+    };
+    let votes = add_or_update_vote(
+        env,
+        escrow_id,
+        &caller,
+        resolution.clone(),
+        reason.clone(),
+        vote_memo,
+    );
     let threshold = escrow.resolvers.threshold();
 
     emit_resolver_vote_recorded(
@@ -398,7 +425,25 @@ fn resolve_or_vote_internal(
         threshold,
     );
 
+    // Emit the voter's rationale as a companion event only when present, so
+    // indexers capture every voter's reason/memo (issue #1413).
+    if let Some(vote) = votes.iter().find(|vote| vote.resolver == caller) {
+        if vote.reason.is_some() || vote.memo.is_some() {
+            emit_resolver_vote_rationale(
+                env,
+                escrow_id,
+                caller.clone(),
+                vote.resolution.clone(),
+                vote.reason.clone(),
+                vote.memo.clone(),
+            );
+        }
+    }
+
     if let Some(final_resolution) = tally_votes(&votes, threshold)? {
+        // When the quorum-completing vote carried no rationale, fall back to
+        // the earliest matching vote's reason/memo (issue #1413).
+        let (reason, memo) = quorum_rationale(env, &votes, &final_resolution, reason, memo);
         execute_resolution_transition(
             env,
             escrow_id,
@@ -419,6 +464,8 @@ fn resolve_or_vote_internal(
 
 mod malicious_token;
 mod test;
+mod test_active_escrow_index;
+mod test_address_registries;
 mod test_admin;
 mod test_admin_event_emissions;
 mod test_admin_rotation;
@@ -478,6 +525,7 @@ mod test_pagination_and_limits;
 mod test_pause;
 mod test_pending_expiry;
 mod test_query_improvements;
+mod test_recovery_mode;
 mod test_refund_override;
 mod test_resolution;
 mod test_resolver_registry;
@@ -486,6 +534,7 @@ mod test_sep41;
 mod test_set_fee_boundary;
 mod test_set_fee_collector;
 mod test_shipping_window;
+mod test_split_validation;
 mod test_state_flow_fixes;
 mod test_state_history;
 mod test_storage_collision;
@@ -494,5 +543,6 @@ mod test_string_length;
 mod test_token_allowlist;
 mod test_ttl;
 mod test_unauthorized;
+mod test_upgrade_history;
 mod test_upgrade_migration;
 mod test_vote;

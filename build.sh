@@ -8,7 +8,7 @@ WASM_DIR="target/wasm32v1-none/release"
 WASM_FILE="${WASM_DIR}/${CONTRACT_NAME//-/_}.wasm"
 
 echo "Building WASM for ${CONTRACT_NAME}..."
-cargo build --target wasm32v1-none --release
+stellar contract build --package trustlink-escrow
 
 if command -v wasm-opt &> /dev/null; then
     echo "Running wasm-opt optimization..."

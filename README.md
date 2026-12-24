@@ -283,12 +283,12 @@ The transition graph for these ten states is shown in the [state machine diagram
 ### Build & Test
 
 - Rust 1.75+
-- [Stellar CLI](https://developers.stellar.org/docs/tools/stellar-cli) 21+
+- [Stellar CLI](https://developers.stellar.org/docs/tools/stellar-cli) 30+
 - wasm32v1-none target (`rustup target add wasm32v1-none`)
 
 ```bash
 # Build for Soroban
-cargo build --target wasm32v1-none -p trustlink-escrow
+stellar contract build --package trustlink-escrow
 
 # Run the unit tests (fast local loop)
 make test
@@ -731,6 +731,11 @@ Admin rotation is performed by `queue_set_admin(new_admin)` followed by
 `execute_set_admin(new_admin)` after the timelock delay (the `set_admin(new_admin)`
 helper exists only in test builds).
 
+A two-step alternative, `set_pending_admin(new_admin)` followed by
+`accept_admin()` from the new address, transfers ownership only after the
+recipient proves key ownership; the old admin stays in control until then.
+See [ADMIN.md → Two-step acceptance](ADMIN.md#two-step-acceptance-set_pending_admin--accept_admin).
+
 Only the current admin can queue a rotation; rotation emits an `AdminRotated`
 event. As part of the rotation every queued timelock proposal from the previous
 admin is purged from storage and a `TimelockCancelled` event is emitted for each
@@ -859,6 +864,12 @@ Whether clients use this function depends on the deployment; the contract also p
   - sets `state = Disputed`
   - persists `DisputeData` with `BytesN<32>` evidence hash and metadata
   - emits `DisputeRaised`.
+
+#### `reject_delivery_proposal(escrow_id)` and `reject_delivery_proposal_with_dispute(escrow_id, raise_dispute, reason, evidence_hash)`
+
+- **Auth:** buyer require auth.
+- **Guards:** a delivery proposal must be pending. When `raise_dispute` is true, `reason` and `evidence_hash` are required and validated using the same allowed reason set and non-zero evidence digest rules as `raise_dispute`; the dispute window must still be open.
+- **Effects:** both entry points delete the proposal and emit `DeliveryProposalCancelled`. The original `reject_delivery_proposal` remains available for clients that only want to cancel the proposal. The enhanced entry point, when `raise_dispute` is true, also transitions the escrow to `Disputed`, records an active dispute with an empty description, and emits `DisputeRaised` in the same transaction. Invalid input leaves the proposal and escrow unchanged.
 
 ### 8.4 Resolution & auto-release
 

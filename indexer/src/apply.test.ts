@@ -11,7 +11,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { processEvent } from "./apply.js";
-import { KNOWN_TOPIC_KEYS, type RawEvent } from "./types.js";
+import { KNOWN_TOPIC_KEYS, topicKey, type RawEvent } from "./types.js";
 
 // ---------------------------------------------------------------------------
 // Fake pg client — records every statement instead of talking to Postgres
@@ -62,7 +62,7 @@ function event(topics: string[], payload: Record<string, unknown>): RawEvent {
     event_index: 0,
     contract_id: "CTRUSTLINK",
     topics,
-    payload: { schema_version: 1, ...payload },
+    payload: { schema_version: 4, ...payload },
   };
 }
 
@@ -199,7 +199,7 @@ const CASES: ReadonlyArray<{ key: string; event: RawEvent; table: string }> = [
     event: event(["ResStrct", "Updated"], { old_strict: false, new_strict: true, caller: ADDR_A, timestamp: 1_700_000_000 }),
   },
   {
-    key: "resolver_vote_recorded",
+    key: "Resolver:Voted",
     table: "INSERT INTO resolver_votes",
     event: event(["resolver_vote_recorded"], {
       escrow_id: 1,
@@ -290,7 +290,7 @@ const CASES: ReadonlyArray<{ key: string; event: RawEvent; table: string }> = [
   {
     key: "Token:Allowlist",
     table: "INSERT INTO token_allowlist",
-    event: event(["Token", "Allowlist", ADDR_B], { token: ADDR_B, added: true, timestamp: 1_700_000_000 }),
+    event: event(["Token", "Allowlist"], { schema_version: 6, token: ADDR_B, added: true, timestamp: 1_700_000_000 }),
   },
   {
     key: "Allowlist:Toggled",
@@ -298,9 +298,9 @@ const CASES: ReadonlyArray<{ key: string; event: RawEvent; table: string }> = [
     event: event(["Allowlist", "Toggled"], { enabled: true, timestamp: 1_700_000_000 }),
   },
   {
-    key: "contract_upgraded",
+    key: "Contract:Upgraded",
     table: "INSERT INTO contract_config",
-    event: event(["contract_upgraded"], { admin: ADDR_A, new_wasm_hash: "cd".repeat(32), timestamp: 1_700_000_000 }),
+    event: event(["Contract", "Upgraded"], { schema_version: 6, admin: ADDR_A, new_wasm_hash: "cd".repeat(32), timestamp: 1_700_000_000 }),
   },
 ];
 
@@ -330,6 +330,27 @@ for (const testCase of CASES) {
   });
 }
 
+test("v7 auto-release materializes the canonical completion once", async () => {
+  const { client, queries } = fakeClient();
+  const payload = { escrow_id: 1, schema_version: 7, timestamp: 100, new_state: "Completed" };
+  await processEvent(client, event(["Escrow", "Released"], payload));
+  assert.equal(queries.length, 0);
+  await processEvent(client, event(["Escrow", "Completed"], { ...payload, release_type: "Auto" }));
+  assert.equal(queries.length, 1);
+  assert.ok(queries[0]!.sql.includes("completed_at"));
+});
+
+test("v7 basket settlement is retained as a raw event without changing escrow state", async () => {
+  const { client, queries } = fakeClient();
+  const warnings = await captureWarnings(async () => {
+    await processEvent(client, event(["Basket", "Settled"], {
+      schema_version: 7, escrow_id: 1, token: ADDR_A, recipient: ADDR_B, amount: "10", timestamp: 100,
+    }));
+  });
+  assert.deepEqual(warnings, []);
+  assert.equal(queries.length, 0);
+});
+
 test("unknown topics warn instead of being silently dropped", async () => {
   const { client, queries } = fakeClient();
   const warnings = await captureWarnings(async () => {
@@ -342,10 +363,37 @@ test("unknown topics warn instead of being silently dropped", async () => {
   assert.match(warnings[0]!, /unknown topic/);
 });
 
+test("schema_version 4 from the contract is accepted without a warning", async () => {
+  const { client } = fakeClient();
+  const current = event(["Escrow", "Delivered"], { escrow_id: 1, delivered_at: 1 });
+  const warnings = await captureWarnings(async () => processEvent(client, current));
+
+  assert.equal(current.payload["schema_version"], 4);
+  assert.deepEqual(warnings, []);
+});
+
 test("schema_version newer than the indexer is rejected", async () => {
   const { client } = fakeClient();
   const future = event(["Escrow", "Delivered"], { escrow_id: 1, delivered_at: 1 });
   future.payload["schema_version"] = 99;
 
   await assert.rejects(() => processEvent(client, future), /Unsupported schema_version 99/);
+});
+
+test("historical event topics map to their current keys", () => {
+  assert.equal(topicKey(["resolver_vote_recorded"]), "Resolver:Voted");
+  assert.equal(topicKey(["contract_upgraded"]), "Contract:Upgraded");
+  assert.equal(topicKey(["storage_migrated"]), "Storage:Migrated");
+  assert.equal(topicKey(["PendingExpiry", "Cleared"]), "PendExp:Cleared");
+  assert.equal(topicKey(["Escrow", "Created", ADDR_A, ADDR_B]), "Escrow:Created");
+});
+
+test("historical token allowlist events read the token address from the third topic", async () => {
+  const { client, queries } = fakeClient();
+  await processEvent(client, event(["Token", "Allowlist", ADDR_B], {
+    schema_version: 5,
+    added: true,
+    timestamp: 1_700_000_000,
+  }));
+  assert.equal(queries[0]!.params[0], ADDR_B);
 });

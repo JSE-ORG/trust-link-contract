@@ -33,7 +33,7 @@ export interface RawEvent {
   tx_index: number;
   event_index: number;
   contract_id: string;
-  /** Decoded topic symbols, e.g. ["Escrow", "Created", "<seller-address>"]. */
+  /** Decoded topic symbols, e.g. ["Escrow", "Created"]. */
   topics: string[];
   /** Decoded XDR payload.  Field names match the Rust struct fields. */
   payload: Record<string, unknown>;
@@ -42,7 +42,7 @@ export interface RawEvent {
 // ---------------------------------------------------------------------------
 // Event topic key
 // Derived from the first two topics joined by ":".
-// Single-topic events (e.g. "resolver_vote_recorded") use the topic directly.
+// Historical topic tuples are normalized to their current keys.
 // ---------------------------------------------------------------------------
 
 /**
@@ -73,7 +73,7 @@ export type EventTopicKey =
   | "Resolver:Approved"
   | "Resolver:Removed"
   | "ResStrct:Updated"
-  | "resolver_vote_recorded"
+  | "Resolver:Voted"
   // Messaging
   | "Message:Posted"
   // Contract-level governance / configuration
@@ -92,7 +92,7 @@ export type EventTopicKey =
   | "AmtLimit:Updated"
   | "Token:Allowlist"
   | "Allowlist:Toggled"
-  | "contract_upgraded";
+  | "Contract:Upgraded";
 
 /** Runtime mirror of `EventTopicKey` — used to distinguish unknown events. */
 export const KNOWN_TOPIC_KEYS: ReadonlySet<string> = new Set<EventTopicKey>([
@@ -114,7 +114,7 @@ export const KNOWN_TOPIC_KEYS: ReadonlySet<string> = new Set<EventTopicKey>([
   "Resolver:Approved",
   "Resolver:Removed",
   "ResStrct:Updated",
-  "resolver_vote_recorded",
+  "Resolver:Voted",
   "Message:Posted",
   "Contract:Init",
   "Contract:Paused",
@@ -131,21 +131,30 @@ export const KNOWN_TOPIC_KEYS: ReadonlySet<string> = new Set<EventTopicKey>([
   "AmtLimit:Updated",
   "Token:Allowlist",
   "Allowlist:Toggled",
-  "contract_upgraded",
+  "Contract:Upgraded",
+]);
+
+const LEGACY_TOPIC_KEYS = new Map([
+  ["resolver_vote_recorded", "Resolver:Voted"],
+  ["contract_upgraded", "Contract:Upgraded"],
+  ["storage_migrated", "Storage:Migrated"],
+  ["PendingExpiry:Cleared", "PendExp:Cleared"],
 ]);
 
 export function topicKey(topics: string[]): string {
   if (topics.length === 0) throw new Error("event has no topics");
-  if (topics.length === 1) return topics[0]!;
-  return `${topics[0]}:${topics[1]}`;
+  const key = topics.length === 1 ? topics[0]! : `${topics[0]}:${topics[1]}`;
+  return LEGACY_TOPIC_KEYS.get(key) ?? key;
 }
 
 // ---------------------------------------------------------------------------
-// Typed payload interfaces  (schema_version = 1)
+// Typed payload interfaces (schema versions 1–6)
 // ---------------------------------------------------------------------------
 
 export interface EscrowCreatedPayload {
   schema_version: number;
+  /** Present on state transition events from schema version 6. */
+  transition_index?: number;
   escrow_id: string | number;
   seller: string;
   resolver: string;
@@ -161,6 +170,8 @@ export interface EscrowCreatedPayload {
 
 export interface EscrowFundedPayload {
   schema_version: number;
+  /** Present on state transition events from schema version 6. */
+  transition_index?: number;
   escrow_id: string | number;
   buyer: string;
   amount: string;
@@ -171,6 +182,8 @@ export interface EscrowFundedPayload {
 
 export interface EscrowShippedPayload {
   schema_version: number;
+  /** Present on state transition events from schema version 6. */
+  transition_index?: number;
   escrow_id: string | number;
   seller: string;
   tracking_id: string;
@@ -187,6 +200,8 @@ export interface DeliveryRecordedPayload {
 
 export interface EscrowCompletedPayload {
   schema_version: number;
+  /** Present on state transition events from schema version 6. */
+  transition_index?: number;
   escrow_id: string | number;
   recipient: string;
   /**
@@ -197,6 +212,12 @@ export interface EscrowCompletedPayload {
   amount: string;
   /** Protocol fee rate in basis points that was applied to `amount`. */
   fee_bps: number;
+  /** Present from schema version 7. */
+  release_type?: "Manual" | "Auto" | "CoSigned";
+  net_amount?: string;
+  protocol_fee?: string;
+  platform_fee?: string;
+  co_signed_payees?: number;
   timestamp: string | number;
   prev_state: string;
   new_state: string;
@@ -204,6 +225,8 @@ export interface EscrowCompletedPayload {
 
 export interface EscrowCancelledPayload {
   schema_version: number;
+  /** Present on state transition events from schema version 6. */
+  transition_index?: number;
   escrow_id: string | number;
   seller: string;
   /** Address that actually initiated the cancellation (buyer or a payee/seller). */
@@ -215,6 +238,8 @@ export interface EscrowCancelledPayload {
 
 export interface AutoReleasedPayload {
   schema_version: number;
+  /** Present on state transition events from schema version 6. */
+  transition_index?: number;
   escrow_id: string | number;
   seller: string;
   amount: string;
@@ -226,6 +251,8 @@ export interface AutoReleasedPayload {
 
 export interface DisputeRaisedPayload {
   schema_version: number;
+  /** Present on state transition events from schema version 6. */
+  transition_index?: number;
   escrow_id: string | number;
   buyer: string;
   reason: string;
@@ -238,6 +265,8 @@ export interface DisputeRaisedPayload {
 
 export interface DisputeResolvedPayload {
   schema_version: number;
+  /** Present on state transition events from schema version 6. */
+  transition_index?: number;
   escrow_id: string | number;
   resolver: string;
   resolution: string;
@@ -308,6 +337,8 @@ export function deriveDisputeNetAmount(
 
 export interface DisputePendingPayload {
   schema_version: number;
+  /** Present on state transition events from schema version 6. */
+  transition_index?: number;
   escrow_id: string | number;
   resolver: string;
   resolution: string;
@@ -318,6 +349,8 @@ export interface DisputePendingPayload {
 
 export interface DisputeAppealedPayload {
   schema_version: number;
+  /** Present on state transition events from schema version 6. */
+  transition_index?: number;
   escrow_id: string | number;
   appellant: string;
   timestamp: string | number;
@@ -343,6 +376,8 @@ export interface ResolverVoteRecordedPayload {
 
 export interface BasketEscrowCreatedPayload {
   schema_version: number;
+  /** Present on state transition events from schema version 6. */
+  transition_index?: number;
   escrow_id: string | number;
   seller: string;
   token_count: number;
@@ -358,6 +393,8 @@ export interface MessagePostedPayload {
 
 export interface RefundPayload {
   schema_version: number;
+  /** Present on state transition events from schema version 6. */
+  transition_index?: number;
   escrow_id: string | number;
   timestamp: string | number;
   prev_state: string;

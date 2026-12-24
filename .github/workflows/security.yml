@@ -46,4 +46,6 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           # Temporary Soroban transitive-dependency exception; keep in sync with
           # deny.toml and remove when a compatible fixed release is available.
-          ignore: RUSTSEC-2026-0387
+          ignore: |
+            RUSTSEC-2026-0387
+            RUSTSEC-2026-0543
