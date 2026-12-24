@@ -242,7 +242,7 @@ fn appeal_fails_after_appeal_window_expires() {
     // Exactly at the deadline the appeal window is considered closed
     // (`now >= appeal_deadline`), mirroring `finalize_dispute`'s
     // complementary `now < appeal_deadline` boundary. Issue #1415: the error
-    // is `AppealWindowClosed` (84), not `DisputeWindowStillOpen` (24).
+    // is `AppealWindowClosed` (85), not `DisputeWindowStillOpen` (24).
     setup.env.ledger().set_timestamp(appeal_deadline);
 
     let res = client.try_appeal_dispute(&setup.buyer, &setup.escrow_id);

@@ -48,7 +48,8 @@ use soroban_sdk::{contracttype, Address, Bytes, BytesN, String, Symbol, Vec};
 /// | 52–54 | Instance/Persistent | Admin & Evidence | `InvalidatedTimelockOp`, `MerchantFeeTier`, `EvidenceLogRound` |
 /// | 55–61 | Persistent | Registries & Upgrade | `AllowedToken*`, `ApprovedResolver*`, `UpgradeCount` |
 /// | 62–65 | Persistent/Paged | Active Indexes | `ActiveVendorEscrow*`, `ActiveBuyerEscrow*` |
-/// | 66– | (future) | (reserve) | Append new keys here with documentation |
+/// | 66 | Persistent | Mutual Cancel | `CancelProposal` |
+/// | 67– | (future) | (reserve) | Append new keys here with documentation |
 ///
 /// **Example of upgrade BREAKING discriminants:**
 /// ```text
@@ -596,6 +597,10 @@ pub enum DataKey {
     /// Serialization: u32 (~4 bytes XDR)
     /// TTL: Extended on append and prune
     ActiveBuyerEscrowCount(Address),
+
+    /// Two-step mutual-cancel offer for an escrow.
+    /// Discriminant: 66
+    CancelProposal(u64),
 }
 
 // ════════════════════════════════════════════════════════════════════════════════════════
@@ -686,15 +691,16 @@ mod discriminant_tests {
             DataKey::ActiveVendorEscrowCount(crate::zero_address(&env));
         let _active_buyer_escrow = DataKey::ActiveBuyerEscrow(crate::zero_address(&env), 0u32);
         let _active_buyer_escrow_count = DataKey::ActiveBuyerEscrowCount(crate::zero_address(&env));
+        let _cancel_proposal = DataKey::CancelProposal(1u64);
     }
 
     /// Documents the total number of DataKey variants as of the last layout review.
     /// Update this constant when appending new variants and re-run `make check`.
     ///
-    /// **Current layout**: 66 variants (Discriminants 0–65).
+    /// **Current layout**: 67 variants (Discriminants 0–66).
     ///
     /// If you add a new variant:
-    /// 1. Append it at the very end (after `EvidenceLogRound`).
+    /// 1. Append it at the very end (after `CancelProposal`).
     /// 2. Document its storage tier, discriminant, serialization, and TTL policy.
     /// 3. Add a test case above to construct it.
     /// 4. Increment this constant.
@@ -702,7 +708,7 @@ mod discriminant_tests {
     /// 6. Run `make check` to verify no clippy lints.
     #[test]
     fn test_datakey_variant_count_documentation() {
-        // Expected variant count: 62 (Discriminants 0–61)
+        // Expected variant count: 67 (Discriminants 0–66)
         // - Instance: 17 variants (Admin + config)
         // - Persistent: 19 variants (Core escrow + legacy collections)
         // - Paged: 15 variants (Message, BuyerEscrow, etc. with counts)
@@ -714,7 +720,8 @@ mod discriminant_tests {
         //   ApprovedResolverCount, UpgradeCount)
         // - Active escrow indexes: 4 variants (ActiveVendorEscrow,
         //   ActiveVendorEscrowCount, ActiveBuyerEscrow, ActiveBuyerEscrowCount)
-        // Total: 66 variants, discriminants 0–65.
+        // - Mutual-cancel proposal: 1 variant (CancelProposal)
+        // Total: 67 variants, discriminants 0–66.
 
         // Verify: This is a documentation check. The contract deploys if Soroban
         // successfully maps variants to XDR type codes. If you've removed a variant,
@@ -724,7 +731,7 @@ mod discriminant_tests {
         // so the expected count (66, discriminants 0–65) lives in the doc
         // comments above as a checklist: if you add or remove variants, update
         // the number there and the layout table in the [`DataKey`] module docs.
-        const EXPECTED_VARIANT_COUNT: usize = 66;
+        const EXPECTED_VARIANT_COUNT: usize = 67;
         const _: () = ();
     }
 
@@ -743,8 +750,8 @@ mod discriminant_tests {
     /// // RIGHT: Appending at the end
     /// enum DataKey {
     ///     // ... all existing variants ...
-    ///     MerchantFeeTier(Address),  // Discriminant 53
-    ///     NewKeyHere,                // ✓ Discriminant 54, old data unaffected
+    ///     CancelProposal(u64),       // Discriminant 66
+    ///     NewKeyHere,                // ✓ Discriminant 67, old data unaffected
     /// }
     /// ```
     ///
@@ -757,6 +764,15 @@ mod discriminant_tests {
         // It passes as long as the enum compiles and all variants are reachable.
         // Violations are caught by deserialization failures at the host level.
     }
+}
+
+/// An asynchronous mutual-cancel offer, valid through `expires_at`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CancelProposal {
+    pub proposer: Address,
+    pub proposed_at: u64,
+    pub expires_at: u64,
 }
 
 /// A token-amount pair for multi-token basket escrows.

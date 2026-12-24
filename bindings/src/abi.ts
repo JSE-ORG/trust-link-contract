@@ -126,6 +126,7 @@ export const contractAbi = {
     { name: "create_escrow_7", inputs: ["seller_or_payees", "buyer", "resolver", "token", "amount", "fee_bps"], inputTypes: ["Val", "Option<Address>", "Address", "Address", "i128", "u32"], output: "u64" },
     { name: "create_escrow_with_expiration", inputs: ["seller", "buyer", "resolver", "token", "amount", "fee_bps", "shipping_window", "expires_at", "grace_period"], inputTypes: ["Address", "Option<Address>", "Address", "Address", "i128", "u32", "u64", "Option<u64>", "u64"], output: "u64" },
     { name: "reclaim_expired", inputs: ["escrow_id"], inputTypes: ["u64"], output: "void" },
+    { name: "batch_reclaim_expired", inputs: ["escrow_ids"], inputTypes: ["Vec<u64>"], output: "Vec<u64>" },
     { name: "auto_cancel_pending", inputs: ["escrow_id"], inputTypes: ["u64"], output: "void" },
     { name: "fund_escrow", inputs: ["escrow_id", "buyer"], inputTypes: ["u64", "Address"], output: "void" },
     { name: "create_escrow_multi", inputs: ["seller", "buyer", "resolvers", "threshold", "token", "amount", "fee_bps", "shipping_window"], inputTypes: ["Address", "Option<Address>", "Vec<Address>", "u32", "Address", "i128", "u32", "u64"], output: "u64" },
@@ -133,6 +134,8 @@ export const contractAbi = {
     { name: "create_escrow_with_fallback", inputs: ["seller", "buyer", "primary_resolver", "backup_resolver", "dispute_deadline", "token", "amount", "fee_bps", "shipping_window"], inputTypes: ["Address", "Option<Address>", "Address", "Address", "u64", "Address", "i128", "u32", "u64"], output: "u64" },
     { name: "cancel_escrow", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
     { name: "mutual_cancel", inputs: ["escrow_id"], inputTypes: ["u64"], output: "void" },
+    { name: "propose_mutual_cancel", inputs: ["caller", "escrow_id", "ttl_seconds"], inputTypes: ["Address", "u64", "u64"], output: "void" },
+    { name: "accept_mutual_cancel", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
     { name: "mark_shipped", inputs: ["caller", "escrow_id", "tracking_id"], inputTypes: ["Address", "u64", "String"], output: "void" },
     { name: "propose_record_delivery", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
     { name: "cancel_delivery_proposal", inputs: ["caller", "escrow_id"], inputTypes: ["Address", "u64"], output: "void" },
@@ -213,6 +216,7 @@ export const contractAbi = {
     "TimelockProposal",
     "UpgradeRecord",
     "BoundedPayees",
+    "CancelProposal",
   ],
 } as const;
 

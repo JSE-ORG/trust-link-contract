@@ -211,6 +211,9 @@ async function invokeSoroban<TReturn>({
   }
 
   // Mutating path: prepare → sign → submit → poll
+  if (!signTransaction) {
+    throw new WalletNotConnectedError(method);
+  }
   const prepared = await server.prepareTransaction(tx);
   const signedXdr = await signTransaction(prepared.toXDR(), {
     networkPassphrase,

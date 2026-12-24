@@ -222,4 +222,8 @@ pub enum ContractError {
     /// Distinct from `DisputeWindowStillOpen`, which covers dispute-window
     /// timing on `raise_dispute`/`confirm_delivery`.
     AppealWindowClosed = 85,
+    /// Returned when `accept_mutual_cancel` is called without a pending offer.
+    NoCancelProposal = 86,
+    /// Returned when an asynchronous mutual-cancel offer has expired.
+    CancelProposalExpired = 87,
 }

@@ -411,8 +411,8 @@ describe("parseContractError — Soroban RPC v12+ format support", () => {
     assert.equal(err, null);
   });
 
-  it("extracts DirectUnpauseBlocked (code 81)", () => {
-    const err = parseContractError("Error(Contract, #81)");
+  it("extracts DirectUnpauseBlocked (code 82)", () => {
+    const err = parseContractError("Error(Contract, #82)");
     assert.ok(err instanceof ContractInvokeError);
     assert.equal(err.code, ErrorCode.DirectUnpauseBlocked);
     assert.match(err.message, /timelocked/i);

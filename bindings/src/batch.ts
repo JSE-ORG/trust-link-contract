@@ -10,7 +10,7 @@
  *
  * ## Batch-size guard (#1505)
  * The on-chain `multicall` dispatcher rejects batches larger than
- * `MAX_MULTICALL_BATCH_SIZE` (10) with `MulticallBatchTooLarge`. The builder
+ * `MAX_MULTICALL_BATCH_SIZE` (20) with `MulticallBatchTooLarge`. The builder
  * enforces this limit client-side so the user gets a clear `Error` before
  * spending a transaction fee.
  *
@@ -35,7 +35,7 @@ import { type ContractTransport, EscrowClient } from "./client.js";
  * Maximum number of calls the on-chain `multicall` dispatcher accepts in one
  * transaction (`MAX_MULTICALL_BATCH_SIZE` in the contract).
  */
-export const MAX_MULTICALL_BATCH_SIZE = 10;
+export const MAX_MULTICALL_BATCH_SIZE = 20;
 
 /**
  * A fluent builder for batching multiple escrow contract calls into a single
@@ -51,7 +51,7 @@ export const MAX_MULTICALL_BATCH_SIZE = 10;
  * transaction is broadcast, paying one base fee and requiring one ledger close.
  *
  * **Batch size limit**: The contract rejects batches larger than
- * {@link MAX_MULTICALL_BATCH_SIZE} (10 calls). The builder throws synchronously
+ * {@link MAX_MULTICALL_BATCH_SIZE} (20 calls). The builder throws synchronously
  * on the offending `.push()` call before you even reach {@link execute}.
  */
 export class EscrowBatch {

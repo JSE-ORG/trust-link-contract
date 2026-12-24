@@ -21,7 +21,7 @@ describe("createSorobanTransport wallet requirements", () => {
     });
 
     await assert.rejects(
-      transport.invoke("fund_escrow", [1n, CONTRACT]),
+      async () => transport.invoke("fund_escrow", [1n, CONTRACT]),
       WalletNotConnectedError,
     );
   });
@@ -34,7 +34,7 @@ describe("createSorobanTransport wallet requirements", () => {
     });
 
     await assert.rejects(
-      transport.invoke("fund_escrow", [1n, CONTRACT]),
+      async () => transport.invoke("fund_escrow", [1n, CONTRACT]),
       WalletNotConnectedError,
     );
   });

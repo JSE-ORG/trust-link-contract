@@ -138,7 +138,11 @@ describe("contractAbi", () => {
         `${rustFunction.name} input types`,
       );
       assert.equal(normalizeRustType(abiFunction.output), rustFunction.output, `${rustFunction.name} output`);
-      assert.equal(Boolean(abiFunction.testOnly), rustFunction.testOnly, `${rustFunction.name} build scope`);
+      assert.equal(
+        Boolean("testOnly" in abiFunction && abiFunction.testOnly),
+        rustFunction.testOnly,
+        `${rustFunction.name} build scope`,
+      );
     }
   });
 

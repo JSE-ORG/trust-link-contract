@@ -91,8 +91,10 @@ export const enum ErrorCode {
   EvidenceLimitReached = 81,
   DirectUnpauseBlocked = 82,
   InvalidSplitBps = 83,
-  AppealWindowClosed = 85,
   StorageDecodeError = 84,
+  AppealWindowClosed = 85,
+  NoCancelProposal = 86,
+  CancelProposalExpired = 87,
 }
 
 /** Human-readable message for every contract error code. */
@@ -200,7 +202,7 @@ export const ERROR_MESSAGES: Readonly<Record<ErrorCode, string>> = {
   [ErrorCode.ArbitrationFeeExceedsMax]:
     "The arbitration fee exceeds its configured hard cap.",
   [ErrorCode.MulticallBatchTooLarge]:
-    "The multicall batch exceeds the maximum allowed size.",
+    "The batch exceeds the maximum allowed size.",
   [ErrorCode.NotAuthorizedBuyer]:
     "Caller is not the escrow's buyer for this buyer-only operation.",
   [ErrorCode.NotAuthorizedSeller]:
@@ -251,6 +253,10 @@ export const ERROR_MESSAGES: Readonly<Record<ErrorCode, string>> = {
     "The dispute appeal window has expired; the resolution can now be finalized.",
   [ErrorCode.StorageDecodeError]:
     "A stored escrow or dispute record exists but could not be deserialized; the data may be corrupt or written by an incompatible layout.",
+  [ErrorCode.NoCancelProposal]:
+    "No asynchronous mutual-cancel offer exists for this escrow.",
+  [ErrorCode.CancelProposalExpired]:
+    "The asynchronous mutual-cancel offer has expired.",
 };
 
 /**

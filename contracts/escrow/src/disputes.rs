@@ -737,7 +737,7 @@ impl Escrow {
             .ok_or(ContractError::MaxAppealsReached)?;
 
         // Appeal window must still be active (based on resolved_at). An
-        // expired window is `AppealWindowClosed` (84), not
+        // expired window is `AppealWindowClosed` (85), not
         // `DisputeWindowStillOpen` (24) — that code covers dispute-window
         // timing on `raise_dispute`/`confirm_delivery` (issue #1415).
         let appeal_deadline = dispute_data
