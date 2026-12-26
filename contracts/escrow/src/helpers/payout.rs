@@ -240,8 +240,8 @@ pub(crate) fn transfer_basket_with_fees(
         .checked_add(platform_fee)
         .ok_or(ContractError::AmountCalculationOverflow)?;
 
-    payout(env, token_addr, recipient, net_amount);
     crate::storage::add_accumulated_fee(env, token_addr, protocol_fee)?;
+    payout(env, token_addr, recipient, net_amount);
     if let Some(treasury_addr) = treasury {
         payout_platform_fee(env, escrow_id, token_addr, treasury_addr, platform_fee);
     }
@@ -358,9 +358,9 @@ pub(crate) fn transfer_basket_split_with_fees(
         return Err(ContractError::AmountCalculationOverflow);
     }
 
+    crate::storage::add_accumulated_fee(env, token_addr, protocol_fee)?;
     payout(env, token_addr, payee, payee_net);
     payout(env, token_addr, buyer, buyer_net);
-    crate::storage::add_accumulated_fee(env, token_addr, protocol_fee)?;
     if let Some(treasury_addr) = treasury {
         payout_platform_fee(env, escrow_id, token_addr, treasury_addr, platform_fee);
     }

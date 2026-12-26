@@ -391,6 +391,7 @@ fn reject_delivery_proposal_impl(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn fund_escrow_internal(
     env: &Env,
     escrow_id: u64,

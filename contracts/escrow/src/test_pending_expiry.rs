@@ -242,10 +242,7 @@ fn scheduled_pending_expiry_allows_cancel_only_at_or_after_deadline() {
 
     env.ledger().set_timestamp(10);
     client.auto_cancel_pending(&escrow_id);
-    assert_eq!(
-        client.get_escrow(&escrow_id).state,
-        EscrowState::Canceled
-    );
+    assert_eq!(client.get_escrow(&escrow_id).state, EscrowState::Canceled);
 }
 
 #[test]

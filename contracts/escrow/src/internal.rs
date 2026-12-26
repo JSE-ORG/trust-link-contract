@@ -584,6 +584,7 @@ pub(crate) fn validate_arbitration_fee_bps(fee_bps: u32) -> Result<(), ContractE
 ///
 /// This prevents the attack where an admin sets both fees to their maximum values,
 /// draining entire escrows through fees.
+#[cfg(test)]
 pub(crate) fn validate_combined_fees(
     protocol_fee_bps: u32,
     arbitration_fee_bps: u32,
@@ -1303,6 +1304,12 @@ pub(crate) use crate::helpers::payout::payout;
 /// address, since it also serves the "collect from caller" direction used by
 /// `fund_escrow`/`fund_basket_escrow`. Callers paying *out* of the contract
 /// should prefer [`payout`], which wraps this with that zero-skip behavior.
+///
+/// SEP-41 `transfer` returns no contract-level result. If the token rejects the
+/// transfer (for example, because `from` lacks balance or authorization), the
+/// host aborts the invocation. Soroban rolls back storage, events, and earlier
+/// token-contract changes from that invocation atomically; do not catch or
+/// suppress this failure.
 pub(crate) fn transfer_helper(
     env: &Env,
     token_addr: &Address,
@@ -1725,6 +1732,7 @@ pub(crate) fn distribute_basket_tokens(
 
 /// Splits secondary basket tokens: the seller share goes proportionally to
 /// payees and the buyer remainder goes directly to the buyer.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn distribute_split_basket_tokens(
     env: &Env,
     escrow_id: u64,
@@ -2048,19 +2056,9 @@ pub(crate) fn save_pending_expiry(env: &Env, escrow_id: u64, expires_at: u64, gr
         .extend_ttl(&key, ext / TTL_THRESHOLD_DIVISOR, ext);
 }
 
-/// Check that a pending escrow has not expired before funding.
-/// Covers custom expiration (`escrow.expires_at`), explicit `PendingExpiry` schedule
-/// (via [`ensure_not_expired`]), and the blanket `PENDING_EXPIRY_WINDOW` after creation.
-/// Shared by `fund_escrow` and `fund_basket_escrow` (Issues #1096, #1169, #1170).
-pub(crate) fn ensure_funding_not_expired(env: &Env, escrow_id: u64) -> Result<(), ContractError> {
-    let escrow = load_escrow(env, escrow_id)?;
-    ensure_escrow_funding_not_expired(env, escrow_id, &escrow)
-}
-
-/// [`ensure_funding_not_expired`] for a caller that already loaded the escrow
-/// (e.g. `fund_basket_escrow`), so the guard performs no extra `load_escrow`.
-/// Performs the complete check (custom `expires_at`, `PendingExpiry` schedule
-/// and blanket `PENDING_EXPIRY_WINDOW`) exactly once.
+/// Check a loaded pending escrow's complete funding-expiry schedule (custom
+/// `expires_at`, explicit `PendingExpiry` schedule, and blanket
+/// `PENDING_EXPIRY_WINDOW`) without loading it again.
 pub(crate) fn ensure_escrow_funding_not_expired(
     env: &Env,
     escrow_id: u64,

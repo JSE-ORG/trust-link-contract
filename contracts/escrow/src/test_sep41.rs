@@ -10,7 +10,7 @@
 use crate::test_helpers::{record_delivery_timelocked, setup_contract};
 use crate::{EscrowState, Payee};
 use soroban_sdk::{
-    testutils::{Address as _, Ledger},
+    testutils::{Address as _, Ledger, MockAuth, MockAuthInvoke},
     token, Address, BytesN, Env, IntoVal, String as SorobanString, Symbol, Vec,
 };
 
@@ -79,6 +79,93 @@ fn test_sep41_fund_and_confirm_delivery() {
     assert_eq!(balance(&env, &token, &fee_collector), 0);
     assert_eq!(balance(&env, &token, &contract_id), 5);
     assert_eq!(client.get_escrow(&id).state, EscrowState::Completed);
+}
+
+#[test]
+fn test_sep41_insufficient_funding_balance_rolls_back_state() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let token = register_sep41_token(&env);
+    let (contract_id, client, _admin, _fee_collector) = setup_contract(&env);
+    let seller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let resolver = Address::generate(&env);
+
+    let payees = Vec::from_array(
+        &env,
+        [Payee {
+            address: seller,
+            bps: 10_000,
+        }],
+    );
+    let id = client.create_escrow_8(
+        &payees.into_val(&env),
+        &None::<Address>,
+        &resolver,
+        &token,
+        &500_i128,
+        &0_u32,
+        &3600_u64,
+    );
+
+    let result = client.try_fund_escrow(&id, &buyer);
+    assert!(
+        result.is_err(),
+        "insufficient token balance must fail funding"
+    );
+    assert_eq!(client.get_escrow(&id).state, EscrowState::Pending);
+    assert_eq!(balance(&env, &token, &buyer), 0);
+    assert_eq!(balance(&env, &token, &contract_id), 0);
+}
+
+#[test]
+fn test_sep41_funding_rolls_back_when_token_transfer_is_unauthorized() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let token = register_sep41_token(&env);
+    let (contract_id, client, _admin, _fee_collector) = setup_contract(&env);
+    let seller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let resolver = Address::generate(&env);
+    mint(&env, &token, &buyer, 500);
+
+    let payees = Vec::from_array(
+        &env,
+        [Payee {
+            address: seller,
+            bps: 10_000,
+        }],
+    );
+    let id = client.create_escrow_8(
+        &payees.into_val(&env),
+        &None::<Address>,
+        &resolver,
+        &token,
+        &500_i128,
+        &0_u32,
+        &3600_u64,
+    );
+
+    env.mock_auths(&[MockAuth {
+        address: &buyer,
+        invoke: &MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "fund_escrow",
+            args: (id, buyer.clone()).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    let result = client.try_fund_escrow(&id, &buyer);
+    assert!(
+        matches!(result, Err(Err(_))),
+        "missing token transfer authorization should surface as a host failure"
+    );
+    assert_eq!(client.get_escrow(&id).state, EscrowState::Pending);
+    assert_eq!(balance(&env, &token, &buyer), 500);
+    assert_eq!(balance(&env, &token, &contract_id), 0);
 }
 
 #[test]
@@ -323,15 +410,15 @@ fn test_sep41_dispute_and_release() {
     client.finalize_dispute(&admin, &id);
 
     // Calculations (all fees charged on the original funded principal, 1000):
-    // arbitration_fee = 1000 * 50 / 10000 = 5 → fee_collector
+    // arbitration_fee = 1000 * 50 / 10000 = 5 (accrued for pull-claim)
     // escrow_fee = 1000 * 100 / 10000 = 10 (flat 1% of the principal, not of 995)
     // net payout = 1000 - 5 - 10 = 985 → seller
-    // fee_collector total = 5 (arbitration); protocol fee 10 is accrued
+    // total accrued fees = 5 (arbitration) + 10 (protocol)
     assert_eq!(balance(&env, &token, &seller), 985);
     assert_eq!(balance(&env, &token, &buyer), 0);
-    assert_eq!(balance(&env, &token, &fee_collector), 5);
-    assert_eq!(client.get_accumulated_fees(&token), 10);
-    assert_eq!(balance(&env, &token, &contract_id), 10);
+    assert_eq!(balance(&env, &token, &fee_collector), 0);
+    assert_eq!(client.get_accumulated_fees(&token), 15);
+    assert_eq!(balance(&env, &token, &contract_id), 15);
     assert_eq!(client.get_escrow(&id).state, EscrowState::Completed);
 
     // Verify fee tracking

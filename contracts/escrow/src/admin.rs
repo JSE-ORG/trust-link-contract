@@ -1252,35 +1252,6 @@ impl Escrow {
         // never outgrow Soroban's per-entry serialization budget; TTL is
         // extended inside the helper so the log does not silently expire.
         storage::append_upgrade_record(&env, &new_wasm_hash, &admin);
-        // is about to become active.
-        let version = {
-            let mut history: soroban_sdk::Vec<crate::types::UpgradeRecord> = env
-                .storage()
-                .persistent()
-                .get(&DataKey::UpgradeHistory)
-                .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-            let next_version = history.len().saturating_add(1);
-            history.push_back(crate::types::UpgradeRecord {
-                wasm_hash: new_wasm_hash.clone(),
-                upgraded_at: env.ledger().timestamp(),
-                upgraded_by: admin.clone(),
-                version: next_version,
-            });
-            let ext = storage::get_ttl_extension(&env);
-            env.storage()
-                .persistent()
-                .set(&DataKey::UpgradeHistory, &history);
-            env.storage()
-                .persistent()
-                .extend_ttl(&DataKey::UpgradeHistory, ext / 2, ext);
-            env.storage()
-                .persistent()
-                .set(&DataKey::UpgradeHistory, &history);
-            env.storage()
-                .persistent()
-                .extend_ttl(&DataKey::UpgradeHistory, ext / 2, ext);
-            next_version
-        };
 
         env.deployer()
             .update_current_contract(soroban_sdk::ContractExecutable::Wasm(new_wasm_hash.clone()));
