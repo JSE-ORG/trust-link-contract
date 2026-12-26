@@ -1214,7 +1214,7 @@ fn migrate_legacy_token_allowlist(env: &Env) {
             append_address_page(
                 env,
                 &DataKey::AllowedTokenCount,
-                |p| DataKey::AllowedTokenPage(p),
+                DataKey::AllowedTokenPage,
                 &token,
             );
         }
@@ -1257,7 +1257,7 @@ pub fn set_token_allowlisted(env: &Env, token: &Address, allowed: bool) {
         append_address_page(
             env,
             &DataKey::AllowedTokenCount,
-            |p| DataKey::AllowedTokenPage(p),
+            DataKey::AllowedTokenPage,
             token,
         );
     } else {
@@ -1268,7 +1268,7 @@ pub fn set_token_allowlisted(env: &Env, token: &Address, allowed: bool) {
         remove_address_page(
             env,
             &DataKey::AllowedTokenCount,
-            |p| DataKey::AllowedTokenPage(p),
+            DataKey::AllowedTokenPage,
             token,
         );
     }
@@ -1277,9 +1277,7 @@ pub fn set_token_allowlisted(env: &Env, token: &Address, allowed: bool) {
 /// Returns every allowlisted token in insertion order.
 pub fn read_allowed_tokens(env: &Env) -> Vec<Address> {
     migrate_legacy_token_allowlist(env);
-    read_address_registry(env, &DataKey::AllowedTokenCount, |p| {
-        DataKey::AllowedTokenPage(p)
-    })
+    read_address_registry(env, &DataKey::AllowedTokenCount, DataKey::AllowedTokenPage)
 }
 
 // ── Approved-resolver registry ──────────────────────────────────────────────
@@ -1305,7 +1303,7 @@ fn migrate_legacy_resolver_registry(env: &Env) {
             append_address_page(
                 env,
                 &DataKey::ApprovedResolverCount,
-                |p| DataKey::ApprovedResolverPage(p),
+                DataKey::ApprovedResolverPage,
                 &resolver,
             );
         }
@@ -1347,7 +1345,7 @@ pub fn set_resolver_approved(env: &Env, resolver: &Address, approved: bool) {
         append_address_page(
             env,
             &DataKey::ApprovedResolverCount,
-            |p| DataKey::ApprovedResolverPage(p),
+            DataKey::ApprovedResolverPage,
             resolver,
         );
     } else {
@@ -1358,7 +1356,7 @@ pub fn set_resolver_approved(env: &Env, resolver: &Address, approved: bool) {
         remove_address_page(
             env,
             &DataKey::ApprovedResolverCount,
-            |p| DataKey::ApprovedResolverPage(p),
+            DataKey::ApprovedResolverPage,
             resolver,
         );
     }
@@ -1367,9 +1365,11 @@ pub fn set_resolver_approved(env: &Env, resolver: &Address, approved: bool) {
 /// Returns every approved resolver in insertion order.
 pub fn read_approved_resolvers(env: &Env) -> Vec<Address> {
     migrate_legacy_resolver_registry(env);
-    read_address_registry(env, &DataKey::ApprovedResolverCount, |p| {
-        DataKey::ApprovedResolverPage(p)
-    })
+    read_address_registry(
+        env,
+        &DataKey::ApprovedResolverCount,
+        DataKey::ApprovedResolverPage,
+    )
 }
 
 /// v2 -> v3 migration step (issue #1463): drains the legacy instance-storage

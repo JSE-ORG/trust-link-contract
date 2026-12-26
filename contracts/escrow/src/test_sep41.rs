@@ -10,7 +10,7 @@
 use crate::test_helpers::{record_delivery_timelocked, setup_contract};
 use crate::{EscrowState, Payee};
 use soroban_sdk::{
-    testutils::{Address as _, Ledger},
+    testutils::{Address as _, Ledger, MockAuth, MockAuthInvoke},
     token, Address, BytesN, Env, IntoVal, String as SorobanString, Symbol, Vec,
 };
 
@@ -109,16 +109,18 @@ fn test_sep41_insufficient_funding_balance_rolls_back_state() {
         &3600_u64,
     );
 
-    // The Stellar Asset token rejects the pull because the buyer has no funds.
     let result = client.try_fund_escrow(&id, &buyer);
-    assert!(result.is_err());
+    assert!(
+        result.is_err(),
+        "insufficient token balance must fail funding"
+    );
     assert_eq!(client.get_escrow(&id).state, EscrowState::Pending);
     assert_eq!(balance(&env, &token, &buyer), 0);
     assert_eq!(balance(&env, &token, &contract_id), 0);
 }
 
 #[test]
-fn test_sep41_funding_requires_buyer_authorization() {
+fn test_sep41_funding_rolls_back_when_token_transfer_is_unauthorized() {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -146,9 +148,21 @@ fn test_sep41_funding_requires_buyer_authorization() {
         &3600_u64,
     );
 
-    env.mock_auths(&[]);
+    env.mock_auths(&[MockAuth {
+        address: &buyer,
+        invoke: &MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "fund_escrow",
+            args: (id, buyer.clone()).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+
     let result = client.try_fund_escrow(&id, &buyer);
-    assert!(result.is_err());
+    assert!(
+        matches!(result, Err(Err(_))),
+        "missing token transfer authorization should surface as a host failure"
+    );
     assert_eq!(client.get_escrow(&id).state, EscrowState::Pending);
     assert_eq!(balance(&env, &token, &buyer), 500);
     assert_eq!(balance(&env, &token, &contract_id), 0);

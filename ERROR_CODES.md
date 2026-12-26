@@ -120,3 +120,30 @@ whole invocation and are reported by the host/token layer.
 | **85** | `AppealWindowClosed` | An appeal was requested after its deadline. | Finalize the pending resolution or inspect the dispute timeline. |
 | **86** | `NoCancelProposal` | `accept_mutual_cancel` was called when no asynchronous cancellation offer exists. | Have the buyer or primary payee create an offer first. |
 | **87** | `CancelProposalExpired` | `accept_mutual_cancel` was called after the offer's `expires_at` timestamp. | Ask either party to create a new offer. |
+
+## Token transfer failures and rollback
+
+SEP-41 `transfer` has no `Result` value for the escrow to inspect. If a token
+rejects a transfer (for example, because the sending account lacks balance or
+has not authorized it), the token call fails at the Soroban host level; the
+escrow does not translate that failure into `InsufficientBalance` (2) or
+`ArithmeticError` (12). `InsufficientBalance` is returned only for the
+contract's explicit accounting/balance checks, while `ArithmeticError` is
+reserved for checked arithmetic failures. SDKs should preserve and report the
+host/token invocation error rather than interpreting it as one of those
+contract error codes.
+
+Soroban invocation execution is atomic: a failed token call aborts the
+invocation and rolls back its escrow storage changes, emitted events, and any
+token transfers that succeeded earlier in the same invocation. The contract
+therefore persists lifecycle/accounting effects before calling external token
+contracts (checks-effects-interactions); failed later transfers cannot leave a
+partially committed escrow or partial basket transfer.
+
+Before funding, each sending account must hold at least the required amount of
+the primary token and, for basket escrows, each additional token. The sending
+account must also authorize the transfer. Appeals similarly require the
+appellant to hold and authorize the appeal fee. Receiving accounts do not need
+to authorize a standard SEP-41 transfer. A token may impose additional rules
+(such as freezes or transfer restrictions); those failures also abort the
+whole invocation and are reported by the host/token layer.
