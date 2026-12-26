@@ -410,15 +410,15 @@ fn test_sep41_dispute_and_release() {
     client.finalize_dispute(&admin, &id);
 
     // Calculations (all fees charged on the original funded principal, 1000):
-    // arbitration_fee = 1000 * 50 / 10000 = 5 → fee_collector
+    // arbitration_fee = 1000 * 50 / 10000 = 5 (accrued for pull-claim)
     // escrow_fee = 1000 * 100 / 10000 = 10 (flat 1% of the principal, not of 995)
     // net payout = 1000 - 5 - 10 = 985 → seller
-    // fee_collector total = 5 (arbitration); protocol fee 10 is accrued
+    // total accrued fees = 5 (arbitration) + 10 (protocol)
     assert_eq!(balance(&env, &token, &seller), 985);
     assert_eq!(balance(&env, &token, &buyer), 0);
-    assert_eq!(balance(&env, &token, &fee_collector), 5);
-    assert_eq!(client.get_accumulated_fees(&token), 10);
-    assert_eq!(balance(&env, &token, &contract_id), 10);
+    assert_eq!(balance(&env, &token, &fee_collector), 0);
+    assert_eq!(client.get_accumulated_fees(&token), 15);
+    assert_eq!(balance(&env, &token, &contract_id), 15);
     assert_eq!(client.get_escrow(&id).state, EscrowState::Completed);
 
     // Verify fee tracking
